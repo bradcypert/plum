@@ -122,6 +122,8 @@ pub enum InterpPiece {
 
 let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
 
+let str_of_bytes_raw (bytes: Bytes): String = ""
+
 let ascii_upper (byte: Int): Bool = byte >= 65 && byte <= 90
 
 // chars_of groups continuation bytes with the first byte. A malformed
@@ -956,37 +958,107 @@ pub let source_newline_width (chars: Array[String]) (i: Int): Int =
     else if chars[i] == "\n" { 1 }
     else { 0 }
 
-// 1-based lines and character columns. EOF clamps to the document end.
-// Both characters of CRLF map to the preceding line's end; there is no
-// source position between them. `offset_of` returns the CR for that end.
-pub let line_col (source: String) (offset: Int): LineCol =
-    line_col_acc(chars_of(source), offset, 0, 1, 1)
-
-let line_col_acc (chars: Array[String]) (offset: Int) (i: Int) (line: Int) (col: Int): LineCol =
-    if i >= offset || i >= chars.len() { LineCol { line: line, col: col } }
+// The lexer counts a first byte and its following continuation bytes as
+// one source unit, including raw Strings created through unsafe code.
+let unit_end (bytes: Bytes) (size: Int) (next: Int): Int =
+    if next >= size { next }
     else {
-        let width = source_newline_width(chars, i);
-        if width > 0 {
-            if offset < i + width { LineCol { line: line, col: col } }
-            else { line_col_acc(chars, offset, i + width, line + 1, 1) }
-        }
-        else { line_col_acc(chars, offset, i + 1, line, col + 1) }
+        let byte = bytes_at_raw(bytes, next);
+        if byte < 128 || byte >= 192 { next } else { unit_end(bytes, size, next + 1) }
     }
 
-// The inverse of `line_col`. A column past a line's content clamps to
-// the start of its newline, and a line past EOF clamps to EOF.
-pub let offset_of (source: String) (line: Int) (col: Int): Int =
-    offset_of_acc(chars_of(source), line, col, 0, 1, 1)
-
-let offset_of_acc (chars: Array[String]) (line: Int) (col: Int) (i: Int) (l: Int) (c: Int): Int =
-    if i >= chars.len() { chars.len() }
-    else if l == line && c == col { i }
+// CRLF is one newline only when both units are single-byte. These
+// widths count bytes and source units equally.
+let byte_newline_width (bytes: Bytes) (size: Int) (at: Int) (next: Int): Int =
+    if next != at + 1 { 0 }
     else {
-        let width = source_newline_width(chars, i);
-        if width > 0 {
-            if l == line { i } else { offset_of_acc(chars, line, col, i + width, l + 1, 1) }
+        let byte = bytes_at_raw(bytes, at);
+        if byte == 13 {
+            if next < size && bytes_at_raw(bytes, next) == 10 && unit_end(bytes, size, next + 1)
+                == next + 1 { 2 } else { 1 }
         }
-        else { offset_of_acc(chars, line, col, i + 1, l, c + 1) }
+        else if byte == 10 { 1 }
+        else { 0 }
+    }
+
+struct SourcePosition {
+    line: Int,
+    col: Int,
+    byte: Int,
+    line_start: Int
+}
+
+// 1-based lines and character columns. EOF clamps to the document end.
+// Both characters of CRLF map to the preceding line's end.
+pub let line_col (source: String) (offset: Int): LineCol = {
+    let pos = position_at(source.as_bytes(), offset);
+    LineCol { line: pos.line, col: pos.col }
+}
+
+let position_at (bytes: Bytes) (offset: Int): SourcePosition =
+    position_at_acc(bytes, bytes.len(), offset, 0, 0, 1, 1, 0)
+
+let position_at_acc
+    (bytes: Bytes)
+    (size: Int)
+    (offset: Int)
+    (at: Int)
+    (i: Int)
+    (line: Int)
+    (col: Int)
+    (line_start: Int): SourcePosition
+=
+    if i >= offset || at >= size {
+        SourcePosition {
+            line: line,
+            col: col,
+            byte: at,
+            line_start: line_start
+        }
+    } else {
+        let next = unit_end(bytes, size, at + 1);
+        let width = byte_newline_width(bytes, size, at, next);
+        if width == 0 {
+            position_at_acc(bytes, size, offset, next, i + 1, line, col + 1, line_start)
+        }
+        else if offset < i + width {
+            SourcePosition {
+                line: line,
+                col: col,
+                byte: at,
+                line_start: line_start
+            }
+        }
+        else {
+            let after = at + width;
+            position_at_acc(bytes, size, offset, after, i + width, line + 1, 1, after)
+        }
+    }
+
+// The inverse of line_col. A column past a line's content clamps to
+// the start of its newline, and a line past EOF clamps to EOF.
+pub let offset_of (source: String) (line: Int) (col: Int): Int = {
+    let bytes = source.as_bytes();
+    offset_of_acc(bytes, bytes.len(), line, col, 0, 0, 1, 1)
+}
+
+let offset_of_acc
+    (bytes: Bytes)
+    (size: Int)
+    (line: Int)
+    (col: Int)
+    (at: Int)
+    (i: Int)
+    (l: Int)
+    (c: Int): Int
+=
+    if at >= size || (l == line && c == col) { i }
+    else {
+        let next = unit_end(bytes, size, at + 1);
+        let width = byte_newline_width(bytes, size, at, next);
+        if width == 0 { offset_of_acc(bytes, size, line, col, next, i + 1, l, c + 1) }
+        else if l == line { i }
+        else { offset_of_acc(bytes, size, line, col, at + width, i + width, l + 1, 1) }
     }
 
 // The IDENTIFIER token containing `offset`, or "" if the position is on
@@ -1010,26 +1082,23 @@ let ident_at_acc (tokens: Array[Token]) (starts: Array[Int]) (offset: Int) (i: I
         }
     }
 
-// The text of the line containing `offset`, without its newline --
-// what a caret diagnostic underlines.
+// The text of the line containing offset, without its newline.
 pub let line_text (source: String) (offset: Int): String = {
-    let chars = chars_of(source);
-    let clamped = Int.max(0, Int.min(offset, chars.len()));
-    // The LF in CRLF belongs to the same line end as the CR.
-    let at = if clamped > 0 && clamped < chars.len() && chars[clamped] == "\n" && chars[clamped - 1]
-        == "\r" { clamped - 1 } else { clamped };
-    let start = line_start_at(chars, at);
-    Array.concat_all(Array.slice(chars, start, line_end_at(chars, start)))
+    let bytes = source.as_bytes();
+    source_line_text(bytes, position_at(bytes, offset))
 }
 
-let line_start_at (chars: Array[String]) (i: Int): Int =
-    if i <= 0 { 0 } else if source_newline_width(chars, i - 1) > 0 { i } else {
-        line_start_at(chars, i - 1)
-    }
+let source_line_text (bytes: Bytes) (position: SourcePosition): String = {
+    let end = line_end_at(bytes, bytes.len(), position.byte);
+    str_of_bytes_raw(bytes.slice(position.line_start, end))
+}
 
-let line_end_at (chars: Array[String]) (i: Int): Int =
-    if i >= chars.len() { chars.len() } else if source_newline_width(chars, i) > 0 { i } else {
-        line_end_at(chars, i + 1)
+let line_end_at (bytes: Bytes) (size: Int) (at: Int): Int =
+    if at >= size { size }
+    else {
+        let next = unit_end(bytes, size, at + 1);
+        if byte_newline_width(bytes, size, at, next) > 0 { at }
+        else { line_end_at(bytes, size, next) }
     }
 
 // The `--> file:line:col` + source line + caret block every real
@@ -1038,10 +1107,11 @@ let line_end_at (chars: Array[String]) (i: Int): Int =
 // closely enough to be recognisable, deliberately: someone reading both
 // compilers' output should not have to learn two formats.
 pub let render_at (source: String) (path: String) (offset: Int) (msg: String): String = {
-    let lc = line_col(source, offset);
+    let bytes = source.as_bytes();
+    let lc = position_at(bytes, offset);
     // Replace control characters with a single visible scalar so a NUL
     // cannot truncate the diagnostic and the caret keeps its column.
-    let text = Array.concat_all(Array.map(chars_of(line_text(source, offset)), |c| {
+    let text = Array.concat_all(Array.map(chars_of(source_line_text(bytes, lc)), |c| {
         let n = char_code(c);
         if (n < 32 && c != "\t") || (n >= 127 && n <= 159) { "�" } else { c }
     }));
@@ -1282,4 +1352,23 @@ pub let test_source_newlines_comments_and_diagnostics (): Unit = {
             "error: example\n  --> main.plum:2:3\n  |\n2 |   bad\n  |   ^\n"
         );
     }
+}
+
+pub let test_source_positions_with_grouped_continuations (): Unit = {
+    let raw = unsafe {
+        Bytes.from_array([65, 128, 13, 10, 128, 66, 13, 10, 67, 128, 129, 10])
+            .as_cstr().as_string()
+    };
+    // A continuation following LF belongs to the preceding byte, so that
+    // LF unit is content. The later single-byte CR and LF form one break.
+    let after_first_cr = line_col(raw, 2);
+    assert_eq(after_first_cr.line, 2);
+    assert_eq(after_first_cr.col, 1);
+    let on_crlf = line_col(raw, 5);
+    assert_eq(on_crlf.line, 2);
+    assert_eq(on_crlf.col, 3);
+    assert_eq(offset_of(raw, 2, 3), 4);
+    assert_eq(offset_of(raw, 3, 1), 6);
+    assert_eq(line_text(raw, 5).as_bytes().to_array(), [10, 128, 66]);
+    assert_eq(line_text(raw, 6).as_bytes().to_array(), [67, 128, 129]);
 }
