@@ -1,7 +1,7 @@
 // Pin cumulative allocation as well as count: prefix concatenation can
 // make quadratic copies without a quadratic number of allocations.
-// Main allocated 837,346,758 bytes; the byte scanner uses 2,695,730 on
-// Linux x86_64. The 4 MB ceiling leaves room without hiding prefix copies.
+// The chunk-based decoder used 2,511,548 bytes on Linux x86_64. Owned
+// string appends use 1,811,071 bytes across these three inputs.
 let repeated (n: Int) (text: String) (parts: Array[String]): String =
     if n == 0 { Array.concat_all(parts) } else { repeated(n - 1, text, parts.push(text)) }
 
