@@ -3765,60 +3765,68 @@ let json_unicode (bytes: Bytes) (pos: Int): Result[ParseResult[String], String] 
         else { Ok(ParseResult { value: json_codepoint(c), next_pos: pos + 4 }) },
     }
 
-// An ordinary run is copied once into a chunk. Escapes append small
-// chunks to a uniquely owned growable array, then concat_all copies the
-// decoded string once. Width is handled by tail calls, not stack frames.
+let json_simple_escape (e: Int): String = match e {
+    34 => "\"",
+    92 => "\\",
+    47 => "/",
+    98 => "\x08",
+    102 => "\x0c",
+    110 => "\n",
+    114 => "\r",
+    116 => "\t",
+    _ => "",
+}
+
+// Each append can reuse the owned output, so only the current run or
+// escape is temporary. Return compact storage when the string ends.
 let parse_string_body
     (bytes: Bytes)
     (pos: Int)
     (run: Int)
-    (parts: Array[String]): Result[ParseResult[String], String]
+    (text: String): Result[ParseResult[String], String]
 =
     if pos >= bytes_len_raw(bytes) { Err("unterminated string") }
     else {
         let c = bytes_at_raw(bytes, pos);
-        if c == 34 || c == 92 {
+        if c == 34 && String.is_empty(text) {
+            let value = str_of_bytes_raw(bytes_slice_raw(bytes, run, pos));
+            Ok(ParseResult { value: value, next_pos: pos + 1 })
+        } else if c == 34 || c == 92 {
             if pos > run {
-                parts = parts.push(str_of_bytes_raw(bytes_slice_raw(bytes, run, pos)));
+                text = text.concat(str_of_bytes_raw(bytes_slice_raw(bytes, run, pos)));
             };
-            if c == 34 { Ok(ParseResult { value: Array.concat_all(parts), next_pos: pos + 1 }) }
+            // The single-part concat shares compact storage and copies a result
+            // that still has excess capacity from geometric growth.
+            if c == 34 { Ok(ParseResult { value: Array.concat_all([text]), next_pos: pos + 1 }) }
             else if pos + 1 >= bytes_len_raw(bytes) { Err("unterminated escape") }
             else {
                 let e = bytes_at_raw(bytes, pos + 1);
-                let decoded = if e == 117 { json_unicode(bytes, pos + 2) }
-                else {
-                    let value = if e == 34 { Ok("\"") }
-                    else if e == 92 { Ok("\\") }
-                    else if e == 47 { Ok("/") }
-                    else if e == 98 { Ok(json_codepoint(8)) }
-                    else if e == 102 { Ok(json_codepoint(12)) }
-                    else if e == 110 { Ok("\n") }
-                    else if e == 114 { Ok("\r") }
-                    else if e == 116 { Ok("\t") }
-                    else { Err("unsupported escape sequence") };
-                    match value {
+                if e == 117 {
+                    match json_unicode(bytes, pos + 2) {
                         Err(err) => Err(err),
-                        Ok(v) => Ok(ParseResult { value: v, next_pos: pos + 2 }),
+                        Ok(r) => parse_string_body(
+                            bytes,
+                            r.next_pos,
+                            r.next_pos,
+                            text.concat(r.value)
+                        ),
                     }
-                };
-                match decoded {
-                    Err(err) => Err(err),
-                    Ok(r) => {
-                        parts = parts.push(r.value);
-                        parse_string_body(bytes, r.next_pos, r.next_pos, parts)
-                    },
+                } else {
+                    let escaped = json_simple_escape(e);
+                    if String.is_empty(escaped) { Err("unsupported escape sequence") }
+                    else { parse_string_body(bytes, pos + 2, pos + 2, text.concat(escaped)) }
                 }
             }
         }
         else if c < 32 { Err("unescaped control character") }
-        else { parse_string_body(bytes, pos + 1, run, parts) }
+        else { parse_string_body(bytes, pos + 1, run, text) }
     }
 
 let parse_string (bytes: Bytes) (pos: Int): Result[ParseResult[String], String] =
     if pos >= bytes_len_raw(bytes) || bytes_at_raw(bytes, pos) != 34 {
         Err("expected opening quote")
     }
-    else { parse_string_body(bytes, pos + 1, pos + 1, []) }
+    else { parse_string_body(bytes, pos + 1, pos + 1, "") }
 
 let parse_value (bytes: Bytes) (pos: Int) (depth: Int): Result[ParseResult[JsonValue], String] =
     if pos >= bytes_len_raw(bytes) { Err("unexpected end of input") }
