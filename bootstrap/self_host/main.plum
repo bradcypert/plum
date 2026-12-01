@@ -4646,46 +4646,40 @@ let parse_source_file (file: SourceFile): Array[parser.ItemNode] = {
 
 }
 
-// The same reconstruction as `lexer.relex`, one level up: the file
-// rebuilt from ITEM spans and the gaps between them, rather than from
-// token spans.
-//
-// Same argument, same falsifiability. An item whose end is wrong
-// donates the missing text to the next gap and the file still comes
-// back byte-identical -- so the gap between two items is also checked
-// to be trivia, which is what a wrong boundary would break. An item
-// that overlaps its neighbour is caught by the same check, from the
-// other side: the gap would be negative-width and the slice would
-// repeat text.
+// Validate item coverage independently of token coverage. An item that
+// ends too soon leaves code in the next trivia gap.
 let relex_items (path: String) (src: String): String = {
     let lexed = lexer.tokenize_spanned_at(src, path);
     parser.set_source_context(path, src, lexed.starts, lexed.ends);
     let items = parser.parse_program(lexed.tokens).items;
-    let chars = chars_of(src);
-    relex_items_acc(chars, items, 0, 0, "")
+    let eof = lexed.starts[lexed.starts.len() - 1];
+    check_item_spans(src.as_bytes(), items, eof, 0, 0, 0);
+    src
 }
 
-let relex_items_acc
-    (chars: Array[String])
+let check_item_spans
+    (bytes: Bytes)
     (items: Array[parser.ItemNode])
+    (eof: Int)
     (i: Int)
-    (at: Int)
-    (acc: String): String
+    (offset: Int)
+    (at: Int): Unit
 =
-    if i >= items.len() { acc.concat(Array.concat_all(Array.slice(chars, at, chars.len()))) }
-    else {
+    if i >= items.len() {
+        if lexer.advance_trivia(bytes, at, eof - offset) != bytes.len() {
+            panic_raw("items have non-trivia after the last span")
+        }
+    } else {
         let it = items[i];
-        if it.start < at { panic_raw("item ${i} overlaps the one before it") } else { () };
-        if !lexer.gap_is_trivia(chars, at, it.start) {
+        if it.start < offset { panic_raw("item ${i} overlaps the one before it") };
+        if it.end < it.start { panic_raw("item ${i} has an inverted span") };
+        let first = lexer.advance_trivia(bytes, at, it.start - offset);
+        if first < 0 {
             panic_raw("item ${i} has non-trivia before it: an item boundary is wrong")
-        } else { () };
-        relex_items_acc(
-            chars,
-            items,
-            i + 1,
-            it.end,
-            acc.concat(Array.concat_all(Array.slice(chars, at, it.end)))
-        )
+        };
+        let after = lexer.advance_source_units(bytes, first, it.end - it.start);
+        if after < 0 { panic_raw("item ${i} ends past the source") };
+        check_item_spans(bytes, items, eof, i + 1, it.end, after)
     }
 
 // `plum fmt` -- to stdout by default, `--write` in place, `--check` to

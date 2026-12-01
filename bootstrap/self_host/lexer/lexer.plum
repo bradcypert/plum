@@ -840,21 +840,9 @@ pub let token_text (source: String) (lexed: LexedSource) (i: Int): String =
 pub let trivia_before (source: String) (lexed: LexedSource) (i: Int): String =
     trivia_before_at(source_chars(source), lexed, i)
 
-// The same two, taking the split source instead of the source.
-//
-// `starts` and `ends` are offsets into `chars_of(source)`, so the two
-// functions above have to split the whole file to answer a question
-// about one token -- 69,000 heap-allocated one-character strings, per
-// call, on `parser.plum`. That is fine for the one-shot use they were
-// written for (the parser asking about the gap before a single token)
-// and quadratic for anything that walks the stream, which is what
-// every LOSSLESS consumer does by definition.
-//
-// Every such consumer inside this file already hoisted the split by
-// hand -- `token_texts`, `render_tokens`, `line_col` -- so these just
-// give the same fast path a name that callers outside it can use.
-// `source_chars` exists because `slice_chars` is private and callers
-// should not have to know that the offsets are into `chars_of`.
+// Random-access consumers such as the formatter and highlighter can
+// reuse a split source across requests. Offsets count the same units
+// as chars_of, including raw continuation groups.
 pub let source_chars (source: String): Array[String] = chars_of(source)
 
 pub let token_text_at (chars: Array[String]) (lexed: LexedSource) (i: Int): String =
@@ -866,40 +854,54 @@ pub let trivia_before_at (chars: Array[String]) (lexed: LexedSource) (i: Int): S
 let slice_chars (chars: Array[String]) (from: Int) (to: Int): String =
     Array.concat_all(Array.slice(chars, from, to))
 
-// Every gap between two tokens contains only trivia -- whitespace and
-// line comments -- and nothing else.
-//
-// This is the half the round-trip CANNOT prove. Reconstruction slices
-// the original source, so the gaps absorb any error in a token's end:
-// if `ends[i]` stopped short, the missing characters would simply
-// reappear as part of the next gap and the file would still come back
-// byte-identical. Coverage is not the same claim as correct boundaries.
-//
-// Checking the gaps is what pins them. A short `ends[i]` puts CODE in a
-// gap, and code in a gap is exactly what a formatter would then treat
-// as whitespace it may reflow at will.
-pub let gap_is_trivia (chars: Array[String]) (from: Int) (to: Int): Bool =
-    if from >= to { true }
-    else if String.is_ascii_ws(chars[from]) { gap_is_trivia(chars, from + 1, to) }
-    else if chars[from] == "/" && from + 1 < to && chars[from + 1] == "/" {
-        gap_is_trivia(chars, skip_line_comment(chars, from + 2), to)
-    }
-    else { false }
+// Seek forward from a known byte boundary by a count of lexer units.
+// The source offsets in token and item spans remain character offsets.
+pub let advance_source_units (bytes: Bytes) (at: Int) (count: Int): Int = {
+    let size = bytes.len();
+    if at < 0 || at > size || count < 0 { -1 } else { advance_units(bytes, size, at, count) }
+}
 
-// Reconstructs the source from the token stream alone, and checks the
-// gaps on the way through. Together they are the PROPERTY that says the
-// stream lost nothing: every character is accounted for, and every
-// character NOT in a token is trivia.
-//
-// The reason to have it is that a formatter is this function with
-// opinions -- if the version with no opinions cannot reproduce a file
-// byte for byte, the version with them has nothing sound to build on.
-// Every token's own source text, one per line, trivia excluded.
-//
-// The sequence of these IS the program: whitespace and comments are
-// exactly what lies between them, so two files with the same token
-// texts in the same order differ only in formatting. That is the
-// property a formatter has to preserve, and the only one it has to.
+let advance_units (bytes: Bytes) (size: Int) (at: Int) (count: Int): Int =
+    if count == 0 { at }
+    else if at >= size { -1 }
+    else { advance_units(bytes, size, unit_end(bytes, size, at + 1), count - 1) }
+
+// Seek to the end of a gap while checking that it contains only
+// whitespace and line comments. A group with continuation bytes is
+// never an ASCII punctuation or whitespace unit.
+pub let advance_trivia (bytes: Bytes) (at: Int) (count: Int): Int = {
+    let size = bytes.len();
+    if at < 0 || at > size || count < 0 { -1 } else { scan_trivia(bytes, size, at, count, false) }
+}
+
+let scan_trivia
+    (bytes: Bytes)
+    (size: Int)
+    (at: Int)
+    (count: Int)
+    (comment: Bool): Int
+=
+    if count == 0 {
+        if comment && at < size { -1 } else { at }
+    }
+    else if at >= size { -1 }
+    else {
+        let next = unit_end(bytes, size, at + 1);
+        let byte = if next == at + 1 { bytes_at_raw(bytes, at) } else { -1 };
+        if comment {
+            scan_trivia(bytes, size, next, count - 1, byte != 10 && byte != 13)
+        }
+        else if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            scan_trivia(bytes, size, next, count - 1, false)
+        }
+        else if byte == 47 && count >= 2 && next < size && bytes_at_raw(bytes, next) == 47
+            && unit_end(bytes, size, next + 1) == next + 1 {
+                scan_trivia(bytes, size, next + 1, count - 2, true)
+            }
+        else { -1 }
+    }
+
+// Every token's source spelling, one per line, with trivia excluded.
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
 pub let token_texts_at (source: String) (path: String): String = {
@@ -921,26 +923,39 @@ let token_texts_acc (chars: Array[String]) (lexed: LexedSource) (i: Int) (acc: S
 
 pub let relex (source: String): String = relex_at(source, "<source>")
 
+// Ordered, in-bounds token spans and trivia gaps cover the input exactly.
+// Once coverage is verified, the retained source is the concatenation
+// of those adjacent ranges.
 pub let relex_at (source: String) (path: String): String = {
     let lexed = tokenize_spanned_at(source, path);
-    let chars = chars_of(source);
-    relex_acc(chars, lexed, 0, "")
+    let bytes = source.as_bytes();
+    let error = check_token_spans(bytes, lexed, 0, 0, 0);
+    if error != "" { panic_raw(error) };
+    source
 }
 
-let relex_acc (chars: Array[String]) (lexed: LexedSource) (i: Int) (acc: String): String =
-    if i >= lexed.tokens.len() { acc }
-    else {
-        let from = if i == 0 { 0 } else { lexed.ends[i - 1] };
-        if !gap_is_trivia(chars, from, lexed.starts[i]) {
-            panic_raw("token ${i} has non-trivia before it: a token boundary is wrong")
-        } else { () };
-        let gap = slice_chars(chars, from, lexed.starts[i]);
-        relex_acc(
-            chars,
-            lexed,
-            i + 1,
-            acc.concat(gap).concat(slice_chars(chars, lexed.starts[i], lexed.ends[i]))
-        )
+let check_token_spans
+    (bytes: Bytes)
+    (lexed: LexedSource)
+    (i: Int)
+    (offset: Int)
+    (at: Int): String
+=
+    if i >= lexed.tokens.len() {
+        if at == bytes.len() { "" } else { "token spans do not cover the source" }
+    } else {
+        let start = lexed.starts[i];
+        let end = lexed.ends[i];
+        if start < offset || end < start { "token ${i} has an invalid span" }
+        else {
+            let first = advance_trivia(bytes, at, start - offset);
+            if first < 0 { "token ${i} has non-trivia before it: a token boundary is wrong" }
+            else {
+                let after = advance_source_units(bytes, first, end - start);
+                if after < 0 { "token ${i} ends past the source" }
+                else { check_token_spans(bytes, lexed, i + 1, end, after) }
+            }
+        }
     }
 
 // --- Source positions ---
@@ -1371,4 +1386,34 @@ pub let test_source_positions_with_grouped_continuations (): Unit = {
     assert_eq(offset_of(raw, 3, 1), 6);
     assert_eq(line_text(raw, 5).as_bytes().to_array(), [10, 128, 66]);
     assert_eq(line_text(raw, 6).as_bytes().to_array(), [67, 128, 129]);
+}
+
+pub let test_lossless_token_span_checks (): Unit = {
+    let source = "let x = \"é\" // 😀\r\n";
+    let lexed = tokenize_spanned(source);
+    let bytes = source.as_bytes();
+    assert_eq(check_token_spans(bytes, lexed, 0, 0, 0), "");
+    assert_eq(relex(source), source);
+    let short = LexedSource {
+        tokens: lexed.tokens,
+        starts: lexed.starts,
+        ends: lexed.ends.set(0, 2)
+    };
+    assert(check_token_spans(bytes, short, 0, 0, 0).contains("non-trivia"));
+    let overlap = LexedSource {
+        tokens: lexed.tokens,
+        starts: lexed.starts.set(1, 1),
+        ends: lexed.ends
+    };
+    assert(check_token_spans(bytes, overlap, 0, 0, 0).contains("invalid span"));
+    let eof = lexed.ends.len() - 1;
+    let long = LexedSource {
+        tokens: lexed.tokens,
+        starts: lexed.starts,
+        ends: lexed.ends.set(eof, lexed.ends[eof] + 1)
+    };
+    assert(check_token_spans(bytes, long, 0, 0, 0).contains("past the source"));
+    let comment = "//é".as_bytes();
+    assert_eq(advance_trivia(comment, 0, 2), -1);
+    assert_eq(advance_trivia(comment, 0, 3), comment.len());
 }
