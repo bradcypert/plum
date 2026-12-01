@@ -532,34 +532,41 @@ pub let format (path: String) (src: String): String =
 // A gap containing a NEWLINE is left alone -- that is line structure,
 // and belongs to the indent pass. So is a gap containing a comment: a
 // trailing `// ...` sets its own distance from the code.
-pub let normalize_gaps (path: String) (src: String): String = {
-    let lexed = lexer.tokenize_spanned_at(src, path);
-    let chars = chars_of(src);
-    gaps_acc(chars, lexed, 0, "")
-}
+let str_of_bytes_raw (bytes: Bytes): String = ""
 
-let gaps_acc (chars: Array[String]) (lexed: lexer.LexedSource) (i: Int) (acc: String): String =
-    if i >= lexed.tokens.len() { acc }
-    else {
-        let text = text_slice(chars, lexed.starts[i], lexed.ends[i]);
-        let from = if i == 0 { 0 } else { lexed.ends[i - 1] };
-        let gap = text_slice(chars, from, lexed.starts[i]);
-        let prev = if i == 0 { "" } else {
-            text_slice(chars, lexed.starts[i - 1], lexed.ends[i - 1])
+// Spans are in character units. Move forward through the bytes once,
+// keeping the two spellings needed to distinguish binary and unary minus.
+let normalize_gaps (src: String) (lexed: lexer.LexedSource): String = {
+    let bytes = src.as_bytes();
+    let mut offset = 0;
+    let mut at = 0;
+    let mut prev = "";
+    let mut prev2 = "";
+    let mut out = "";
+    let mut changed = false;
+    for i in 0..lexed.tokens.len() {
+        let start = lexed.starts[i];
+        let end = lexed.ends[i];
+        let first = lexer.advance_source_units(bytes, at, start - offset);
+        let after = lexer.advance_source_units(bytes, first, end - start);
+        let gap = str_of_bytes_raw(bytes.slice(at, first));
+        let text = str_of_bytes_raw(bytes.slice(first, after));
+        let spaced = canonical_gap(gap, prev, text, prev2);
+        // The original bytes already contain the prefix up to the first edit.
+        if changed || spaced != gap {
+            if !changed {
+                out = str_of_bytes_raw(bytes.slice(0, at));
+                changed = true;
+            };
+            out = out.concat(spaced).concat(text);
         };
-        // Two tokens back, because deciding whether `prev` was a BINARY
-        // operator needs what came before IT -- `a - 1` and `(-1)`
-        // differ only there.
-        let prev2 = if i < 2 { "" } else {
-            text_slice(chars, lexed.starts[i - 2], lexed.ends[i - 2])
-        };
-        gaps_acc(
-            chars,
-            lexed,
-            i + 1,
-            acc.concat(canonical_gap(gap, prev, text, prev2)).concat(text)
-        )
-    }
+        offset = end;
+        at = after;
+        prev2 = prev;
+        prev = text;
+    };
+    if changed { out } else { src }
+}
 
 let canonical_gap (gap: String) (prev: String) (next: String) (prev2: String): String =
     if gap.contains("\n") || gap.contains("//") { gap }

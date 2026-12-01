@@ -19,8 +19,12 @@ struct Expansion {
 let format_layout (path: String) (src: String): String = format_layout_kept(path, src, [])
 
 let format_layout_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
-    let normalized = restore_kept(path, src, normalize_gaps(path, src), kept);
-    let lexed = lexer.tokenize_spanned_at(normalized, path);
+    let original = lexer.tokenize_spanned_at(src, path);
+    let normalized = restore_kept(path, src, normalize_gaps(src, original), kept);
+    // Restoring protected gaps can also recover the original byte positions.
+    let lexed = if normalized == src { original } else {
+        lexer.tokenize_spanned_at(normalized, path)
+    };
     parser.set_source_context(path, normalized, lexed.starts, lexed.ends);
     let items = parser.parse_program(lexed.tokens).items;
     let source = source_of(normalized, lexed.starts);
