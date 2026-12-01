@@ -921,6 +921,46 @@ let token_texts_acc (chars: Array[String]) (lexed: LexedSource) (i: Int) (acc: S
         )
     }
 
+// Compare against the exact token_texts stream, including the newline
+// after each spelling and the final empty EOF. The source spans stay
+// in character units while both inputs are read as bytes.
+pub let matches_token_texts (source: String) (expected: String): Bool = {
+    let lexed = tokenize_spanned(source);
+    let bytes = source.as_bytes();
+    let spellings = expected.as_bytes();
+    compare_token_texts(bytes, spellings, lexed.starts, lexed.ends, 0, 0, 0, 0)
+}
+
+let compare_token_texts
+    (bytes: Bytes)
+    (spellings: Bytes)
+    (starts: Array[Int])
+    (ends: Array[Int])
+    (i: Int)
+    (offset: Int)
+    (at: Int)
+    (expected_at: Int): Bool
+=
+    if i >= starts.len() { expected_at == spellings.len() }
+    else {
+        let start = starts[i];
+        let end = ends[i];
+        let first = advance_source_units(bytes, at, start - offset);
+        let after = advance_source_units(bytes, first, end - start);
+        let newline = expected_at + after - first;
+        if first < 0 || after < 0 || newline >= spellings.len()
+            || bytes_at_raw(spellings, newline) != 10
+            || !same_spelling(bytes, first, after, spellings, expected_at) { false }
+        else {
+            compare_token_texts(bytes, spellings, starts, ends, i + 1, end, after, newline + 1)
+        }
+    }
+
+let same_spelling (bytes: Bytes) (at: Int) (end: Int) (other: Bytes) (i: Int): Bool =
+    if at >= end { true }
+    else if bytes_at_raw(bytes, at) != bytes_at_raw(other, i) { false }
+    else { same_spelling(bytes, at + 1, end, other, i + 1) }
+
 pub let relex (source: String): String = relex_at(source, "<source>")
 
 // Ordered, in-bounds token spans and trivia gaps cover the input exactly.
@@ -1416,4 +1456,16 @@ pub let test_lossless_token_span_checks (): Unit = {
     let comment = "//é".as_bytes();
     assert_eq(advance_trivia(comment, 0, 2), -1);
     assert_eq(advance_trivia(comment, 0, 3), comment.len());
+}
+
+pub let test_matching_token_texts_preserves_spellings (): Unit = {
+    let source = "let n=1_000\r\n// λ🙂\r\nlet text=\"λ\n🙂\"";
+    let spaced = "let n = 1_000\nlet text = \"λ\n🙂\"\n";
+    let spellings = token_texts(spaced);
+    assert_eq(token_texts(source), spellings);
+    assert(matches_token_texts(source, spellings));
+    assert(!matches_token_texts(source.replace("1_000", "1000"), spellings));
+    assert(!matches_token_texts(source, spellings.concat("\n")));
+    assert(!matches_token_texts(source, ""));
+    assert(matches_token_texts("// empty\r\n", token_texts("")));
 }
