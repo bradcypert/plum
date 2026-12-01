@@ -45,10 +45,9 @@ NativeBuffer rejects concurrent/reentrant byte access through aliases.
 
 ## `let File.write (f: File) (data: Bytes): Result[Int, String]`
 
-`len` MUST be bound BEFORE `.as_cstr()` runs, the same ordering
-`Net.write` spells out: the pointer is an interior one into the
-cell, and reading `.len()` afterwards in the same argument list is
-how that bug was found on the wire the first time.
+Writes bytes to an open file and returns the number written. The
+count can be less than `data.len()`, so check it before continuing.
+Returns `Err` if the file handle is no longer open.
 
 <a id="File.seek"></a>
 

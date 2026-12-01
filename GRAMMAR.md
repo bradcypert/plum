@@ -1,23 +1,10 @@
 # Plum Grammar (EBNF)
 
-This is the formal grammar the compiler's own lexer and parser
-(`bootstrap/self_host/lexer/` and `bootstrap/self_host/parser/`) are
-implemented against, and it is checked by
-`bootstrap/bootstrap-check`: 102 fixtures in `bootstrap/corpus/`, each
-with a recorded token stream and AST. It's derived directly from the
-decisions recorded in `DESIGN.md` and exercised by `TUTORIAL.md`, every
-snippet of which is
-compiled and run by `bootstrap/doc-check`. If this document and
-`DESIGN.md` ever disagree, that's a bug in one of them, not a license to
-pick either.
+Use this reference to look up Plum's syntax. The [tutorial](TUTORIAL.md)
+and [language tour](LANGUAGE.md) show the syntax in runnable examples.
 
 Notation: `::=` defines a rule, `|` is alternation, `[ x ]` is optional,
 `{ x }` is zero-or-more, `( x )` is grouping, `"x"` is a literal token.
-
-A short "Known ambiguities and implementation notes" section closes this
-document. A few spots are deliberately left slightly loose because
-they're genuinely parser-implementation decisions, not open language
-design questions.
 
 ## Lexical grammar
 
@@ -584,46 +571,10 @@ enums of the same bare NAME are visible at once.
 
 ## Known ambiguities and implementation notes
 
-A few things are deliberately left to the parser implementation rather
-than fully pinned in this document, because they're genuinely
-implementation decisions, not open language-design questions:
-
-- **Struct-literal vs. block ambiguity in `if`/`match` scrutinee
-  position.** `if Point { x: 1.0, y: 2.0 } { ... }` is ambiguous between
-  "a struct literal used as the condition" and "the condition is `Point`,
-  followed by the `if`'s body block." Rust has this exact problem and
-  solves it by disallowing bare struct literals in condition position
-  (requiring parens: `if (Point { ... }) { ... }`). Plum should adopt
-  the same restriction, but it isn't spelled out as a separate
-  restricted-expression grammar above for readability. Flagged here so
-  it isn't lost.
-- **`Param`'s parenthesization vs. `Pattern`'s own tuple-parenthesization**
-  can overlap syntactically (a parenthesized destructuring param like
-  `(Point { x, y })` vs. a tuple pattern `(a, b)` used directly as a
-  param). The rules as written are consistent, but working through the
-  exact recursive-descent handling (avoiding double-wrapping) is
-  parser-implementation work, not a design question.
-- **Generic-instantiation vs. indexing** (`Thing[T]` vs. `arr[i]`) and
-  **generic instantiation vs. plain indexing-of-a-capitalized-value**
-  are resolved by capitalization at parse/resolve time, per DESIGN.md —
-  this grammar states both use the `Postfix ::= "[" Expr "]"` /
-  `GenericArgs` productions without encoding the disambiguation rule
-  itself, since it's a semantic (name-resolution-time) rule, not a
-  syntactic one.
-- **`f (a) (b)` parses as two chained single-argument calls, not one
-  two-argument call and, as of currying (see "Expressions" above),
-  that's no longer a trap.** Because `Postfix` repeats, a call
-  immediately followed by another parenthesized group is `f(a)` first,
-  then the parenthesized `(b)` applied again to *that result*. Before
-  currying existed, `f`'s own multi-param arity made `f(a)` alone an
-  arity-mismatch type error: a loud failure, at least, even though the
-  syntax LOOKED like a valid two-argument call (found by parsing
-  an early overview sketch's `sum (n - 1) (acc + n)`, which
-  looked like an OCaml-style two-argument call but actually meant
-  something else entirely, and the example was corrected to
-  `sum(n - 1, acc + n)`, and the "always use one comma-separated
-  argument list" discipline note that used to live here is now
-  historical, not live advice). Now `f(a)` alone is a valid partial
-  application, and `f(a)(b)` is PROVABLY equivalent to `f(a, b)`. See
-  DESIGN.md's "Currying" section for the exact reasoning. The two forms
-  are genuinely interchangeable today, not a footgun to route around.
+- Parenthesize a struct literal in an `if` condition or `match`
+  scrutinee. For example, write `match (Point { x: 1, y: 2 }) { ... }`.
+- Brackets can mark type arguments or indexing. The parser uses the
+  capitalization of the preceding name to disambiguate them.
+- For a curried function, `f(a)(b)` calls the partial application
+  `f(a)` with `b`. A single argument list, `f(a, b)`, applies both
+  arguments in one call.

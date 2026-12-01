@@ -3,12 +3,7 @@
 ## Functions, inference, recursion
 
 ```plum
-// No `return`. A function's body IS its value.
-//
-// A top-level signature is written out in full: parameter types and a
-// return type. Inference works INSIDE a function, not across its
-// boundary, so a public API is pinned on purpose rather than drifting
-// with whatever currently infers.
+// Give top-level functions explicit parameter and return types.
 let sum (n: Int) (acc: Int): Int = if n == 0 { acc } else { sum(n - 1, acc + n) }
 
 let main (): Unit = {
@@ -23,32 +18,14 @@ let main (): Unit = {
 12
 ```
 
-A tail-recursive function runs in constant stack space. A call to the
-function itself in tail position is emitted as an LLVM `musttail` call
-that returns the result directly, which is a **guarantee at every
-optimisation level** rather than something the optimiser may or may not
-do for you. `bootstrap/check-build-modes` runs a three-million-deep tail
-recursion in the default, `--release` and `--trace` builds, so this
-cannot regress quietly.
+A self-recursive call in tail position runs in constant stack space,
+including in debug builds. A pair of mutually recursive functions can
+also reuse a stack frame. For mutual recursion with different
+signatures, frame reuse relies on the build's optimization level
+(`-Og` in the default debug build).
 
-**Mutual recursion counts too.** `ping` tail-calling `pong` tail-calling
-`ping` runs in constant stack space as well. Any tail call that is part
-of a recursion cycle returns directly. Where the two prototypes happen
-to match it is also a `musttail`; where they do not, the frame is still
-reused from `-Og` up.
-
-This holds whatever the parameter types are. Until 2026-09-02 it did
-not: a function's slot releases are emitted on the way out, so with a
-heap-typed parameter or `let` they sat between the recursive call and
-the return of its value, which stopped the recursion becoming a loop.
-`count` over two `Int`s was fine while the same function over a `String`
-overflowed. Those releases now happen before the call.
-
-One visible consequence, in `--trace` builds: a recursive chain shows
-**one** frame rather than one per call, because a tail call really does
-replace its caller's frame. A tail call that is *not* part of a cycle —
-an ordinary one-line delegation, keeps its frame and still appears in
-traces.
+With [stack traces](TOOLING.md#stack-traces) enabled, a tail-recursive
+chain appears as a single frame.
 
 ## Tuples
 
@@ -564,11 +541,9 @@ without it, `[1,2,3] |> Array.map(f)` would (wrongly) mean
 `Array.map(f, [1,2,3])`. At most one `_` per call; a plain single-
 argument call like `xs |> Array.reverse` doesn't need one.
 
-**Pipe + `Result.and_then`/`Result.map` is the house style for
-chaining fallible calls**. Plum has no `?`/early-return (deliberately
-not built, see DESIGN.md's own section: it would need a `return`
-statement the language doesn't have at all, plus a `From`-style error-
-conversion mechanism the closed trait set has no room for):
+Use `Result.and_then` to chain calls that can fail, and `Result.map` to
+transform a successful value. Both pass an existing error through to the
+caller.
 
 ```plum fragment
 Net.write(fd, request)
@@ -576,12 +551,8 @@ Net.write(fd, request)
     |> Result.and_then(_, parse_response)
 ```
 
-reads top-to-bottom instead of the nested-`match` alternative
-(`match x { Err(e) => Err(e), Ok(v) => match ... }`). It has one real
-limit worth knowing: a later step needing a value from TWO steps back
-can't stay flat; wrap that one step in a closure so the earlier
-binding stays in scope via capture (`Result.and_then(_, |head| Result
-.map(read_body(head), |body| Response { head, body }))`).
+Wrap steps in a closure when a later call needs an earlier successful
+value.
 
 ## Strings
 

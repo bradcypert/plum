@@ -7,7 +7,7 @@
   {{ end }}
   {{ .Content }}
   {{ with .Params.sourcefile }}
-    <p class="provenance">Generated from <code>{{ . }}</code> in the repository.</p>
+    <p class="provenance"><a href="{{ $.Site.Params.repo }}/blob/main/{{ . }}">View this page on GitHub</a></p>
   {{ end }}
 </article>
 {{ end }}

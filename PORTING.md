@@ -1,42 +1,23 @@
 # Porting Plum to other platforms
 
-Plum began as Linux x86_64 only. This is the record of what that
-actually meant, what has been fixed, and what is left, written from
-measurements of this tree rather than from expectations, because the
-first attempt at guessing (see `MAINTENANCE.md`, "hand-kept gap lists
-were wrong three times") was wrong three times.
+This page describes platform support and records the work needed to port
+the compiler and runtime. For supported release downloads, see
+[Install](INSTALL.md#platforms). For cross-compilation commands, see
+[Running programs](RUNNING.md#building-for-another-platform).
 
 ## Support tiers
 
-The planned bare-metal profile has a separate
-[x86-64 freestanding target and kernel ABI contract](docs/freestanding-x86_64.md).
-Its experimental object/link pipeline selects a core-only runtime and requires
-kernel-supplied hooks. It does not yet provide boot support or add a supported
-platform tier.
-
-The rule the release workflow already enforced, now stated as a
-promise: **a platform is published only once something in CI builds and
-runs real programs on it.** Nothing ships that is merely expected to
-work.
-
-| Tier | Meaning | Platforms |
+| Tier | Validation | Platforms |
 |---|---|---|
-| 1 | Full harness suite green in CI. Binaries published. | Linux x86_64, Linux arm64 |
-| 2 | `bootstrap/platform-smoke` green in CI. Binaries published. | macOS arm64, macOS x86_64, Windows x86_64 |
-| 3 | Expected to work. Untested, unpublished, no promise. | — |
+| 1 | Full harness suite, including AddressSanitizer and leak detection | Linux x86_64 and arm64 |
+| 2 | Platform smoke tests | macOS arm64 and x86_64, Windows x86_64 |
 
-macOS arm64 and Windows x86_64 run on every push. macOS x86_64 runs
-only on a release tag: Intel Mac runners are scarce enough that the job
-queued for hours, and a straggler blocks log downloads for the whole
-run. Publishing an Intel binary still requires it to pass.
+Intel macOS smoke tests run for releases. Windows releases use the
+MSYS2/MinGW toolchain. The experimental
+[freestanding x86-64 target](docs/freestanding-x86_64.md) has a separate
+runtime contract.
 
-Tier 2 is a real step down from tier 1 and the difference is worth
-knowing: tier 1 runs 61 fixtures under AddressSanitizer with
-`detect_leaks=1`, and Plum is refcounted, so a leak there is a
-*miscompile*, not untidiness. LeakSanitizer does not exist on Darwin at
-all. Tier 2 therefore establishes "these programs build and print the
-right answer" and not "the refcounting is correct". Correctness is
-established on Linux and assumed to carry.
+The remaining sections record porting work and earlier investigations.
 
 ## What is actually platform-specific
 

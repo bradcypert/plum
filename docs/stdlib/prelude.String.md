@@ -91,16 +91,8 @@ lines up on its left edge rather than drifting.
 
 ## `let String.hash (s: String): Int`
 
-A hash of the string's bytes, for bucketing.
-
-Not stable across releases and not cryptographic — do not persist
-it, and do not use it for anything security-related.
-
-Borrows input and allocates no temporary storage while hashing.
-
-FNV-1a, kept in Plum now that `Int.wrapping_mul` can express its
-modulo-2^64 multiply. The final sign-bit mask is required: `Map`
-uses the result with `%`, which needs a non-negative index.
+Returns a nonnegative hash for bucketing. The result may change
+between releases. Use `Crypto.sha256` for a stable cryptographic hash.
 
 <a id="String.is_ascii_ws"></a>
 
@@ -219,36 +211,18 @@ this is the cheap direction.
 
 ## `let String.parse_int (s: String): Result[Int, String]`
 
-Parses a decimal integer, with an optional leading `-`.
-
-`Err` on anything else, including an empty string, surrounding
-spaces, and a number too large for an `Int`. No `0x` or `0b`
-prefixes — this is the inverse of `to_string`, not a literal
-parser. Scans ASCII digits directly without a character array;
-the first invalid character keeps the existing diagnostic.
+Parses ASCII decimal digits with an optional leading `-`.
+Returns `Err` for empty input, spaces, base prefixes, or a value
+outside the range of `Int`.
 
 <a id="String.parse_float"></a>
 
 ## `let String.parse_float (s: String): Result[Float, String]`
 
-`String.parse_float` DELEGATES to the JSON number parser below,
-exactly as the real prelude does.
+Parses a decimal float such as `-1.5` or `1e3`. The entire string
+must be a number, with no surrounding whitespace.
 
-It used to have a hand-written parser here, on the reasoning that
-dragging a JSON parser in to read a float would be absurd. That
-reasoning cost twice. The hand-written version accumulated the
-fraction digit by digit against a repeatedly-divided 0.1, so
-`0.000001` parsed as 1.0000000000000002e-06, invisible until
-floats started printing every digit that matters. And its own
-comment admitted the second cost: "no exponent, which is a real
-narrowing, stated rather than discovered". Stated, but it made
-the two compilers DISAGREE. `String.parse_float("1e3")` gave
-1000 under the real compiler and an error here.
-
-The JSON parser was already in this same prelude, already
-handling exponents, already correct. Reusing it is not absurd;
-writing a second one was.
-Overflow returns `Err`; underflow follows binary64 rounding to a
+Overflow returns `Err`. Underflow follows binary64 rounding to a
 subnormal value or signed zero.
 
 <a id="String.trim_start"></a>

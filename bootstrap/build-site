@@ -49,23 +49,23 @@ page() {
 
 echo "prose:"
 page INSTALL.md  install  "Install" \
-     "One binary, and clang." true
+     "Install Plum and run your first program." true
 page TUTORIAL.md tutorial "Tutorial" \
-     "From \`plum new\` to a program with tests, in twenty minutes." true
+     "Write, test, and build a Plum program." true
 page LANGUAGE.md language "Language tour" \
-     "The whole language, one feature at a time." true
+     "Learn Plum syntax and features through examples." true
 page MODULES.md  modules  "Modules" \
-     "How code is organised, and what the standard library gives you." true
+     "Organize your code, use the standard library, and add dependencies." true
 page RUNNING.md  running  "Running programs" \
-     "Building, running, cross-compiling, and the worked examples." true
+     "Run a project or build a native executable." true
 page TOOLING.md  tooling  "Tooling" \
-     "Tests, formatting, the language server, and debug builds." true
+     "Check, test, format, and debug Plum code." true
 page GRAMMAR.md  grammar  "Grammar" \
-     "The whole language, as a grammar." true
+     "A syntax reference in EBNF." true
 page VISION.md   vision   "Vision" \
-     "What Plum is for, and what it is deliberately not." false
+     "Plum's design goals." false
 page PORTING.md  porting  "Porting" \
-     "What a new platform costs, and what is already paid." true
+     "Platform support and compiler porting notes." true
 
 # --- Prose site ---------------------------------------------------
 

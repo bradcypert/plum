@@ -8,21 +8,8 @@ Part of [`Time`](Time.md).
 
 ## `struct Duration`
 
-A length of time, held as NANOSECONDS.
-
-A real type rather than an `Int` of milliseconds, because a
-bare number does not say which unit it is and every caller has
-to agree by convention. `#7` will want timeouts, `Http` will
-want them, `Terminal` will want them, and the alternative is
-each module growing its own `timeout_ms: Int` that cannot be
-passed to the others.
-
-The field is PRIVATE: a `Duration` is built through a
-constructor that names its unit, which is the whole point of
-having the type. Nanoseconds internally because a signed 64-bit
-count of them spans ~292 years, which is more than any duration
-needs, and because losing sub-millisecond precision would make
-the type useless for the timing code that wants it most.
+A signed span of time stored in nanoseconds. Construct it with a
+function that names the unit, such as `Time.millis(250)`.
 
 <a id="Duration.as_nanos"></a>
 

@@ -1,15 +1,8 @@
-/// The runtime primitive. Intercepted by `cg_runtime_fn`, which keys
-/// on the bare name and so does not care that it now lives in a
-/// module rather than in the prelude.
+/// Clocks, durations, and UTC date formatting. Add `use Time;` to use
+/// this module. Use `Time.instant` and `Time.since` to measure elapsed time.
 let os_time_raw (ignored: Bool): Int = 0
 
 /// Seconds since the Unix epoch, from the system clock.
-///
-/// Seconds, and an `Int`, because that is what every platform's
-/// `time()` agrees on. Anything richer (a calendar date, a
-/// timezone, a formatted string) is a library on top of this and
-/// not a runtime concern; the primitive is the part a program
-/// cannot write for itself.
 pub let now (): Int = os_time_raw(true)
 
 // --- Durations and clocks ---
@@ -24,21 +17,8 @@ extern "C" {
     fn time_sleep_nanos(n: Int) -> Int;
 }
 
-/// A length of time, held as NANOSECONDS.
-///
-/// A real type rather than an `Int` of milliseconds, because a
-/// bare number does not say which unit it is and every caller has
-/// to agree by convention. `#7` will want timeouts, `Http` will
-/// want them, `Terminal` will want them, and the alternative is
-/// each module growing its own `timeout_ms: Int` that cannot be
-/// passed to the others.
-///
-/// The field is PRIVATE: a `Duration` is built through a
-/// constructor that names its unit, which is the whole point of
-/// having the type. Nanoseconds internally because a signed 64-bit
-/// count of them spans ~292 years, which is more than any duration
-/// needs, and because losing sub-millisecond precision would make
-/// the type useless for the timing code that wants it most.
+/// A signed span of time stored in nanoseconds. Construct it with a
+/// function that names the unit, such as `Time.millis(250)`.
 pub struct Duration { nanos: Int }
 
 /// A point on the MONOTONIC clock, whose origin is deliberately
@@ -51,10 +31,8 @@ pub struct Duration { nanos: Int }
 /// `Duration`. This is independent of the wall clock and the year 2262.
 pub struct Instant { nanos: Int }
 
-/// Constructors, each naming its unit. Multiplication can overflow,
-/// and Plum aborts on integer overflow rather than wrapping, so
-/// `Time.seconds(10000000000)` is a crash and not a silently wrong
-/// duration.
+/// A duration of `n` nanoseconds. Constructors for larger units
+/// panic if conversion to nanoseconds overflows.
 pub let nanos (n: Int): Duration = Duration { nanos: n }
 
 /// A duration of `n` microseconds. Negative durations are allowed and mean
