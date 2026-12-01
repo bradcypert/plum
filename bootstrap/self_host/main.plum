@@ -4775,7 +4775,7 @@ let fmt_one (file: SourceFile) (write: Bool) (check: Bool): Int = {
                     0
                 }
             }
-            else if lexer.token_texts(out) != lexer.token_texts(src) {
+            else if !lexer.matches_token_texts(src, lexer.token_texts(out)) {
                 println(
                     "fmt: refusing to write ${path}: formatting changed the token stream, which is a bug in a rule"
                 );
