@@ -1,28 +1,22 @@
-# A tour of Plum in twenty minutes
+# Plum tutorial
 
-This walks from nothing to a program you would recognise as real. Every
-snippet is a complete program. Copy it into `main.plum` and run it.
+This tutorial starts with a new project and ends with a tested native
+executable. Follow the [installation guide](INSTALL.md) if you need to
+set up Plum or Clang.
 
-If you have not installed Plum yet:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/bradcypert/plum/main/install.sh | sh
-```
-
-You also need `clang` on your PATH. Plum shells out to it to assemble
-and link; that is the whole toolchain.
-
-## 1. A project
+## 1. Create a project
 
 ```sh
 plum new hello
-plum run hello
+cd hello
+plum run .
 ```
 
-A project is a **directory**, not a manifest file. There is nothing to
-configure. `plum new` writes one `main.plum`, and that is the project.
+`plum new` creates `hello/main.plum`. The starter prints `hello, plum`.
+Stay in `hello` and replace `main.plum` with each example in turn, then
+run `plum run .` to see the result.
 
-## 2. Functions, and types you mostly do not write
+## 2. Functions and type inference
 
 ```plum
 let double (n: Int): Int = n * 2
@@ -37,9 +31,8 @@ let main (): Unit = println(double(21).to_string())
 Parameter and return types are annotations you write on purpose;
 everything inside is inferred. `let total = double(21)` needs no type.
 
-A function body is an **expression**, not a block of statements, which
-is why there is no `return`. `{ ... }` is itself an expression whose
-value is its last line:
+A function returns the value of its body. In a block, the final
+expression gives the block its value.
 
 ```plum
 let describe (n: Int): String = {
@@ -72,8 +65,8 @@ let main (): Unit = {
 11, 12
 ```
 
-Values are immutable. `shifted` builds a new `Point` rather than
-changing one, and `p` is still `{1, 2}` afterwards.
+`shifted` returns a new `Point`. The original `p` still has coordinates
+`(1, 2)`.
 
 To change one field of a big struct, use functional update. `..base`
 fills in the rest:
@@ -92,7 +85,7 @@ let main (): Unit = {
 localhost:8080
 ```
 
-## 4. Enums, and matches that cannot forget a case
+## 4. Enums and pattern matching
 
 ```plum
 enum Shape {
@@ -118,14 +111,13 @@ Delete the `Rect` arm and the compiler stops you:
 error: match is not exhaustive — missing variant(s): Rect
 ```
 
-That is the point of enums here. A new variant added a year later
-becomes a compile error in every place that has to care, instead of a
-bug you find in production.
+The compiler checks matches for exhaustiveness, including after you
+add a variant to an enum. Restore the `Rect` arm to run the program again.
 
-## 5. There is no null
+## 5. Option and Result
 
-A value that might be missing is an `Option[T]`, and the only way to
-read it is to handle both cases.
+Use `Option[T]` for a value that may be absent. Match on `Some(value)`
+or `None` to handle both cases.
 
 ```plum
 let main (): Unit = {
@@ -157,7 +149,7 @@ let main (): Unit = {
 42
 ```
 
-When you genuinely do not care, `unwrap_or` takes a fallback:
+Use `unwrap_or` when you have a fallback value.
 
 ```plum
 let main (): Unit =
@@ -168,7 +160,7 @@ let main (): Unit =
 0
 ```
 
-## 6. Arrays, and the method rule
+## 6. Arrays and methods
 
 ```plum
 let main (): Unit = {
@@ -184,11 +176,9 @@ let main (): Unit = {
 20
 ```
 
-`xs.map(f)` and `Array.map(xs, f)` are the same call. **A method is a
-namespaced function whose first parameter is the receiver**, so
-anything named `Array.<name>` is a method on arrays, `String.<name>`
-is a method on strings, and a function you write yourself is no
-different:
+`xs.map(f)` is shorthand for `Array.map(xs, f)`. You can use the same
+syntax for your own types. Define a function under the type's name with
+the receiver as its first parameter.
 
 ```plum
 struct Point { x: Int, y: Int }
@@ -202,7 +192,7 @@ let main (): Unit = println(Point { x: 3, y: 4 }.magnitude_squared().to_string()
 25
 ```
 
-## 7. Getting it wrong
+## 7. Read compiler errors
 
 Type errors point at the source and say what they wanted:
 
@@ -220,8 +210,9 @@ zero stops too.
 
 ## 8. Tests
 
-Any zero-argument function named `test_*` is a test. `plum new` writes
-one for you.
+The starter project includes a test. To add your own, write a
+top-level function named `test_*` that takes no arguments and returns
+`Unit`. Replace `main.plum` with this example.
 
 ```plum
 let double (n: Int): Int = n * 2
@@ -233,7 +224,7 @@ let test_double_zero (): Unit = assert_eq(double(0), 0)
 ```
 
 ```sh
-plum test hello
+plum test .
 ```
 
 ```
@@ -247,22 +238,19 @@ test result: ok. 2 passed; 0 failed
 Each test runs in its **own process**, so one that crashes does not take
 the rest of the run with it.
 
-## 9. A binary
+## 9. Build an executable
 
 ```sh
-plum build hello -o hello/out
-./hello/out
+plum build . -o out
+./out
 ```
 
-`run` and `build` compile the same way and differ only in whether the
-binary is kept. There is no interpreter, so nothing can behave one way
-under one and differently under the other.
+`plum build` keeps the executable so you can run it again. On Windows,
+use `-o out.exe` and run `./out.exe`.
 
 ## Where to go next
 
-- **[README.md](README.md)** is the reference: modules, the standard
-  library, concurrency, the C FFI, and the editor integration.
-- **`examples/`** holds nine real projects, from a JSON round-trip to an
-  HTTP server to an asteroids game.
-- **`plum lsp`** is a language server with live diagnostics, hover and
-  completion. See the README's "Editor support".
+- [Language tour](LANGUAGE.md) for types, generics, concurrency, and C interop.
+- [Modules and packages](MODULES.md) for organizing a larger project.
+- [Tooling](TOOLING.md) for formatting, testing, and editor setup.
+- [Runnable examples](RUNNING.md#examples) and the [API reference](docs/stdlib/).

@@ -46,9 +46,8 @@ fail=0
 # being checked -- which is exactly the failure this harness exists to
 # prevent, applied to itself.
 #
-# README.md is added on top because it is the front door and is not a
-# site page.
-docs="README.md $(awk '/^page /{print $2}' bootstrap/build-site)"
+# The repository README and the home page are authored separately.
+docs="README.md site/content/_index.md $(awk '/^page /{print $2}' bootstrap/build-site)"
 
 for doc in $docs; do
     [ -f "$doc" ] || { echo "doc-check: $doc does not exist"; fail=1; continue; }

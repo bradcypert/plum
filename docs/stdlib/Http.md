@@ -42,13 +42,13 @@ carries the bytes that arrived alongside the headers.
 
 ## `let request (method: String) (url: String) (headers: Array[Header]) (body: Bytes): Result[Response, String]`
 
-Sends a request with a raw byte body over HTTP or HTTPS.
-Encode text with String.as_bytes(); decode the reply with Response.text.
-Reads use bounded chunks, but the complete body is buffered in memory.
-There is currently no total header/body size limit or streaming API.
+Sends a request with a raw byte body. Use `String.as_bytes` to
+encode text and `Response.text` to decode the reply as UTF-8.
+HTTPS verifies the server's certificate and hostname using the
+platform trust store.
 
-Sends a request over HTTP or HTTPS. HTTPS verifies the peer's
-certificate and hostname using the native TLS trust-store integration.
+The complete response is buffered in memory. There is no total
+header or body size limit.
 
 Invalid URL text, methods, header names, and header values return Err
 before connecting. Caller Host, Content-Length and Transfer-Encoding
@@ -71,10 +71,8 @@ Fetches a URL and reads the whole response.
 Supports both `http://` and `https://`; HTTPS uses the native TLS
 transport with platform trust-store and hostname verification.
 
-Redirects are NOT followed: a 301 or 302 comes back as itself, with
-its `Location` header, so the caller decides. Following one changes
-which host you are talking to, which is not a decision a library
-should make quietly.
+Returns redirect responses with their `Location` header. The caller
+decides whether to follow them.
 
 <a id="post"></a>
 
@@ -90,10 +88,9 @@ Redirects are not followed — see `Http.get`.
 
 ## `let serve_once (port: Int) (handler: (Request) -> Response): Result[Unit, String]`
 
-Handles exactly ONE connection then returns — listens, accepts once,
-closes both the connection and the listening socket, and gives back
-whatever `http_handle_connection` produced. Invalid handler headers
-return Err without writing response bytes; the connection is closed.
+Listens on the given port and handles one connection. Both sockets
+are closed before it returns. Invalid handler headers return `Err`
+without writing response bytes.
 Status codes must be 200..599: informational-only handler responses and
 successful CONNECT tunnels return Err without writing response bytes.
 HEAD, 204, and 304 suppress the handler's body. HEAD reports its byte
@@ -110,10 +107,6 @@ HTTP/1.1 Expect: 100-continue is acknowledged before waiting for content;
 unsupported expectations receive 417. HTTP/1.0 expectations are ignored.
 HTTP/1.0 may omit Host. Present Host values use URI host
 syntax, including empty values, IP literals, and optional decimal ports.
-Real, useful on its own
-(a one-shot server, or a test fixture — this is what THIS module's
-own tests exercise directly), not just a building block for `http_
-serve` below.
 
 <a id="serve"></a>
 

@@ -1002,6 +1002,19 @@ measure it separately rather than confusing executable size with runtime
 memory. The tool measures compiler invocations, not application runtime RSS.
 
 
+## Build-cache validation
+
+`bootstrap/build-cache-check --require-objects` is used in the pinned
+Clang 18 Linux job to require object reuse. It checks linked Plum and C
+debug locations on cold and warm runs, including after edits. Ordinary
+platform runs also exercise fallback when object reuse is unavailable.
+
+On an idle host, use
+`bootstrap/measure-build-cache --baseline <original-compiler> --out <report.json>`
+to compare uncached, cold, warm, and edited builds. The harness compares
+LLVM IR for identical inputs and records compiler digests, timings and
+phase profiles. See the [build-cache results](docs/issue-63-results.md).
+
 ## Windows native-object cache validation
 
 `bootstrap/build-cache-check ./sh.real --require-objects` requires LLVM
