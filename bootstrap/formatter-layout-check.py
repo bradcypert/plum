@@ -71,4 +71,13 @@ with tempfile.TemporaryDirectory(prefix="plum-format-layout-") as temp:
     assert actual == expected
     assert format_source(root, actual)[0] == actual
 
+    # The first spacing edit must preserve the preceding Unicode bytes and CRLF.
+    prefix = 'let prefix (): String = "λ🙂"\r\n'
+    comment = '// λ🙂 stays\r\n'
+    source = prefix + comment + 'let arithmetic (a: Int): Int = a-1 * -2\r\n'
+    expected = prefix + '\r\n' + comment + 'let arithmetic (a: Int): Int = a - 1 * -2\r\n'
+    actual, _ = format_source(root, source)
+    assert actual == expected
+    assert format_source(root, actual)[0] == actual
+
 print("formatter-layout: deep indentation, dense lines, source offsets and allocation ceiling passed")
