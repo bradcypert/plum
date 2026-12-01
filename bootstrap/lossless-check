@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # Does the token stream still contain the whole file?
 #
-# `plum relex FILE` writes back what the tokens say the file was: for
-# each token, the GAP before it and then its own source text, both read
-# straight out of the original by character offset. Nothing is
-# reprinted from a token's VALUE, which is the point -- `TokInt(1000)`
-# is what both `1000` and `1_000` lex to, and `TokStr` holds decoded
-# text rather than the escapes that produced it.
+# `plum relex FILE` checks that ordered token and gap ranges cover the
+# original bytes before writing them back. It uses source ranges so the
+# original spelling survives for both spellings of `TokInt(1000)` and
+# for `TokStr` values with escapes.
 #
 # A byte-identical answer proves COVERAGE: every character of the file
 # is either inside a token or inside a gap, and the gaps come back
