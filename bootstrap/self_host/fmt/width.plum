@@ -14,8 +14,9 @@ struct WidthLayout {
 }
 
 let format_width_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
-    let lexed = lexer.tokenize_spanned_at(src, path);
-    let source = source_of(src, lexed.starts);
+    let chars = lexer.source_chars(src);
+    let lexed = lexer.tokenize_chars_at(src, path, chars);
+    let source = source_of_chars(chars, lexed.starts);
     let empty: Map[Int, Int] = Map.new(());
     let closes = matching_groups(lexed, 0, [], empty);
     let headers: Map[Int, Int] = Map.new(());
