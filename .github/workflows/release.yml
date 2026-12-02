@@ -38,10 +38,8 @@
 # for single downloads BY ID, which `publish` does not do (it downloads
 # everything into one directory and flattens it with `find`).
 #
-# Windows builds under MSYS2/MinGW. It runs `platform-smoke` only, like
-# macOS, for the same reason: the rest of `bootstrap/` is Linux-only
-# development tooling. Its archive carries `plum.exe`, which
-# `package-release` names from the platform slug.
+# Windows builds and packages under MSYS2/MinGW. Two smoke shards
+# validate the `plum.exe` in that archive before it can be published.
 name: release
 
 on:
@@ -255,7 +253,7 @@ jobs:
 
   windows:
     needs: version
-    name: windows x86_64
+    name: build and package Windows x86_64
     runs-on: windows-latest
     # A runner that never arrives must fail fast rather than hold the
     # release for GitHub's 24-hour default. See the macos-13 note above.
@@ -288,9 +286,6 @@ jobs:
           ./bootstrap/from-seed -o sh.seed
           ./sh.seed build bootstrap/self_host -o sh.real
 
-      - name: validate
-        run: ./bootstrap/platform-smoke ./sh.real
-
       # The archive is a .tar.gz like every other platform's. Windows
       # has shipped `tar` in-box since Windows 10 1803, so this needs no
       # extra tool -- and one archive format keeps `package-release`,
@@ -304,9 +299,58 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  windows-smoke:
+    name: Windows release smoke (${{ matrix.shard }}/2)
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-lld
+            git
+            diffutils
+            tar
+            python
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plum-x86_64-windows
+          path: windows-release
+
+      - name: verify and test the Windows release archive
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          SMOKE_SHARD: ${{ matrix.shard }}
+          PLUM_CI_TIMINGS: "1"
+        run: |
+          set -euo pipefail
+          archive="plum-${RELEASE_TAG#v}-x86_64-windows"
+          (
+            cd windows-release
+            sha256sum --check "$archive.tar.gz.sha256"
+            tar -xzf "$archive.tar.gz"
+          )
+          ./bootstrap/platform-smoke "./windows-release/$archive/plum.exe" --shard "$SMOKE_SHARD/2"
+
   publish:
     name: publish
-    needs: [linux, linux-arm64, macos, windows]
+    needs: [linux, linux-arm64, macos, windows, windows-smoke]
     runs-on: ubuntu-latest
     # A runner that never arrives must fail fast rather than hold the
     # release for GitHub's 24-hour default. See the macos-13 note above.
