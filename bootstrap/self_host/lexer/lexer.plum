@@ -790,12 +790,23 @@ pub let tokenize_fragment_at
     (path: String)
     (base: Int): LexedSource
 = {
-    let ctx = LexContext {
+    tokenize_chars(chars_of(fragment), LexContext {
         source: source,
         path: path,
         base: base
-    };
-    let chars = chars_of(fragment);
+    })
+}
+
+// A caller with random-access text can tokenize its existing character
+// units. The source is the String from which it obtained those units.
+pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String]): LexedSource =
+    tokenize_chars(chars, LexContext {
+        source: source,
+        path: path,
+        base: 0
+    })
+
+let tokenize_chars (chars: Array[String]) (ctx: LexContext): LexedSource = {
     let mut pos = 0;
     let mut acc = [];
     let mut starts = [];

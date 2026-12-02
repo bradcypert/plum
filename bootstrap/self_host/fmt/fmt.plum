@@ -20,14 +20,15 @@ struct Source {
     token_starts: Array[Int]
 }
 
-let source_of (src: String) (token_starts: Array[Int]): Source = {
-    let text = chars_of(src);
+let source_of (src: String) (token_starts: Array[Int]): Source =
+    source_of_chars(chars_of(src), token_starts)
+
+let source_of_chars (text: Array[String]) (token_starts: Array[Int]): Source =
     Source {
         text: text,
         lines: collect_lines(text, 0, [0]),
         token_starts: token_starts
     }
-}
 
 let collect_lines (text: Array[String]) (at: Int) (acc: Array[Int]): Array[Int] =
     if at >= text.len() { acc }
