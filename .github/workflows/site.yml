@@ -81,7 +81,7 @@ jobs:
       - name: check search, editions, and the CLI guide
         run: |
           node bootstrap/site-search-test.js site/public
-          python3 bootstrap/site-test.py site/public ./plum
+          python3 bootstrap/site-test.py site/public ./plum "$PLUM_STABLE"
 
       - name: check the highlighter round-trips
         run: PLUM=./plum ./bootstrap/highlight-check
