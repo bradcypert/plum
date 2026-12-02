@@ -250,6 +250,7 @@ use `-o out.exe` and run `./out.exe`.
 
 ## Where to go next
 
+- [Build a JSON file checker](JSON_CLI.md) to practice file I/O and error handling.
 - [Language tour](LANGUAGE.md) for types, generics, concurrency, and C interop.
 - [Modules and packages](MODULES.md) for organizing a larger project.
 - [Tooling](TOOLING.md) for formatting, testing, and editor setup.

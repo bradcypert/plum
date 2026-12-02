@@ -1,5 +1,14 @@
 {{ define "main" }}
 <article>
+  {{ with .Params.sourcefile }}
+    <p class="docs-version">Development docs.
+      {{ with $.Site.Params.stableversion }}
+        <a href="/api/stable/index.html">Release API {{ . }}</a>
+      {{ else }}
+        <a href="{{ $.Site.Params.repo }}/releases/latest">Latest release</a>
+      {{ end }}
+    </p>
+  {{ end }}
   <h1>{{ .Title }}</h1>
   {{ with .Params.blurb }}<p class="blurb">{{ . }}</p>{{ end }}
   {{ if .Params.toc }}

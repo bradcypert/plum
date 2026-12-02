@@ -44,6 +44,7 @@ plum new hello && cd hello && plum run .
 | Guide | Covers |
 |---|---|
 | [Tutorial](TUTORIAL.md) | Create a project, write tests, and build an executable. |
+| [Build a JSON file checker](JSON_CLI.md) | Build a CLI that reads and validates a JSON file. |
 | [Language tour](LANGUAGE.md) | Functions, types, pattern matching, generics, concurrency, and C interop. |
 | [Modules](MODULES.md) | Organize code and add dependencies. |
 | [Running programs](RUNNING.md) | Run and build projects, cross-compile, and try the examples. |

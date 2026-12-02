@@ -54,8 +54,8 @@ plum fmt --check .       # list files that need formatting and exit nonzero
 ```
 
 Pass either a file or a directory. Formatting uses four-space indentation
-and targets 100 columns. It preserves comment text and literals. Editor
-formatting uses the same rules.
+and targets 100 columns. It preserves comment text and literals. Enable
+format on save in your editor to use the same formatter.
 
 To keep the layout of the next definition, statement, or expression, put
 `// fmt: skip` on its own line immediately above the construct, including

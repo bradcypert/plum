@@ -4,6 +4,7 @@
     {{ range .Site.Menus.main }}
       <a href="{{ .URL | relURL }}"{{ if $.IsMenuCurrent "main" . }} aria-current="page"{{ end }}>{{ .Name }}</a>
     {{ end }}
+    <a href="/search/">Search</a>
     <a href="{{ .Site.Params.repo }}">Source</a>
   </nav>
 </header>

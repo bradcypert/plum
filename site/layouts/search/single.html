@@ -1,0 +1,23 @@
+{{ define "main" }}
+<article class="docs-search">
+  <h1>Search Plum docs</h1>
+  <form class="site-search" action="/search/" data-search-page>
+    <label for="q">Search guides and API</label>
+    <div class="search-fields">
+      <input type="search" id="q" name="q" placeholder="Try read a file or parse JSON" autocomplete="off">
+      <button type="submit">Search</button>
+    </div>
+    {{ with .Site.Params.stableversion }}
+    <label for="channel">API version</label>
+    <select id="channel" name="channel">
+      <option value="development">Development</option>
+      <option value="stable">Release {{ . }}</option>
+    </select>
+    {{ end }}
+  </form>
+  <p data-search-status role="status"></p>
+  <ol class="doc-results" data-search-results></ol>
+  <noscript>Browse the <a href="/tutorial/">tutorial</a> or the <a href="/api/index.html">API reference</a>.</noscript>
+</article>
+<script src="/docs-search.js" defer></script>
+{{ end }}

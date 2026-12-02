@@ -1,31 +1,26 @@
 #!/usr/bin/env bash
 # Builds plumlang.org into `site/public`.
 #
-# Two generators, one tree:
+# Hugo renders the guides. Plum generates one API reference per supplied
+# compiler. The site build adds hosted navigation and search to both.
 #
-#   Hugo         prose, from `site/content` -- most of which is copied
-#                out of the repository root Markdown by this script, so
-#                each document has exactly one source of truth.
-#   `plum doc`   the API reference, verbatim into `public/api`.
-#   `plum highlight`
-#                the Plum code blocks in the prose, after Hugo has
-#                rendered them -- Chroma has no Plum lexer, and the
-#                compiler's own is the only one that cannot be wrong.
-#
-# The reference is deliberately not run through Hugo. It is the
-# compiler's own output, and it has to look here exactly as it looks
-# for someone who ran `plum doc` on their own package -- otherwise the
-# site quietly stops being a demonstration of the tool it documents.
-#
-#   bootstrap/build-site           # build into site/public
-#   bootstrap/build-site --serve   # build, then `hugo server` for local work
+#   PLUM=./plum PLUM_STABLE=/path/to/release/plum bootstrap/build-site
+#   bootstrap/build-site --serve   # serve the completed output on port 1313
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 plum="${PLUM:-./sh}"
-repo="https://github.com/bradcypert/plum"
+stable_version=""
+if [ -n "${PLUM_STABLE:-}" ]; then
+    version_output="$("$PLUM_STABLE" version)" || exit 1
+    if [[ ! "$version_output" =~ ^plum\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+        echo "build-site: unexpected release compiler version: $version_output" >&2
+        exit 1
+    fi
+    stable_version="v${BASH_REMATCH[1]}"
+fi
 
 if ! command -v hugo >/dev/null 2>&1; then
     echo "build-site: hugo is not on PATH" >&2
@@ -52,6 +47,8 @@ page INSTALL.md  install  "Install" \
      "Install Plum and run your first program." true
 page TUTORIAL.md tutorial "Tutorial" \
      "Write, test, and build a Plum program." true
+page JSON_CLI.md json-cli "Build a JSON file checker" \
+     "Build a native CLI that reads and validates a JSON file." true
 page LANGUAGE.md language "Language tour" \
      "Learn Plum syntax and features through examples." true
 page MODULES.md  modules  "Modules" \
@@ -70,23 +67,29 @@ page PORTING.md  porting  "Porting" \
 # --- Prose site ---------------------------------------------------
 
 echo "hugo:"
-hugo --source site --minify --quiet || exit 1
+HUGO_PARAMS_STABLEVERSION="$stable_version" hugo --source site --minify --quiet || exit 1
 
 # --- API reference ------------------------------------------------
 #
 # After Hugo, because `cleanDestinationDir` empties `public` first.
 echo "reference:"
 "$plum" doc --stdlib --html -o site/public/api --home "Plum=/" || exit 1
+if [ -n "$stable_version" ]; then
+    "$PLUM_STABLE" doc --stdlib --html -o site/public/api/stable --home "Plum=/" || exit 1
+fi
 
 # Chroma has no Plum lexer, so Hugo left the ```plum fences plain.
 # The compiler highlights them, after the fact, with its own lexer.
 echo "highlighting:"
 PLUM="$plum" python3 bootstrap/highlight-site site/public || exit 1
 
+echo "navigation, search and sitemap:"
+python3 bootstrap/site_index.py site/public "$stable_version" || exit 1
+
 pages=$(find site/public -name '*.html' | wc -l | tr -d ' ')
 echo "built ${pages} page(s) into site/public"
 
 if [ "${1:-}" = "--serve" ]; then
     echo "serving http://localhost:1313/ (the reference is at /api/index.html)"
-    hugo server --source site --disableFastRender
+    python3 -m http.server --bind 127.0.0.1 --directory site/public 1313
 fi

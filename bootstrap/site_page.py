@@ -14,6 +14,7 @@ GitHub rather than a dead relative path.
 
     bootstrap/site_page.py LANGUAGE.md language "Language tour" "..." true
 """
+import json
 import re
 import sys
 
@@ -22,6 +23,7 @@ REPO = "https://github.com/bradcypert/plum"
 # Root documents that ARE published as site pages.
 PAGES = {
     "TUTORIAL.md": "/tutorial/",
+    "JSON_CLI.md": "/json-cli/",
     "GRAMMAR.md": "/grammar/",
     "VISION.md": "/vision/",
     "PORTING.md": "/porting/",
@@ -86,7 +88,8 @@ def main() -> int:
 
     print("---")
     print(f'title: "{title}"')
-    print(f'blurb: "{blurb}"')
+    print(f'blurb: {json.dumps(blurb)}')
+    print(f'description: {json.dumps(blurb)}')
     print(f"toc: {toc}")
     print(f'sourcefile: "{src}"')
     print("---")

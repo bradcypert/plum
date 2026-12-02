@@ -1,13 +1,8 @@
 # plumlang.org
 #
 # Prose lives here; the API reference does not. `plum doc --stdlib --html`
-# emits the reference, and `bootstrap/build-site` drops it into `public/api`
-# after Hugo has run. Two generators, one tree, one deploy.
-#
-# The reference is deliberately NOT run through Hugo. It is the compiler's
-# own output, and the day it renders differently here than it does for a
-# user running `plum doc` on their own package is the day this site stops
-# being a demonstration of the tool.
+# emits the development and release references. The site build adds
+# navigation, search and page metadata to the hosted copies.
 
 baseURL = "https://plumlang.org/"
 languageCode = "en-us"
@@ -35,9 +30,10 @@ cleanDestinationDir = true
   lineNos = false
 
 [params]
-  description = "A small, self-hosted, ML-family language."
+  description = "Plum compiles to native executables and pairs pattern matching with automatic memory management."
+  stableversion = ""
   repo = "https://github.com/bradcypert/plum"
-  tagline = "Plum is an ML-family language with exhaustive pattern matching and native compilation."
+  tagline = "Plum is an ML-family language for building native command-line tools and programs. It uses exhaustive pattern matching and automatic memory management."
 
 [[params.facts]]
   title = "Self-hosted compiler"
