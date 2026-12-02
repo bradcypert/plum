@@ -415,20 +415,25 @@ let fail (msg: String): Unit = panic_raw(msg)
 // When it is unset -- a unit test, a caller that never set it -- the
 // message falls back to exactly what it printed before, so nothing
 // depends on this having been done.
+struct DocCursor {
+    offset: Int,
+    byte: Int
+}
+
 pub struct SourceContext {
     pub path: String,
     pub source: String,
-    pub chars: Array[String],
     pub starts: Array[Int],
-    pub ends: Array[Int]
+    pub ends: Array[Int],
+    doc_cursor: Ref[DocCursor]
 }
 
 let CTX: Ref[SourceContext] = ref(SourceContext {
     path: "",
     source: "",
-    chars: [],
     starts: [],
-    ends: []
+    ends: [],
+    doc_cursor: ref(DocCursor { offset: 0, byte: 0 })
 })
 
 pub let set_source_context
@@ -440,10 +445,28 @@ pub let set_source_context
     CTX.set(SourceContext {
         path: path,
         source: source,
-        chars: chars_of(source),
         starts: starts,
-        ends: ends
+        ends: ends,
+        doc_cursor: ref(DocCursor { offset: 0, byte: 0 })
     })
+
+let str_of_bytes_raw (bytes: Bytes): String = ""
+
+// Item starts arrive in source order. Remember the last gap's end so
+// a later declaration can continue from there. An earlier query starts
+// from the beginning of the source.
+let doc_gap (ctx: SourceContext) (from: Int) (to: Int): String = {
+    let bytes = ctx.source.as_bytes();
+    let saved = ctx.doc_cursor.get();
+    let cursor = if from >= saved.offset { saved } else { DocCursor { offset: 0, byte: 0 } };
+    let first = lexer.advance_source_units(bytes, cursor.byte, from - cursor.offset);
+    let last = lexer.advance_source_units(bytes, first, to - from);
+    if last < 0 { String.slice(ctx.source, from, to) }
+    else {
+        ctx.doc_cursor.set(DocCursor { offset: to, byte: last });
+        str_of_bytes_raw(bytes.slice(first, last))
+    }
+}
 
 // The `///` block immediately above the token at `pos`.
 //
@@ -463,11 +486,27 @@ pub let doc_before (pos: Int): String = {
         // a file happened to declare first -- and a module's first
         // declaration is exactly the one most likely to carry it.
         let from = if pos == 0 { 0 } else { ctx.ends[pos - 1] };
-        // String.slice decodes the whole string to characters. Doing that
-        // for every declaration made documentation extraction quadratic in
-        // source size, including the prelude on every cold compilation.
-        doc_lines_of(String.lines(Array.concat_all(Array.slice(ctx.chars, from, ctx.starts[pos]))))
+        let to = ctx.starts[pos];
+        // A doc marker takes at least three source units.
+        if to - from < 3 { "" } else { doc_lines_of(String.lines(doc_gap(ctx, from, to))) }
     }
+}
+
+pub let test_doc_cursor_preserves_gaps_and_source_context (): Unit = {
+    let source = "/// λ\r\n///   indented\r\npub let first = 1\r\n"
+        .concat("/// separated\r\n\r\nlet second = \"🦜\"\r\n")
+        .concat("// ordinary\r\n/// final\r\nlet third = 3\r\n");
+    let lexed = lexer.tokenize_spanned(source);
+    set_source_context("docs.plum", source, lexed.starts, lexed.ends);
+    let parsed = parse_program(lexed.tokens);
+    assert_eq(Array.map(parsed.items, |item| item.doc), ["λ\n  indented", "", "final"]);
+    assert_eq(doc_before(0), "λ\n  indented");
+
+    let new_source = "/// new source\nlet value = 1";
+    let other = lexer.tokenize_spanned(new_source);
+    set_source_context("other.plum", new_source, other.starts, other.ends);
+    assert_eq(doc_before(0), "new source");
+    set_source_context("", "", [], []);
 }
 
 // Walks the gap's lines BACKWARDS from the token, so only the run
@@ -2301,7 +2340,7 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
         desugar_interp_str_acc(parts, i + 2, Some(acc3))
     }
 
-// Reuse the original source/character array and restore the parent context
+// Reuse the original source and restore the parent context
 // after parsing. Nested interpolations therefore keep absolute file offsets.
 let reparse_interp_expr_at (src: String) (start: Int): PExpr = {
     let saved = CTX.get();
@@ -2312,9 +2351,9 @@ let reparse_interp_expr_at (src: String) (start: Int): PExpr = {
         CTX.set(SourceContext {
             path: saved.path,
             source: saved.source,
-            chars: saved.chars,
             starts: Array.map(spanned.starts, |i| start + i),
-            ends: Array.map(spanned.ends, |i| start + i)
+            ends: Array.map(spanned.ends, |i| start + i),
+            doc_cursor: saved.doc_cursor
         });
     } else { () };
     let value = match spanned.tokens[0] {
