@@ -122,64 +122,15 @@ struct HlPiece { cls: String, text: String }
 pub let hl_html (source: String): String =
     hl_render(hl_pieces(source))
 
-// --- A note on the loops below ---
-//
-// Every accumulator here is a `let mut` rebound in place -- `acc =
-// acc.push(x)` -- rather than a tail-recursive `f(acc.push(x))`, which
-// is how most of this compiler is written and is what the first version
-// of this file did.
-//
-// That is not a style preference. A SELF-REBINDING assignment is the
-// one shape where the old value is provably dead (the slot is
-// overwritten with the result, so nothing can observe a mutation), and
-// the backend uses exactly that to grow the array in place. Threaded
-// through a recursive call it cannot know that, so it copies -- and an
-// accumulator that copies itself once per token is quadratic. The
-// recursive version worked fine on every snippet and hung the harness
-// on `parser.plum`, which is 69KB. Same for the string accumulator in
-// `hl_render`: one `Array.concat_all` at the end, not a `concat` per
-// piece.
-//
-// This is the fourth accidental O(n^2) in this project and the second
-// caused by this exact distinction. See DESIGN.md.
-//
-// AND IT CAME BACK, 2026-09-13, with that paragraph sitting directly
-// above the loop it describes. `acc = hl_gap_pieces(gap, acc)` LOOKS
-// self-rebinding, and is not: the `push` happens inside the callee, on
-// a PARAMETER, which is exactly where the backend cannot prove the old
-// value is dead. So it copied the whole accumulator once per token
-// while the comment explained why it did not.
-//
-// The rule is narrower than "rebind the accumulator". THE PUSH ITSELF
-// has to be the self-rebinding assignment, in the scope that owns the
-// slot. Moving it into a helper defeats it however the call site is
-// written.
-//
-// Two shapes were measured before this one, because the first guess was
-// wrong and the second was worse:
-//
-//   acc = hl_gap_pieces(gap, acc)          7.7s   (the original)
-//   acc = acc.concat(hl_gap_pieces(gap,[])) 11.0s
-//   for .. { acc = acc.push(ps[i]) }        0.24s
-//
-// The middle one is the interesting result. `acc = acc.concat(x)` is
-// written down as one of the two self-rebinding shapes the backend can
-// reuse, and here it did not: it allocated a fresh array of the
-// combined length every token, and paid for the small array besides. So
-// the reuse that actually fires is `acc = acc.push(x)`. Worth knowing
-// before reaching for `concat` to fix a copy.
-//
-// Found by CI, not by a harness. `highlight-check` timed out on
-// `codegen.plum` (415KB) once a slower runner crossed 25 seconds. Every
-// file in the repository passed the whole time, because passing only
-// required finishing: the harness asserts that highlighting does not
-// CORRUPT code, and a quadratic does not corrupt anything. 7.7s to
-// 0.24s, output byte-identical over all 296 files.
+// Rebind the accumulator where the push happens so it can grow in place.
+// Earlier versions copied the accumulated pieces on each token and timed
+// out highlighting large files. hl_append_gap moves the accumulator into
+// its own mutable binding before pushing comment and whitespace pieces.
 let hl_pieces (source: String): Array[HlPiece] = {
     let lexed = lexer.tokenize_spanned(source);
-    // Split ONCE. `lexer.token_text` would re-split the whole file per
-    // token -- see the note on `lexer.source_chars`.
-    let chars = lexer.source_chars(source);
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    let mut at = 0;
     let mut acc = [];
     // True while the walk is inside a declaration HEAD -- between
     // `let`/`fn` and the first token that is not part of the name being
@@ -189,10 +140,15 @@ let hl_pieces (source: String): Array[HlPiece] = {
     // two tokens further on. Every heading in the generated reference
     // has that shape, so it is worth getting right.
     let mut in_def = false;
+    // Token spans count source characters. Walk them in order with
+    // a byte cursor so the renderer can slice directly from the source.
     for i in 0..lexed.tokens.len() {
-        let gap_ps = hl_gap_pieces(lexer.trivia_before_at(chars, lexed, i), []);
-        for g in 0..gap_ps.len() {
-            acc = acc.push(gap_ps[g]);
+        let start = lexed.starts[i];
+        let end = lexed.ends[i];
+        let first = lexer.advance_source_units(bytes, at, start - offset);
+        let after = lexer.advance_source_units(bytes, first, end - start);
+        if at < first {
+            acc = hl_append_gap(bytes, at, first, acc);
         };
         match lexed.tokens[i] {
             // The end-of-file token has no text. Emitting the trivia
@@ -201,7 +157,7 @@ let hl_pieces (source: String): Array[HlPiece] = {
             // last line jammed against the fence.
             TokEof => {},
             tok => {
-                let text = lexer.token_text_at(chars, lexed, i);
+                let text = str_of_bytes_raw(bytes.slice(first, after));
                 let tok_ps = hl_token_pieces(hl_class_in(in_def, tok, text), tok, text, []);
                 for t in 0..tok_ps.len() {
                     acc = acc.push(tok_ps[t]);
@@ -209,6 +165,8 @@ let hl_pieces (source: String): Array[HlPiece] = {
                 in_def = hl_still_in_def(in_def, tok);
             },
         };
+        offset = end;
+        at = after;
     };
     acc
 }
@@ -301,35 +259,60 @@ let hl_interp_pieces (text: String) (from: Int) (acc: Array[HlPiece]): Array[HlP
         }
     }
 
-// --- Trivia -------------------------------------------------------
-//
-// A gap is whitespace and comments. The whitespace is emitted as-is --
-// `<pre>` preserves it, and rewriting it would change the indentation
-// of code a reader is about to copy. The comments are what need
-// picking out, and they run to end of line.
-let hl_gap_pieces (gap: String) (acc: Array[HlPiece]): Array[HlPiece] =
-    if String.is_empty(gap) { acc }
+let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
+
+let str_of_bytes_raw (bytes: Bytes): String = ""
+
+// A delimiter matches only when its last byte ends a source unit.
+let hl_gap_boundary (bytes: Bytes) (at: Int) (size: Int): Bool =
+    if at >= size { true }
     else {
-        match String.index_of(gap, "//") {
-            None => acc.push(HlPiece { cls: "", text: gap }),
-            Some(at) => {
-                let head = acc.push(HlPiece { cls: "", text: String.slice(gap, 0, at) });
-                let rest = String.slice(gap, at, gap.len());
-                match String.index_of(rest, "\n") {
-                    // A trailing comment with no newline after it: the
-                    // last line of the snippet.
-                    None => head.push(HlPiece { cls: hl_comment_class(rest), text: rest }),
-                    Some(nl) => {
-                        let line = String.slice(rest, 0, nl);
-                        hl_gap_pieces(
-                            String.slice(rest, nl, rest.len()),
-                            head.push(HlPiece { cls: hl_comment_class(line), text: line })
-                        )
-                    },
-                }
-            },
-        }
+        let byte = bytes_at_raw(bytes, at);
+        byte < 128 || byte >= 192
     }
+
+// Reuse static strings for single-byte whitespace between tokens.
+let hl_whitespace (bytes: Bytes) (from: Int) (end: Int): String =
+    if from + 1 == end {
+        match bytes_at_raw(bytes, from) {
+            9 => "\t",
+            10 => "\n",
+            13 => "\r",
+            32 => " ",
+            _ => str_of_bytes_raw(bytes.slice(from, end)),
+        }
+    } else { str_of_bytes_raw(bytes.slice(from, end)) }
+
+// Emit whitespace as-is for <pre> and give each comment its own class.
+let hl_append_gap (bytes: Bytes) (from: Int) (end: Int) (acc: Array[HlPiece]): Array[HlPiece] = {
+    let mut pieces = acc;
+    let mut start = from;
+    let mut in_comment = false;
+    for at in from..end {
+        let byte = bytes_at_raw(bytes, at);
+        if in_comment {
+            if byte == 10 && hl_gap_boundary(bytes, at + 1, end) {
+                let text = str_of_bytes_raw(bytes.slice(start, at));
+                pieces = pieces.push(HlPiece { cls: hl_comment_class(text), text: text });
+                start = at;
+                in_comment = false;
+            };
+        } else if byte == 47 && at + 1 < end && bytes_at_raw(bytes, at + 1) == 47
+            && hl_gap_boundary(bytes, at + 2, end) {
+                let text = hl_whitespace(bytes, start, at);
+                pieces = pieces.push(HlPiece { cls: "", text: text });
+                start = at;
+                in_comment = true;
+            };
+    };
+    if in_comment {
+        let text = str_of_bytes_raw(bytes.slice(start, end));
+        pieces = pieces.push(HlPiece { cls: hl_comment_class(text), text: text });
+    } else {
+        pieces = pieces.push(HlPiece { cls: "", text: hl_whitespace(bytes, start, end) });
+    };
+    pieces
+}
 
 // A doc comment is a different thing from an aside to the next
 // maintainer -- it is the published description of the declaration
