@@ -196,27 +196,17 @@ let scan_digit_run (chars: Array[String]) (pos: Int): Int =
     else if is_digit_char(chars[pos]) || chars[pos] == "_" { scan_digit_run(chars, pos + 1) }
     else { pos }
 
-// Keep integer magnitude as text until type checking. Parsing through Int
-// here would lose U64's upper half and reject the magnitude of Int's minimum.
-// Normalize leading zeros to preserve the existing token/AST renderings.
-let canonical_integer_text (text: String): String = {
-    if !text.starts_with("0") || text.len() == 1 { text }
+let integer_magnitude_start (chars: Array[String]) (pos: Int) (end: Int): Int =
+    if pos >= end { end }
     else {
-        let chars = chars_of(text);
-        let mut first = 0;
-        let mut leading = true;
-        for c in chars {
-            if leading && c == "0" {
-                first = first + 1;
-            } else {
-                leading = false;
-            };
-        };
-        Array.concat_all(
-            Array.slice(chars, if first == chars.len() { first - 1 } else { first }, chars.len())
-        )
+        let c = chars[pos];
+        if c == "0" || c == "_" { integer_magnitude_start(chars, pos + 1, end) }
+        else { pos }
     }
-}
+
+// Join the source range once, then remove ASCII separators from the spelling.
+let number_text (chars: Array[String]) (from: Int) (end: Int): String =
+    String.replace(slice_chars(chars, from, end), "_", "")
 
 // The character at `pos`, or "" past the end -- so the exponent scan
 // below can look ahead two or three characters without an index check
@@ -252,19 +242,21 @@ let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): NumResult = 
     let exp_end = scan_exponent(chars, mantissa_end);
     let has_exp = exp_end != mantissa_end;
     if has_point || has_exp {
-        let frac_end = exp_end;
-        let text = Array.concat_all(Array.filter(Array.slice(chars, pos, frac_end), |c| c != "_"));
+        let text = number_text(chars, pos, exp_end);
         match String.parse_float(text) {
-            Ok(f) => NumResult { token: TokFloat(f), next_pos: frac_end },
+            Ok(f) => NumResult { token: TokFloat(f), next_pos: exp_end },
             Err(_) => {
                 fail_lex(ctx, pos, "float literal out of range: ".concat(text));
-                NumResult { token: TokFloat(0.0), next_pos: frac_end }
+                NumResult { token: TokFloat(0.0), next_pos: exp_end }
             },
         }
     } else {
-        let text = Array.concat_all(Array.filter(Array.slice(chars, pos, int_end), |c| c != "_"));
-        let magnitude = canonical_integer_text(text);
+        // Skip zero padding in the existing character array. Keep the
+        // magnitude as text until type checking so it can represent U64.
+        let first = integer_magnitude_start(chars, pos, int_end);
+        let magnitude = if first == int_end { "0" } else { number_text(chars, first, int_end) };
         if magnitude.len() > 20 || (magnitude.len() == 20 && magnitude > "18446744073709551615") {
+            let text = if first == pos { magnitude } else { number_text(chars, pos, int_end) };
             fail_lex(
                 ctx,
                 pos,
@@ -1596,4 +1588,13 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
         TokEof => (),
         _ => assert(false),
     }
+}
+
+pub let test_numeric_literal_normalization (): Unit = {
+    let source = "0_0___ 00_9 000_18_446_744_073_709_551_615 000_001.2_5e+0_1 10e+";
+    assert_eq(
+        render_tokens(tokenize(source)),
+        "Int(0) Int(9) Int(18446744073709551615) Float(12.5) Int(10) Ident(\"e\") Plus"
+    );
+    assert_eq(relex(source), source);
 }
