@@ -28,6 +28,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 PATTERNS = (
     "bootstrap/corpus/*/*.plum",
@@ -51,6 +53,27 @@ EXPECTED_LEX_ERRORS = {
     "bootstrap/typecheck_corpus/float_literal_overflow/main.plum": "float literal out of range: 1e400",
     "bootstrap/typecheck_corpus/float_literal_negative_overflow/main.plum": "float literal out of range: 1e400",
 }
+
+
+def check_comment_spans(plum: str) -> bool:
+    source = '/// résumé <&\r\n// note 🐈\r\nlet name = "é ${1}" // tail >'
+    expected = (
+        '<span class="d">/// résumé &lt;&amp;\r</span>\n'
+        '<span class="c">// note 🐈\r</span>\n'
+        '<span class="k">let</span> <span class="f">name</span> <span class="o">=</span> '
+        '<span class="s">"é ${</span><span class="n">1</span><span class="s">}"</span> '
+        '<span class="c">// tail &gt;</span>'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "comment_spans.plum"
+        src.write_bytes(source.encode("utf-8"))
+        done = subprocess.run([plum, "highlight", src], capture_output=True)
+    if done.returncode == 0 and done.stdout == expected.encode("utf-8"):
+        return True
+    print("FAIL comment spans: expected exact HTML for CRLF and EOF comments")
+    print(f"    out: {done.stdout!r}")
+    print(f"    err: {done.stderr!r}")
+    return False
 
 
 def main() -> int:
@@ -105,8 +128,10 @@ def main() -> int:
     if failed:
         print(f"highlight-check: FAILED ({failed} of {len(files)})")
         return 1
+    if not check_comment_spans(plum):
+        return 1
 
-    print(f"highlight-check: {len(files)} file(s) round-trip identical")
+    print(f"highlight-check: {len(files)} file(s) round-trip identical, comment spans match")
     return 0
 
 
