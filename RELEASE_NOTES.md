@@ -1,132 +1,57 @@
-Plum v0.0.41 brings 56 development commits since v0.0.40, improving compiler
-correctness, editor tooling, filesystem safety, and Windows I/O.
+# Plum v0.0.42
 
-## Compatibility and migration
+Plum v0.0.42 adds fixed-width integer operations, expands C interop, and
+introduces tools for measuring allocations. The docs site now has a
+searchable guide library and separate API references for the release and
+development versions.
 
-- **Memory diagnostics expose allocation origins.** `Memory.by_origin()` captures
-  coherent totals and original construction families under `--memory-stats`.
-  Origins and requested sizes survive Perceus reset/reuse until final release;
-  they describe storage provenance rather than current types or source sites.
-  Traffic/live rows sum to the captured total; independent row peaks do not.
+## Language and C interop
 
-- **Streaming file reads use owned native buffers.** `File.read` keeps its
-  independent Bytes result and positive-size requirement, releasing private
-  capacity after each call. Use `File.read_into` with a retained `NativeBuffer`
-  to reuse storage. Short-lived file-reading workers no longer retain scratch
-  allocations. The internal `file_read_n`/`file_read_data` ABI is replaced by
-  caller-owned `file_read_into`.
+- Fixed-width integer types support bit operations and wrapping arithmetic.
+  Use `T.try_from(value)` for checked conversions and
+  `T.truncating_from(value)` when you want the low bits. `I64` is an alias
+  for `Int`.
+- **FFI migration.** Declare native functions that return `char*` with
+  `RawCStr` as the return type. `CStr` retains Plum-owned string or byte
+  storage, while `RawCStr` refers to native storage whose lifetime the
+  caller must respect. Copy text into a Plum `String` inside `unsafe`
+  while the native storage is readable. For binary results,
+  `Bytes.from_cstr` now takes a `RawCStr` and the readable byte length.
+- C interop supports fixed-width integer scalars, pointers to native
+  integers with volatile access, native C record layout, and functions
+  exported from Plum for a C caller. See the
+  [C interop guide](https://plumlang.org/language/#ffi).
+- The experimental `x86_64-unknown-none` target can emit relocatable ELF
+  objects or link a kernel with a supplied linker script and runtime hooks.
+  It requires Clang and LLD. See
+  [freestanding builds](https://plumlang.org/running/#freestanding-objects-and-elf-linking).
 
-- **Owned native buffers support bounded mutable FFI.** `NativeBuffer` provides
-  scoped text/binary edits, copies, growth and separate optional capacity
-  diagnostics. Text edits return an independent validated String while the
-  lease is still held. TCP/TLS reads now use caller-owned receive storage;
-  `Net.read_into` permits capacity reuse and worker exit leaves no receive
-  scratch allocation. Internal native receive functions use `*_recv_into`
-  instead of pointer/count scratch APIs. `Net.read_bytes` requires positive
-  capacity; zero is an error rather than an EOF signal.
+## Diagnostics, libraries, and tools
 
-- **CStr now owns its backing storage.** String/Bytes `.as_cstr()` shares
-  the existing cell with normal Perceus ownership, making temporary, stored
-  and returned values valid without a copy or wrapper allocation. Change
-  native pointer return annotations from `CStr` to `RawCStr`; raw pointers
-  retain their explicitly unsafe native lifetime. `Bytes.from_cstr` accepts
-  RawCStr, and both pointer types require `unsafe` for `.as_string()`.
-- **JSON serialization is now fallible.** `json_stringify(value)` returns
-  `Result[String, String]`. Handle `Ok(text)` before writing or sending JSON;
-  `Err("non-finite JSON number")` rejects NaN and either infinity, including
-  nested values. JSON parsing, `String.parse_float`, and source float literals
-  reject binary64 overflow. Underflow still rounds to subnormal values or
-  signed zero. Use `Float.is_finite` to validate values before serialization.
-- **Native byte copies require explicit unsafe calls.** Call
-  `Bytes.from_cstr(pointer, length)` inside `unsafe { ... }`, supplying all
-  arguments. It cannot be partially applied or used as a function value. For
-  positive lengths, the caller must provide readable memory for the entire
-  copy; the returned bytes own a fresh copy.
-- **Invalid programs are rejected consistently.** Empty matches, incorrect
-  generic type arities, invalid boolean/unary operands, and non-Unit branches
-  in conditionals without `else` are rejected. When public types in multiple
-  modules share a bare name, use a module-qualified name to resolve the
-  ambiguity. Local, root, and prelude declarations retain their precedence.
-- **Partial applications capture inputs once.** Supplied arguments and the
-  callee are evaluated when the closure is constructed, rather than again
-  each time it is called. Move repeated work into the closure body explicitly
-  if that behavior is required.
-
-- **Project symlinks stay within their declared root.** The default
-  `symlinks: "within-root"` policy rejects absolute links, escapes, cycles,
-  and duplicate physical sources. Use explicit path dependencies for external
-  trees, or `symlinks: "reject"` to refuse source links entirely.
-- **Linked Git packages use versioned hashes.** `plum fetch` prints
-  `hash_version: 2` alongside `sha256`; copy both fields into the dependency.
-  Existing link-free version 1 hashes remain valid. To migrate a package with
-  links, fetch without its old hash, review the contents, and record both new
-  fields. Package validation rejects escaping links and special files.
-
-## Compiler and language server
-
-- Lexer errors retain original source positions, unterminated strings are
-  rejected, and interpolations are validated completely. CR and CRLF source
-  positions are handled consistently.
-- Guard temporaries are released when scoped match arms fall through, and
-  traced call stacks remain local to each thread.
-- LSP semantic requests use current buffer snapshots. Lifecycle and JSON-RPC
-  validation reject malformed requests, and position validation handles large
-  inputs without recursion proportional to their numeric magnitude.
-- File URIs escape paths correctly and preserve UNC authorities.
-
-## Formatting, documentation, and editor grammar
-
-- Formatter indentation follows source order and handles tabs while preserving
-  multiline literal contents.
-- Documentation rendering escapes untrusted content, disambiguates generated
-  page paths, and anchors output writes without following symlinks.
-- The editor grammar supports function contracts, opaque handles, compile-time
-  builtins, negative integer patterns, scientific literals, interpolation
-  expressions, nested struct update paths, and all select arm forms. Bitwise
-  expressions follow compiler precedence, and multiline strings retain their
-  string tokens.
-
-## Files, paths, and packages
-
-- File handles avoid identity reuse and coordinate concurrent access and close.
-  Streaming seeks preserve 64-bit offsets.
-- Directory listing preserves ownership, reports read errors, and validates
-  UTF-8. Source discovery, directory collection, and lexical path helpers use
-  linear growth; UNC share roots are preserved.
-- Project traversal is confined, recursive copies preserve symlinks, and
-  changing a path extension cannot escape the original directory.
-- Windows filesystem APIs preserve UTF-8 paths. Git dependency cache and vendor
-  paths retain repository identity.
-- `Os.is_directory` documentation now matches its missing-path behavior.
-
-## Processes, concurrency, and time
-
-- Process capture preserves output and reports capture failures. Process
-  registries are synchronized, and Windows children inherit only intended
-  handles. Windows process exit statuses retain all 32 bits, child stdin
-  writes complete in bounded chunks, and console reads keep owned results.
-- Finite child waits honor their duration across platforms. Channel select
-  timeouts use monotonic deadlines.
-- Windows TCP listeners reserve ports exclusively, and TCP/HTTPS share safe
-  Winsock initialization.
-- Wall-clock conversion retains millisecond precision, and calendar formatting
-  enforces supported bounds across the full Int epoch range.
-
-## Collections and JSON
-
-- `String.index_of` searches in linear time without materializing characters.
-  Empty-separator splits build one owning codepoint array.
-- `Map.from_arrays` respects the shared prefix when input lengths differ.
-- JSON parsing uses owned byte builders with bounded nesting. Decoder error
-  paths distinguish literal object keys from nested paths.
+- Use `--sanitize address` with native builds on Linux and macOS to run
+  with AddressSanitizer. Use `--memory-stats` with the `Memory` module
+  to inspect tracked Plum-cell allocations and compare snapshots.
+- The `NativeBuffer` module provides reusable owned storage for native I/O.
+  Streaming file and TCP reads can use a retained buffer to avoid allocating
+  fresh native storage for each read.
+- Collection updates, string and byte processing, and compiler operations
+  allocate less temporary storage. Maps and sets share unchanged parts
+  of their tries, and the compiler can reuse more storage when values are
+  uniquely owned.
+- The language server can find references to values and types. The
+  formatter uses a roomier layout and supports `// fmt: skip`,
+  `// fmt: off`, and `// fmt: on`. Run `plum fmt --check` to find files
+  that need reformatting.
+- `plum run` accepts `--` to separate compiler options from program
+  arguments. The [JSON CLI guide](https://plumlang.org/json-cli/) walks
+  through reading a file, handling errors, and building an executable.
 
 ## Installing
 
-Release archives are built natively for Linux x86_64 and arm64, macOS x86_64
-and arm64, and Windows x86_64. Each archive has a SHA-256 checksum.
-**Clang is required to compile Plum programs.**
+Download the archive and SHA-256 checksum for your platform. Releases
+cover Linux x86_64 and arm64, macOS on Apple Silicon and Intel, and
+Windows x86_64 with MSYS2/MinGW. Install Clang to compile Plum programs.
 
-See [RUNNING.md](https://github.com/bradcypert/plum/blob/v0.0.41/RUNNING.md)
-for setup and build-cache controls, and the
-[full commit comparison](https://github.com/bradcypert/plum/compare/v0.0.40...v0.0.41)
-for all changes.
+See the [installation guide](https://plumlang.org/install/),
+[release API reference](https://plumlang.org/api/stable/index.html), and
+[full comparison](https://github.com/bradcypert/plum/compare/v0.0.41...v0.0.42).

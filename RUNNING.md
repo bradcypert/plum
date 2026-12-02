@@ -18,12 +18,16 @@ usually `let main (): Unit = ...`.
 `plum run main.plum` to run a single file or `plum check .` to check the
 project without building an executable.
 
-The program inherits your working directory and terminal streams. Put
-compiler options before `--` and program arguments after it.
+The program inherits your working directory and terminal streams.
+Pass arguments such as filenames after the project path.
 
 ```sh
-plum run . --release -- input.txt
+plum run . input.txt
 ```
+
+Starting with Plum 0.0.42, use `--` to separate a program option from a
+Plum compiler option with the same name. For example, `plum run . -- --release`
+passes `--release` to your program.
 
 ## Building an executable
 

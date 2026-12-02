@@ -504,23 +504,28 @@ and it is more convincing than the one it replaced.
 
 ## Cutting a release
 
-The version lives in exactly one place: `plum_version` in
-`bootstrap/self_host/main.plum`.
+Edit the version in `bootstrap/compiler-metadata.json`, then regenerate
+the compiler declarations and build the candidate from the checked-in seed.
 
 ```sh
-# 1. bump it, rebuild, verify
-$EDITOR bootstrap/self_host/main.plum
-./sh build bootstrap/self_host -o sh.real
-./bootstrap/check-version v0.0.40
+./bootstrap/gen-compiler-metadata
+./bootstrap/from-seed -o sh.seed
+./sh.seed build bootstrap/self_host -o sh.real
+PLUM=./sh.real ./bootstrap/check-version v0.0.42
+PLUM=./sh.real ./bootstrap/check-seed --seed-compiler ./sh.seed
+```
 
-# 2. refresh the seed only if it cannot bootstrap today's source
-./bootstrap/check-seed || ./bootstrap/gen-seed
+If the seed check calls for a refresh, run
+`PLUM=./sh.real ./bootstrap/gen-seed`, rebuild the seed executable,
+and repeat the seed check. Before tagging, run the release checks and
+test an archive on your platform with `bootstrap/package-release`.
 
-# 3. full validation, then commit
+Commit the version, generated declarations, and release notes before
+creating the release tag. Push the tag when the release is ready to publish.
 
-# 4. tag -- this publishes
-git tag -a v0.0.40 -m "Plum v0.0.40"
-git push origin v0.0.40
+```sh
+git tag -a v0.0.42 -m "Plum v0.0.42"
+git push origin v0.0.42
 ```
 
 Pushing the tag runs `.github/workflows/release.yml`. It has a version

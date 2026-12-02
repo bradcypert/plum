@@ -3,6 +3,7 @@
 
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -76,41 +77,56 @@ def check_site(root):
 
 def check_cli(plum):
     guide = Path(__file__).resolve().parents[1] / "JSON_CLI.md"
-    source = re.search(r"```plum\n(.*?)```", guide.read_text(encoding="utf8"), re.S).group(1)
+    markdown = guide.read_text(encoding="utf8")
+    source = re.search(r"```plum\n(.*?)```", markdown, re.S).group(1)
+    # Run the displayed commands, so testing an equivalent command cannot
+    # hide a release-specific difference in what readers copy.
+    new, run_fruit, run_object, build, executable = [
+        shlex.split(line)
+        for block in re.findall(r"```sh\n(.*?)```", markdown, re.S)
+        for line in block.splitlines()
+        if line.startswith(("plum ", "./"))
+    ]
 
     with tempfile.TemporaryDirectory(prefix="plum-json-cli-") as dirname:
         work = Path(dirname)
-        subprocess.run([plum, "new", "json-count"], cwd=work, check=True, capture_output=True)
-        project = work / "json-count"
+        subprocess.run([plum, *new[1:]], cwd=work, check=True, capture_output=True)
+        project = work / new[-1]
         (project / "main.plum").write_text(source, encoding="utf8")
         (project / "fruit.json").write_text('["apple", "pear", "plum"]', encoding="utf8")
         (project / "object.json").write_text('{"fruit": "plum"}', encoding="utf8")
         (project / "malformed.json").write_text("[", encoding="utf8")
         ran = subprocess.run(
-            [plum, "run", ".", "--", "fruit.json"], cwd=project, capture_output=True, text=True
+            [plum, *run_fruit[1:]], cwd=project, capture_output=True, text=True
         )
         assert (ran.returncode, ran.stdout, ran.stderr) == (0, "3\n", ""), ran
+        rejected = subprocess.run(
+            [plum, *run_object[1:]], cwd=project, capture_output=True, text=True
+        )
+        assert rejected.returncode == 1, rejected
+        assert rejected.stderr == "json-count: expected a JSON array\n", rejected
         built = subprocess.run(
-            [plum, "build", ".", "--release", "-o", "json-count"], cwd=project, capture_output=True
+            [plum, *build[1:]], cwd=project, capture_output=True
         )
         assert built.returncode == 0, built
-        for file, code, message in [
-            ("fruit.json", 0, "3"),
-            ("object.json", 1, "json-count: expected a JSON array"),
-            ("malformed.json", 1, "json-count: invalid JSON:"),
-            ("missing.json", 1, "json-count: could not read missing.json:"),
+        for command, code, message in [
+            (executable, 0, "3"),
+            ([executable[0], "object.json"], 1, "json-count: expected a JSON array"),
+            ([executable[0], "malformed.json"], 1, "json-count: invalid JSON:"),
+            ([executable[0], "missing.json"], 1, "json-count: could not read missing.json:"),
         ]:
-            ran = subprocess.run(
-                ["./json-count", file], cwd=project, capture_output=True, text=True
-            )
+            ran = subprocess.run(command, cwd=project, capture_output=True, text=True)
             assert ran.returncode == code, ran
             if code:
                 assert ran.stderr.startswith(message) and not ran.stdout, ran
             else:
                 assert ran.stdout.strip() == message and not ran.stderr, ran
-    print("JSON CLI guide: ran and built the program, tested valid JSON and three error cases")
+    version = subprocess.check_output([plum, "version"], text=True).strip()
+    print(f"JSON CLI guide ({version}): ran and built the program, tested valid JSON and three error cases")
 
 
 if __name__ == "__main__":
-    check_site(Path(sys.argv[1]))
-    check_cli(str(Path(sys.argv[2]).resolve()))
+    public, compiler, *other_compilers = sys.argv[1:]
+    check_site(Path(public))
+    for path in (compiler, *other_compilers):
+        check_cli(str(Path(path).resolve()))

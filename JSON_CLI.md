@@ -53,13 +53,13 @@ Create a sample input in the same directory.
 
 ```sh
 printf '%s\n' '["apple", "pear", "plum"]' > fruit.json
-plum run . -- fruit.json
+plum run . fruit.json
 ```
 
-The program prints `3`. The `--` marks the start of your program’s
-arguments. `args().first()` retrieves the first one. `Os.read_file`
-returns the file contents or an error. `json_parse` returns a
-`JsonValue`, which the second match checks for the `JsonArray` variant.
+The program prints `3`. Plum passes the filename to your program.
+`args().first()` retrieves it, and `Os.read_file` returns the file contents
+or an error. `json_parse` returns a `JsonValue`, which the second match
+checks for the `JsonArray` variant.
 
 ## Handle invalid input
 
@@ -69,7 +69,7 @@ prints `json-count: expected a JSON array` to stderr and exits with status
 
 ```sh
 printf '%s\n' '{"fruit": "plum"}' > object.json
-plum run . -- object.json
+plum run . object.json
 ```
 
 Malformed JSON reports `invalid JSON`, and a missing file reports
