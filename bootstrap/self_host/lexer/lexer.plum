@@ -391,68 +391,48 @@ let escape_char (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int)
         )
     }
 
-struct InterpExprResult { text: String, next_pos: Int }
-
-// A nested double-quoted string INSIDE a `${...}` is copied verbatim
-// (opening quote through closing quote/EOF, escapes un-interpreted) —
-// mirrors `lex_interp_expr_source`'s own `Some('"')` arm exactly, same
-// "never re-interpreted as its own interpolation" rule.
-let scan_nested_string_body
-    (ctx: LexContext)
-    (open: Int)
-    (chars: Array[String])
-    (pos: Int)
-    (acc: String): InterpExprResult
-=
+// Skip nested quoted text as written so its delimiters cannot end the
+// surrounding interpolation. The parser lexes it when parsing the expression.
+let scan_nested_string_body (ctx: LexContext) (open: Int) (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() {
         fail_lex(ctx, open, "unterminated string literal");
-        InterpExprResult { text: acc, next_pos: pos }
+        pos
+    } else {
+        let c = chars[pos];
+        if c == "\"" { pos + 1 }
+        else {
+            let next = if c == "\\" && pos + 1 < chars.len() { pos + 2 } else { pos + 1 };
+            scan_nested_string_body(ctx, open, chars, next)
+        }
     }
-    else if chars[pos] == "\"" {
-        InterpExprResult { text: acc.concat(chars[pos]), next_pos: pos + 1 }
-    }
-    else if chars[pos] == "\\" && pos + 1 < chars.len() {
-        scan_nested_string_body(
-            ctx,
-            open,
-            chars,
-            pos + 2,
-            acc.concat(chars[pos]).concat(chars[pos + 1])
-        )
-    }
-    else { scan_nested_string_body(ctx, open, chars, pos + 1, acc.concat(chars[pos])) }
 
-let scan_nested_string (ctx: LexContext) (chars: Array[String]) (pos: Int): InterpExprResult =
-    scan_nested_string_body(ctx, pos, chars, pos + 1, chars[pos])
-
-// Scans the raw source text of one `${...}` interpolation, called
-// right after its opening `${` has already been consumed — mirrors
-// `lex_interp_expr_source`'s `(`/`[`-depth tracking exactly (see that
-// function's own doc comment in the Rust lexer for the full "why").
+// Find the closing brace of an interpolation. Paren and bracket depth
+// follows the Rust lexer's lex_interp_expr_source.
 let scan_interp_expr
     (ctx: LexContext)
     (open: Int)
     (chars: Array[String])
     (pos: Int)
-    (acc: String)
-    (depth: Int): InterpExprResult
+    (depth: Int): Int
 =
     if pos >= chars.len() {
         fail_lex(ctx, open, "unterminated string interpolation");
-        InterpExprResult { text: acc, next_pos: pos }
+        pos
+    } else {
+        let c = chars[pos];
+        if c == "}" && depth == 0 { pos }
+        else if c == "(" || c == "[" {
+            scan_interp_expr(ctx, open, chars, pos + 1, depth + 1)
+        }
+        else if c == ")" || c == "]" {
+            scan_interp_expr(ctx, open, chars, pos + 1, depth - 1)
+        }
+        else if c == "\"" {
+            let next = scan_nested_string_body(ctx, pos, chars, pos + 1);
+            scan_interp_expr(ctx, open, chars, next, depth)
+        }
+        else { scan_interp_expr(ctx, open, chars, pos + 1, depth) }
     }
-    else if chars[pos] == "}" && depth == 0 { InterpExprResult { text: acc, next_pos: pos + 1 } }
-    else if chars[pos] == "(" || chars[pos] == "[" {
-        scan_interp_expr(ctx, open, chars, pos + 1, acc.concat(chars[pos]), depth + 1)
-    }
-    else if chars[pos] == ")" || chars[pos] == "]" {
-        scan_interp_expr(ctx, open, chars, pos + 1, acc.concat(chars[pos]), depth - 1)
-    }
-    else if chars[pos] == "\"" {
-        let nested = scan_nested_string(ctx, chars, pos);
-        scan_interp_expr(ctx, open, chars, nested.next_pos, acc.concat(nested.text), depth)
-    }
-    else { scan_interp_expr(ctx, open, chars, pos + 1, acc.concat(chars[pos]), depth) }
 
 struct StrResult { token: Token, next_pos: Int }
 
@@ -467,11 +447,16 @@ let finish_string
     }
     else { StrResult { token: TokStr(acc), next_pos: next_pos } }
 
-// `pos` is right after the opening `"`. `acc` is the literal text
-// accumulated since the last interpolation piece (or since the start,
-// if none yet); `has_interp` mirrors the Rust lexer's own `parts.is_
-// empty()` check — a plain `Str`, unless at least one `${...}` was
-// seen, in which case the whole thing becomes an `InterpStr`.
+let scan_literal_run (chars: Array[String]) (pos: Int): Int =
+    if pos >= chars.len() { pos }
+    else {
+        let c = chars[pos];
+        if c == "\"" || c == "\\" || (c == "$" && char_at(chars, pos + 1) == "{") { pos }
+        else { scan_literal_run(chars, pos + 1) }
+    }
+
+// Join an uninterrupted run once. Only escapes and interpolation
+// boundaries need additional processing.
 let scan_string_body
     (ctx: LexContext)
     (open: Int)
@@ -480,34 +465,37 @@ let scan_string_body
     (acc: String)
     (pieces: Array[InterpPiece])
     (has_interp: Bool): StrResult
-=
-    if pos >= chars.len() {
+= {
+    let end = scan_literal_run(chars, pos);
+    if end >= chars.len() {
         fail_lex(ctx, open, "unterminated string literal");
-        finish_string(pieces, acc, has_interp, pos)
+        finish_string(pieces, acc, has_interp, end)
+    } else {
+        let literal = acc.concat(slice_chars(chars, pos, end));
+        let marker = chars[end];
+        if marker == "\"" { finish_string(pieces, literal, has_interp, end + 1) }
+        else if marker == "\\" {
+            let esc = escape_char(ctx, chars, end + 1, end);
+            scan_string_body(
+                ctx,
+                open,
+                chars,
+                esc.next_pos,
+                literal.concat(esc.ch),
+                pieces,
+                has_interp
+            )
+        } else {
+            let from = end + 2;
+            let close = scan_interp_expr(ctx, end, chars, from, 0);
+            let with_literal = pieces.push(PieceLiteral(literal));
+            let with_expr = with_literal.push(
+                PieceExpr(slice_chars(chars, from, close), ctx.base + from)
+            );
+            scan_string_body(ctx, open, chars, close + 1, "", with_expr, true)
+        }
     }
-    else if chars[pos] == "\"" {
-        finish_string(pieces, acc, has_interp, pos + 1)
-    }
-    else if chars[pos] == "\\" {
-        let esc = escape_char(ctx, chars, pos + 1, pos);
-        scan_string_body(ctx, open, chars, esc.next_pos, acc.concat(esc.ch), pieces, has_interp)
-    }
-    else if chars[pos] == "$" && pos + 1 < chars.len() && chars[pos + 1] == "{" {
-        let with_literal = pieces.push(PieceLiteral(acc));
-        let expr = scan_interp_expr(ctx, pos, chars, pos + 2, "", 0);
-        scan_string_body(
-            ctx,
-            open,
-            chars,
-            expr.next_pos,
-            "",
-            with_literal.push(PieceExpr(expr.text, ctx.base + pos + 2)),
-            true
-        )
-    }
-    else {
-        scan_string_body(ctx, open, chars, pos + 1, acc.concat(chars[pos]), pieces, has_interp)
-    }
+}
 
 let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): StrResult =
     scan_string_body(ctx, pos, chars, pos + 1, "", [], false)
@@ -1479,4 +1467,37 @@ pub let test_matching_token_texts_preserves_spellings (): Unit = {
     assert(!matches_token_texts(source, spellings.concat("\n")));
     assert(!matches_token_texts(source, ""));
     assert(matches_token_texts("// empty\r\n", token_texts("")));
+}
+
+pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
+    let prefix = "// 🐦\r\n";
+    let literal_start = "\"é\\n\\$".concat("{literal}");
+    let expr = " f([\"} \\\"中\"]) ";
+    let fragment = literal_start.concat("$").concat("{").concat(expr).concat("}tail\"");
+    let base = String.char_len(prefix);
+    let lexed = tokenize_fragment_at(fragment, prefix.concat(fragment), "fragment.plum", base);
+    let end = String.char_len(fragment);
+    assert_eq(lexed.starts, [0, end]);
+    assert_eq(lexed.ends, [end, end]);
+    match lexed.tokens[0] {
+        TokInterpStr(pieces) => {
+            assert_eq(pieces.len(), 3);
+            match pieces[0] {
+                PieceLiteral(text) => assert_eq(text, "é\n$".concat("{literal}")),
+                _ => assert(false),
+            };
+            match pieces[1] {
+                PieceExpr(text, from) => {
+                    assert_eq(text, expr);
+                    assert_eq(from, base + String.char_len(literal_start) + 2);
+                },
+                _ => assert(false),
+            };
+            match pieces[2] {
+                PieceLiteral(text) => assert_eq(text, "tail"),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
 }
