@@ -778,23 +778,40 @@ pub let tokenize_fragment_at
     (path: String)
     (base: Int): LexedSource
 = {
-    tokenize_chars(chars_of(fragment), LexContext {
-        source: source,
-        path: path,
-        base: base
-    })
+    let bytes = fragment.as_bytes();
+    let size = bytes.len();
+    let leading = if size >= 1024 { leading_trivia(bytes, size, 0, 0, false) } else { None };
+    let prefix = match leading {
+        Some(prefix) => prefix,
+        None => TriviaPrefix { byte: 0, offset: 0 },
+    };
+    let text = if prefix.byte == 0 { fragment }
+    else { str_of_bytes_raw(bytes.slice(prefix.byte, size)) };
+    tokenize_chars(
+        chars_of(text),
+        LexContext {
+            source: source,
+            path: path,
+            base: base + prefix.offset
+        },
+        prefix.offset
+    )
 }
 
 // A caller with random-access text can tokenize its existing character
 // units. The source is the String from which it obtained those units.
 pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String]): LexedSource =
-    tokenize_chars(chars, LexContext {
-        source: source,
-        path: path,
-        base: 0
-    })
+    tokenize_chars(
+        chars,
+        LexContext {
+            source: source,
+            path: path,
+            base: 0
+        },
+        0
+    )
 
-let tokenize_chars (chars: Array[String]) (ctx: LexContext): LexedSource = {
+let tokenize_chars (chars: Array[String]) (ctx: LexContext) (source_offset: Int): LexedSource = {
     let mut pos = 0;
     let mut acc = [];
     let mut starts = [];
@@ -810,14 +827,14 @@ let tokenize_chars (chars: Array[String]) (ctx: LexContext): LexedSource = {
                 // the span before it like any other.
                 TokEof => {
                     acc = acc.push(TokEof);
-                    starts = starts.push(start);
-                    ends = ends.push(start);
+                    starts = starts.push(source_offset + start);
+                    ends = ends.push(source_offset + start);
                     done = true;
                 },
                 _ => {
                     acc = acc.push(r.token);
-                    starts = starts.push(start);
-                    ends = ends.push(r.next_pos);
+                    starts = starts.push(source_offset + start);
+                    ends = ends.push(source_offset + r.next_pos);
                     pos = r.next_pos;
                 },
             }
@@ -865,6 +882,48 @@ let advance_units (bytes: Bytes) (size: Int) (at: Int) (count: Int): Int =
     else if at >= size { -1 }
     else { advance_units(bytes, size, unit_end(bytes, size, at + 1), count - 1) }
 
+struct TriviaPrefix {
+    byte: Int,
+    offset: Int
+}
+
+// A large prefix can be scanned before chars_of. Keep the original
+// source for spans and diagnostics. Limit the suffix copy to half the
+// storage saved by eliding the prefix's eight-byte character slots.
+let usable_trivia_prefix (size: Int) (at: Int) (count: Int): Option[TriviaPrefix] =
+    if count >= 1024 && size - at <= count * 4 { Some(TriviaPrefix { byte: at, offset: count }) }
+    else { None }
+
+let trivia_ascii (bytes: Bytes) (at: Int) (next: Int): Int =
+    if next == at + 1 { bytes_at_raw(bytes, at) } else { -1 }
+
+let trivia_whitespace (byte: Int): Bool = byte == 32 || byte == 9 || byte == 10 || byte == 13
+
+let starts_line_comment (bytes: Bytes) (size: Int) (next: Int) (byte: Int): Bool =
+    byte == 47 && next < size && bytes_at_raw(bytes, next) == 47
+        && unit_end(bytes, size, next + 1) == next + 1
+
+let leading_trivia
+    (bytes: Bytes)
+    (size: Int)
+    (at: Int)
+    (count: Int)
+    (comment: Bool): Option[TriviaPrefix]
+=
+    if at >= size { usable_trivia_prefix(size, at, count) }
+    else {
+        let next = unit_end(bytes, size, at + 1);
+        let byte = trivia_ascii(bytes, at, next);
+        if comment {
+            leading_trivia(bytes, size, next, count + 1, byte != 10 && byte != 13)
+        }
+        else if trivia_whitespace(byte) { leading_trivia(bytes, size, next, count + 1, false) }
+        else if starts_line_comment(bytes, size, next, byte) {
+            leading_trivia(bytes, size, next + 1, count + 2, true)
+        }
+        else { usable_trivia_prefix(size, at, count) }
+    }
+
 // Seek to the end of a gap while checking that it contains only
 // whitespace and line comments. A group with continuation bytes is
 // never an ASCII punctuation or whitespace unit.
@@ -886,17 +945,16 @@ let scan_trivia
     else if at >= size { -1 }
     else {
         let next = unit_end(bytes, size, at + 1);
-        let byte = if next == at + 1 { bytes_at_raw(bytes, at) } else { -1 };
+        let byte = trivia_ascii(bytes, at, next);
         if comment {
             scan_trivia(bytes, size, next, count - 1, byte != 10 && byte != 13)
         }
-        else if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+        else if trivia_whitespace(byte) {
             scan_trivia(bytes, size, next, count - 1, false)
         }
-        else if byte == 47 && count >= 2 && next < size && bytes_at_raw(bytes, next) == 47
-            && unit_end(bytes, size, next + 1) == next + 1 {
-                scan_trivia(bytes, size, next + 1, count - 2, true)
-            }
+        else if count >= 2 && starts_line_comment(bytes, size, next, byte) {
+            scan_trivia(bytes, size, next + 1, count - 2, true)
+        }
         else { -1 }
     }
 
@@ -1498,6 +1556,44 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
                 _ => assert(false),
             }
         },
+        _ => assert(false),
+    }
+}
+
+pub let test_large_leading_trivia_preserves_spans (): Unit = {
+    let prefix = "// ".concat(String.repeat("é", 1024)).concat("\r\n\t// second\r ");
+    let body = "\"left $".concat("{1} right\"");
+    let fragment = prefix.concat(body);
+    let parent_prefix = "// 🐦\n";
+    let base = String.char_len(parent_prefix);
+    let actual = tokenize_fragment_at(
+        fragment,
+        parent_prefix.concat(fragment),
+        "fragment.plum",
+        base
+    );
+    let start = String.char_len(prefix);
+    let end = String.char_len(fragment);
+    assert_eq(actual.starts, [start, end]);
+    assert_eq(actual.ends, [end, end]);
+    match actual.tokens[0] {
+        TokInterpStr(pieces) => match pieces[1] {
+            PieceExpr(text, offset) => {
+                assert_eq(text, "1");
+                assert_eq(offset, base + start + 8);
+            },
+            _ => assert(false),
+        },
+        _ => assert(false),
+    };
+
+    let comment_only = prefix.concat("// tail");
+    let eof = tokenize_spanned(comment_only);
+    assert_eq(eof.starts, [String.char_len(comment_only)]);
+    assert_eq(eof.ends, eof.starts);
+    assert_eq(eof.tokens.len(), 1);
+    match eof.tokens[0] {
+        TokEof => (),
         _ => assert(false),
     }
 }
