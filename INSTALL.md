@@ -74,9 +74,10 @@ plum run .
 The example prints `hello, plum`. Continue with the [tutorial](TUTORIAL.md)
 to edit the program, run its tests, and build a standalone executable.
 
-The site tracks development on `main`. Use the documentation in your
-[release tag](https://github.com/bradcypert/plum/releases) when you need to
-check whether a feature is available in an installed release.
+The guides track development on `main`. Use the
+[latest release API reference](https://plumlang.org/api/stable/index.html)
+for the standard library that ships with the installer. See
+[release notes](https://github.com/bradcypert/plum/releases/latest) for changes.
 
 ## Building the toolchain
 

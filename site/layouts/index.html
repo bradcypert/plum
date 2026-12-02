@@ -1,10 +1,11 @@
 {{ define "main" }}
 <section class="hero">
-  <h1>Algebraic types, native binaries,<br>and no garbage collector.</h1>
+  <h1>Build native programs in Plum</h1>
   <p class="lede">{{ .Site.Params.tagline }}</p>
   <p class="cta">
     <a class="primary" href="{{ "/install/" | relURL }}">Install</a>
     <a href="{{ "/tutorial/" | relURL }}">Read the tutorial</a>
+    {{ with .Site.Params.stableversion }}<a class="release-link" href="{{ $.Site.Params.repo }}/releases/tag/{{ . }}">Latest release {{ . }}</a>{{ end }}
   </p>
 </section>
 
@@ -12,6 +13,11 @@
 <h2>Try a Plum program</h2>
 <p>Save this as <code>main.plum</code> and run <code>plum run main.plum</code>.</p>
 {{ .Content }}
+<aside class="project-example" aria-labelledby="project-example-title">
+  <h3 id="project-example-title">Build a JSON file checker</h3>
+  <p>Read a file, report invalid input, and build a native executable.</p>
+  <a href="/json-cli/">Follow the CLI guide</a>
+</aside>
 </section>
 
 <section class="facts">

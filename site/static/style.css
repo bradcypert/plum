@@ -192,3 +192,36 @@ hr { border: 0; border-top: 1px solid var(--rule); margin: 2.5rem 0; }
   body { font-size: 16px; }
   .hero { padding: 3rem 0 2rem; }
 }
+
+.skip-link {
+  position: absolute;
+  inset: 0 auto auto 1rem;
+  z-index: 10;
+  transform: translateY(-120%);
+  padding: .4rem .65rem;
+  background: var(--bg);
+}
+.skip-link:focus { transform: none; }
+.docs-version { margin: 2rem 0 -2rem; font-size: .9rem; color: var(--muted); }
+.project-example { border-left: 3px solid var(--accent); padding-left: 1rem; margin-top: 2rem; }
+.project-example h3, .project-example p { margin: 0 0 .25rem; }
+.hero .cta .release-link { font-size: .9rem; color: var(--muted); }
+
+.site-search { margin-top: 1.5rem; }
+.site-search label { display: block; font-weight: 600; }
+.search-fields { display: flex; flex-wrap: wrap; gap: .5rem; margin: .25rem 0 .9rem; }
+.site-search input, .site-search select, .site-search button {
+  font: inherit;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: .35rem .6rem;
+}
+.site-search input { flex: 1; min-width: min(100%, 14rem); }
+.site-search button { color: var(--bg); background: var(--accent); cursor: pointer; }
+.doc-results { padding: 0; list-style: none; }
+.doc-results li { padding: .85rem 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.doc-results a { font-weight: 600; }
+.doc-results p { margin: .2rem 0 0; color: var(--muted); }
+.doc-results .result-context { display: block; font-size: .85rem; color: var(--muted); }

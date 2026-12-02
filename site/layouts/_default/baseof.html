@@ -3,13 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ if .IsHome }}{{ .Site.Title }} &mdash; {{ .Site.Params.description }}{{ else }}{{ .Title }} &mdash; {{ .Site.Title }}{{ end }}</title>
-<meta name="description" content="{{ with .Description }}{{ . }}{{ else }}{{ .Site.Params.description }}{{ end }}">
+{{- $title := printf "%s | %s" .Title .Site.Title -}}
+{{- if .IsHome }}{{ $title = "Plum | Native programming with pattern matching" }}{{ end -}}
+{{- $description := .Description | default .Site.Params.description }}
+<title>{{ $title }}</title>
+<meta name="description" content="{{ $description }}">
+<link rel="canonical" href="{{ .Permalink }}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ $title }}">
+<meta property="og:description" content="{{ $description }}">
+<meta property="og:url" content="{{ .Permalink }}">
+<meta property="og:image" content="{{ "plum-share.png" | absURL }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Plum, a language for native programs">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="{{ "style.css" | relURL }}">
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to content</a>
 {{ partial "header.html" . }}
-<main class="{{ if .IsHome }}home{{ else }}doc{{ end }}">
+<main id="main" tabindex="-1" class="{{ if .IsHome }}home{{ else }}doc{{ end }}">
 {{ block "main" . }}{{ end }}
 </main>
 {{ partial "footer.html" . }}
