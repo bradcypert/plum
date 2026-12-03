@@ -769,7 +769,7 @@ pub let tokenize_fragment_at
     (source: String)
     (path: String)
     (base: Int): LexedSource
-= tokenize_prepared(prepare_fragment(fragment), source, path, base)
+= tokenize_prepared(prepare_fragment(fragment), source, path, base, true)
 
 struct LexFragment {
     chars: Array[String],
@@ -794,7 +794,8 @@ let tokenize_prepared
     (fragment: LexFragment)
     (source: String)
     (path: String)
-    (base: Int): LexedSource
+    (base: Int)
+    (keep_tokens: Bool): LexedSource
 =
     tokenize_chars(
         fragment.chars,
@@ -803,7 +804,8 @@ let tokenize_prepared
             path: path,
             base: base + fragment.offset
         },
-        fragment.offset
+        fragment.offset,
+        keep_tokens
     )
 
 // A caller with random-access text can tokenize its existing character
@@ -816,10 +818,16 @@ pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String])
             path: path,
             base: 0
         },
-        0
+        0,
+        true
     )
 
-let tokenize_chars (chars: Array[String]) (ctx: LexContext) (source_offset: Int): LexedSource = {
+let tokenize_chars
+    (chars: Array[String])
+    (ctx: LexContext)
+    (source_offset: Int)
+    (keep_tokens: Bool): LexedSource
+= {
     let mut pos = 0;
     let mut acc = [];
     let mut starts = [];
@@ -834,13 +842,17 @@ let tokenize_chars (chars: Array[String]) (ctx: LexContext) (source_offset: Int)
                 // gap -- a trailing comment, a trailing newline -- is
                 // the span before it like any other.
                 TokEof => {
-                    acc = acc.push(TokEof);
+                    if keep_tokens {
+                        acc = acc.push(TokEof);
+                    };
                     starts = starts.push(source_offset + start);
                     ends = ends.push(source_offset + start);
                     done = true;
                 },
                 _ => {
-                    acc = acc.push(r.token);
+                    if keep_tokens {
+                        acc = acc.push(r.token);
+                    };
                     starts = starts.push(source_offset + start);
                     ends = ends.push(source_offset + r.next_pos);
                     pos = r.next_pos;
@@ -966,16 +978,32 @@ let scan_trivia
         else { -1 }
     }
 
+struct TokenSpans {
+    starts: Array[Int],
+    ends: Array[Int]
+}
+
+// Spelling and coverage checks still lex every token so they produce
+// the same diagnostics. They only retain the character offsets.
+let tokenize_spans
+    (fragment: LexFragment)
+    (source: String)
+    (path: String): TokenSpans
+= {
+    let lexed = tokenize_prepared(fragment, source, path, 0, false);
+    TokenSpans { starts: lexed.starts, ends: lexed.ends }
+}
+
 // Every token's source spelling, one per line, with trivia excluded.
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
 pub let token_texts_at (source: String) (path: String): String = {
     let fragment = prepare_fragment(source);
-    let lexed = tokenize_prepared(fragment, source, path, 0);
+    let spans = tokenize_spans(fragment, source, path);
     let chars = fragment.chars;
     let offset = fragment.offset;
-    let starts = lexed.starts;
-    let ends = lexed.ends;
+    let starts = spans.starts;
+    let ends = spans.ends;
     let mut out = "";
     for i in 0..starts.len() {
         // Spans include the skipped prefix. The shared array starts just
@@ -992,10 +1020,10 @@ pub let token_texts_at (source: String) (path: String): String = {
 // after each spelling and the final empty EOF. The source spans stay
 // in character units while both inputs are read as bytes.
 pub let matches_token_texts (source: String) (expected: String): Bool = {
-    let lexed = tokenize_spanned(source);
+    let spans = tokenize_spans(prepare_fragment(source), source, "<source>");
     let bytes = source.as_bytes();
     let spellings = expected.as_bytes();
-    compare_token_texts(bytes, spellings, lexed.starts, lexed.ends, 0, 0, 0, 0)
+    compare_token_texts(bytes, spellings, spans.starts, spans.ends, 0, 0, 0, 0)
 }
 
 let compare_token_texts
@@ -1034,25 +1062,25 @@ pub let relex (source: String): String = relex_at(source, "<source>")
 // Once coverage is verified, the retained source is the concatenation
 // of those adjacent ranges.
 pub let relex_at (source: String) (path: String): String = {
-    let lexed = tokenize_spanned_at(source, path);
+    let spans = tokenize_spans(prepare_fragment(source), source, path);
     let bytes = source.as_bytes();
-    let error = check_token_spans(bytes, lexed, 0, 0, 0);
+    let error = check_token_spans(bytes, spans, 0, 0, 0);
     if error != "" { panic_raw(error) };
     source
 }
 
 let check_token_spans
     (bytes: Bytes)
-    (lexed: LexedSource)
+    (spans: TokenSpans)
     (i: Int)
     (offset: Int)
     (at: Int): String
 =
-    if i >= lexed.tokens.len() {
+    if i >= spans.starts.len() {
         if at == bytes.len() { "" } else { "token spans do not cover the source" }
     } else {
-        let start = lexed.starts[i];
-        let end = lexed.ends[i];
+        let start = spans.starts[i];
+        let end = spans.ends[i];
         if start < offset || end < start { "token ${i} has an invalid span" }
         else {
             let first = advance_trivia(bytes, at, start - offset);
@@ -1060,7 +1088,7 @@ let check_token_spans
             else {
                 let after = advance_source_units(bytes, first, end - start);
                 if after < 0 { "token ${i} ends past the source" }
-                else { check_token_spans(bytes, lexed, i + 1, end, after) }
+                else { check_token_spans(bytes, spans, i + 1, end, after) }
             }
         }
     }
@@ -1498,26 +1526,26 @@ pub let test_source_positions_with_grouped_continuations (): Unit = {
 pub let test_lossless_token_span_checks (): Unit = {
     let source = "let x = \"é\" // 😀\r\n";
     let lexed = tokenize_spanned(source);
+    let spans = tokenize_spans(prepare_fragment(source), source, "<source>");
+    assert_eq(spans.starts, lexed.starts);
+    assert_eq(spans.ends, lexed.ends);
     let bytes = source.as_bytes();
-    assert_eq(check_token_spans(bytes, lexed, 0, 0, 0), "");
+    assert_eq(check_token_spans(bytes, spans, 0, 0, 0), "");
     assert_eq(relex(source), source);
-    let short = LexedSource {
-        tokens: lexed.tokens,
-        starts: lexed.starts,
-        ends: lexed.ends.set(0, 2)
+    let short = TokenSpans {
+        starts: spans.starts,
+        ends: spans.ends.set(0, 2)
     };
     assert(check_token_spans(bytes, short, 0, 0, 0).contains("non-trivia"));
-    let overlap = LexedSource {
-        tokens: lexed.tokens,
-        starts: lexed.starts.set(1, 1),
-        ends: lexed.ends
+    let overlap = TokenSpans {
+        starts: spans.starts.set(1, 1),
+        ends: spans.ends
     };
     assert(check_token_spans(bytes, overlap, 0, 0, 0).contains("invalid span"));
-    let eof = lexed.ends.len() - 1;
-    let long = LexedSource {
-        tokens: lexed.tokens,
-        starts: lexed.starts,
-        ends: lexed.ends.set(eof, lexed.ends[eof] + 1)
+    let eof = spans.ends.len() - 1;
+    let long = TokenSpans {
+        starts: spans.starts,
+        ends: spans.ends.set(eof, spans.ends[eof] + 1)
     };
     assert(check_token_spans(bytes, long, 0, 0, 0).contains("past the source"));
     let comment = "//é".as_bytes();
