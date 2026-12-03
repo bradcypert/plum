@@ -432,10 +432,12 @@ let finish_string
     (pieces: Array[InterpPiece])
     (acc: String)
     (has_interp: Bool)
+    (keep_text: Bool)
     (next_pos: Int): StrResult
 =
     if has_interp {
-        StrResult { token: TokInterpStr(pieces.push(PieceLiteral(acc))), next_pos: next_pos }
+        let completed = if keep_text { pieces.push(PieceLiteral(acc)) } else { pieces };
+        StrResult { token: TokInterpStr(completed), next_pos: next_pos }
     }
     else { StrResult { token: TokStr(acc), next_pos: next_pos } }
 
@@ -447,8 +449,8 @@ let scan_literal_run (chars: Array[String]) (pos: Int): Int =
         else { scan_literal_run(chars, pos + 1) }
     }
 
-// Join an uninterrupted run once. Only escapes and interpolation
-// boundaries need additional processing.
+// Join an uninterrupted run once when retaining the token. A caller
+// that needs only spans still checks escapes and interpolation boundaries.
 let scan_string_body
     (ctx: LexContext)
     (open: Int)
@@ -456,16 +458,17 @@ let scan_string_body
     (pos: Int)
     (acc: String)
     (pieces: Array[InterpPiece])
-    (has_interp: Bool): StrResult
+    (has_interp: Bool)
+    (keep_text: Bool): StrResult
 = {
     let end = scan_literal_run(chars, pos);
     if end >= chars.len() {
         fail_lex(ctx, open, "unterminated string literal");
-        finish_string(pieces, acc, has_interp, end)
+        finish_string(pieces, acc, has_interp, keep_text, end)
     } else {
-        let literal = acc.concat(slice_chars(chars, pos, end));
+        let literal = if keep_text { acc.concat(slice_chars(chars, pos, end)) } else { "" };
         let marker = chars[end];
-        if marker == "\"" { finish_string(pieces, literal, has_interp, end + 1) }
+        if marker == "\"" { finish_string(pieces, literal, has_interp, keep_text, end + 1) }
         else if marker == "\\" {
             let esc = escape_char(ctx, chars, end + 1, end);
             scan_string_body(
@@ -473,24 +476,25 @@ let scan_string_body
                 open,
                 chars,
                 esc.next_pos,
-                literal.concat(esc.ch),
+                if keep_text { literal.concat(esc.ch) } else { "" },
                 pieces,
-                has_interp
+                has_interp,
+                keep_text
             )
         } else {
             let from = end + 2;
             let close = scan_interp_expr(ctx, end, chars, from, 0);
-            let with_literal = pieces.push(PieceLiteral(literal));
-            let with_expr = with_literal.push(
-                PieceExpr(slice_chars(chars, from, close), ctx.base + from)
-            );
-            scan_string_body(ctx, open, chars, close + 1, "", with_expr, true)
+            let next_pieces = if keep_text {
+                pieces.push(PieceLiteral(literal))
+                    .push(PieceExpr(slice_chars(chars, from, close), ctx.base + from))
+            } else { pieces };
+            scan_string_body(ctx, open, chars, close + 1, "", next_pieces, true, keep_text)
         }
     }
 }
 
-let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): StrResult =
-    scan_string_body(ctx, pos, chars, pos + 1, "", [], false)
+let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_text: Bool): StrResult =
+    scan_string_body(ctx, pos, chars, pos + 1, "", [], false, keep_text)
 
 // --- Identifiers and keywords ---
 
@@ -668,14 +672,14 @@ let lex_operator (ctx: LexContext) (chars: Array[String]) (pos: Int): OpResult =
 
 struct FullTokResult { token: Token, next_pos: Int }
 
-let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): FullTokResult =
+let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): FullTokResult =
     if pos >= chars.len() { FullTokResult { token: TokEof, next_pos: pos } }
     else if is_digit_char(chars[pos]) {
         let r = lex_number(ctx, chars, pos);
         FullTokResult { token: r.token, next_pos: r.next_pos }
     }
     else if chars[pos] == "\"" {
-        let r = lex_string(ctx, chars, pos);
+        let r = lex_string(ctx, chars, pos, keep_tokens);
         FullTokResult { token: r.token, next_pos: r.next_pos }
     }
     else if chars[pos] == "@" {
@@ -836,7 +840,7 @@ let tokenize_chars
     for tok_step in 0..(chars.len() + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
-            let r = lex_one(ctx, chars, start);
+            let r = lex_one(ctx, chars, start, keep_tokens);
             match r.token {
                 // EOF is empty and sits at the very end, so the final
                 // gap -- a trailing comment, a trailing newline -- is
@@ -1575,6 +1579,10 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
     let end = String.char_len(fragment);
     assert_eq(lexed.starts, [0, end]);
     assert_eq(lexed.ends, [end, end]);
+    let spans = tokenize_spans(prepare_fragment(fragment), fragment, "fragment.plum");
+    assert_eq(spans.starts, lexed.starts);
+    assert_eq(spans.ends, lexed.ends);
+    assert_eq(relex(fragment), fragment);
     match lexed.tokens[0] {
         TokInterpStr(pieces) => {
             assert_eq(pieces.len(), 3);
