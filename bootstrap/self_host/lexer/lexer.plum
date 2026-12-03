@@ -769,6 +769,14 @@ pub let tokenize_fragment_at
     (source: String)
     (path: String)
     (base: Int): LexedSource
+= tokenize_prepared(prepare_fragment(fragment), source, path, base)
+
+struct LexFragment {
+    chars: Array[String],
+    offset: Int
+}
+
+let prepare_fragment (fragment: String): LexFragment
 = {
     let bytes = fragment.as_bytes();
     let size = bytes.len();
@@ -779,16 +787,24 @@ pub let tokenize_fragment_at
     };
     let text = if prefix.byte == 0 { fragment }
     else { str_of_bytes_raw(bytes.slice(prefix.byte, size)) };
+    LexFragment { chars: chars_of(text), offset: prefix.offset }
+}
+
+let tokenize_prepared
+    (fragment: LexFragment)
+    (source: String)
+    (path: String)
+    (base: Int): LexedSource
+=
     tokenize_chars(
-        chars_of(text),
+        fragment.chars,
         LexContext {
             source: source,
             path: path,
-            base: base + prefix.offset
+            base: base + fragment.offset
         },
-        prefix.offset
+        fragment.offset
     )
-}
 
 // A caller with random-access text can tokenize its existing character
 // units. The source is the String from which it obtained those units.
@@ -954,21 +970,23 @@ let scan_trivia
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
 pub let token_texts_at (source: String) (path: String): String = {
-    let lexed = tokenize_spanned_at(source, path);
-    let chars = chars_of(source);
-    token_texts_acc(chars, lexed, 0, "")
+    let fragment = prepare_fragment(source);
+    let lexed = tokenize_prepared(fragment, source, path, 0);
+    let chars = fragment.chars;
+    let offset = fragment.offset;
+    let starts = lexed.starts;
+    let ends = lexed.ends;
+    let mut out = "";
+    for i in 0..starts.len() {
+        // Spans include the skipped prefix. The shared array starts just
+        // after it. EOF is a zero-width span with its own newline.
+        let first = starts[i] - offset;
+        let last = ends[i] - offset;
+        out = out.concat(slice_chars(chars, first, last));
+        out = out.concat("\n");
+    };
+    out
 }
-
-let token_texts_acc (chars: Array[String]) (lexed: LexedSource) (i: Int) (acc: String): String =
-    if i >= lexed.tokens.len() { acc }
-    else {
-        token_texts_acc(
-            chars,
-            lexed,
-            i + 1,
-            acc.concat(slice_chars(chars, lexed.starts[i], lexed.ends[i])).concat("\n")
-        )
-    }
 
 // Compare against the exact token_texts stream, including the newline
 // after each spelling and the final empty EOF. The source spans stay
@@ -1568,6 +1586,7 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     let end = String.char_len(fragment);
     assert_eq(actual.starts, [start, end]);
     assert_eq(actual.ends, [end, end]);
+    assert_eq(token_texts(fragment), body.concat("\n\n"));
     match actual.tokens[0] {
         TokInterpStr(pieces) => match pieces[1] {
             PieceExpr(text, offset) => {
@@ -1583,6 +1602,7 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     let eof = tokenize_spanned(comment_only);
     assert_eq(eof.starts, [String.char_len(comment_only)]);
     assert_eq(eof.ends, eof.starts);
+    assert_eq(token_texts(comment_only), "\n");
     assert_eq(eof.tokens.len(), 1);
     match eof.tokens[0] {
         TokEof => (),
