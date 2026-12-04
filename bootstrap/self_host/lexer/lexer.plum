@@ -541,23 +541,29 @@ let keyword_or_ident (text: String): Token = match text {
 // A keyword after `@` is accepted here and rejected in the parser as an
 // unknown builtin -- `@match` should say "there is no builtin called
 // match", not "expected an identifier".
-let lex_builtin (ctx: LexContext) (chars: Array[String]) (pos: Int): IdentResult = {
+let lex_builtin
+    (ctx: LexContext)
+    (chars: Array[String])
+    (pos: Int)
+    (keep_tokens: Bool): IdentResult
+= {
     let end = scan_ident_chars(chars, pos + 1);
     if end == pos + 1 {
         fail_lex(ctx, pos, "expected a builtin name after `@`");
         IdentResult { token: TokEof, next_pos: pos + 1 }
     } else {
-        IdentResult {
-            token: TokBuiltin(Array.concat_all(Array.slice(chars, pos + 1, end))),
-            next_pos: end
-        }
+        let name = if keep_tokens { slice_chars(chars, pos + 1, end) } else { "" };
+        IdentResult { token: TokBuiltin(name), next_pos: end }
     }
 }
 
-let lex_ident_or_keyword (chars: Array[String]) (pos: Int): IdentResult = {
+let lex_ident_or_keyword (chars: Array[String]) (pos: Int) (keep_tokens: Bool): IdentResult = {
     let end = scan_ident_chars(chars, pos);
-    let text = Array.concat_all(Array.slice(chars, pos, end));
-    IdentResult { token: keyword_or_ident(text), next_pos: end }
+    // Span-only callers discard the token. Keywords and identifiers
+    // use the same character scan, so only full tokens need the name.
+    let token = if keep_tokens { keyword_or_ident(slice_chars(chars, pos, end)) }
+    else { TokIdent("") };
+    IdentResult { token: token, next_pos: end }
 }
 
 // --- Operators and punctuation ---
@@ -683,11 +689,11 @@ let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bo
         FullTokResult { token: r.token, next_pos: r.next_pos }
     }
     else if chars[pos] == "@" {
-        let r = lex_builtin(ctx, chars, pos);
+        let r = lex_builtin(ctx, chars, pos, keep_tokens);
         FullTokResult { token: r.token, next_pos: r.next_pos }
     }
     else if is_ident_start_char(chars[pos]) {
-        let r = lex_ident_or_keyword(chars, pos);
+        let r = lex_ident_or_keyword(chars, pos, keep_tokens);
         FullTokResult { token: r.token, next_pos: r.next_pos }
     }
     else {
@@ -1567,6 +1573,19 @@ pub let test_matching_token_texts_preserves_spellings (): Unit = {
     assert(!matches_token_texts(source, spellings.concat("\n")));
     assert(!matches_token_texts(source, ""));
     assert(matches_token_texts("// empty\r\n", token_texts("")));
+    let names = "let letter_1 _ @match @9_x";
+    let name_spellings = "let\nletter_1\n_\n@match\n@9_x\n\n";
+    assert_eq(token_texts(names), name_spellings);
+    assert(matches_token_texts(names, name_spellings));
+    assert_eq(relex(names), names);
+    assert_eq(tokenize(names), [
+        TokLet,
+        TokIdent("letter_1"),
+        TokUnderscore,
+        TokBuiltin("match"),
+        TokBuiltin("9_x"),
+        TokEof
+    ]);
 }
 
 pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
