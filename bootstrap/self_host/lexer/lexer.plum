@@ -779,7 +779,18 @@ pub let tokenize_fragment_at
     (source: String)
     (path: String)
     (base: Int): LexedSource
-= tokenize_prepared(prepare_fragment(fragment), source, path, base, true)
+= {
+    let prepared = prepare_fragment(fragment);
+    tokenize_chars(
+        prepared.chars,
+        LexContext {
+            source: source,
+            path: path,
+            base: base + prepared.offset
+        },
+        prepared.offset
+    )
+}
 
 struct LexFragment {
     chars: Array[String],
@@ -800,24 +811,6 @@ let prepare_fragment (fragment: String): LexFragment
     LexFragment { chars: chars_of(text), offset: prefix.offset }
 }
 
-let tokenize_prepared
-    (fragment: LexFragment)
-    (source: String)
-    (path: String)
-    (base: Int)
-    (keep_tokens: Bool): LexedSource
-=
-    tokenize_chars(
-        fragment.chars,
-        LexContext {
-            source: source,
-            path: path,
-            base: base + fragment.offset
-        },
-        fragment.offset,
-        keep_tokens
-    )
-
 // A caller with random-access text can tokenize its existing character
 // units. The source is the String from which it obtained those units.
 pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String]): LexedSource =
@@ -828,15 +821,13 @@ pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String])
             path: path,
             base: 0
         },
-        0,
-        true
+        0
     )
 
 let tokenize_chars
     (chars: Array[String])
     (ctx: LexContext)
-    (source_offset: Int)
-    (keep_tokens: Bool): LexedSource
+    (source_offset: Int): LexedSource
 = {
     let mut pos = 0;
     let mut acc = [];
@@ -846,23 +837,19 @@ let tokenize_chars
     for tok_step in 0..(chars.len() + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
-            let r = lex_one(ctx, chars, start, keep_tokens);
+            let r = lex_one(ctx, chars, start, true);
             match r.token {
                 // EOF is empty and sits at the very end, so the final
                 // gap -- a trailing comment, a trailing newline -- is
                 // the span before it like any other.
                 TokEof => {
-                    if keep_tokens {
-                        acc = acc.push(TokEof);
-                    };
+                    acc = acc.push(TokEof);
                     starts = starts.push(source_offset + start);
                     ends = ends.push(source_offset + start);
                     done = true;
                 },
                 _ => {
-                    if keep_tokens {
-                        acc = acc.push(r.token);
-                    };
+                    acc = acc.push(r.token);
                     starts = starts.push(source_offset + start);
                     ends = ends.push(source_offset + r.next_pos);
                     pos = r.next_pos;
@@ -988,42 +975,58 @@ let scan_trivia
         else { -1 }
     }
 
-struct TokenSpans {
-    starts: Array[Int],
-    ends: Array[Int]
-}
-
-// Spelling checks still lex every token for diagnostics and retain only
-// the character offsets.
-let tokenize_spans
-    (fragment: LexFragment)
-    (source: String)
-    (path: String): TokenSpans
-= {
-    let lexed = tokenize_prepared(fragment, source, path, 0, false);
-    TokenSpans { starts: lexed.starts, ends: lexed.ends }
-}
-
 // Every token's source spelling, one per line, with trivia excluded.
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
 pub let token_texts_at (source: String) (path: String): String = {
     let fragment = prepare_fragment(source);
-    let spans = tokenize_spans(fragment, source, path);
-    let chars = fragment.chars;
-    let offset = fragment.offset;
-    let starts = spans.starts;
-    let ends = spans.ends;
-    let mut out = "";
-    for i in 0..starts.len() {
-        // Spans include the skipped prefix. The shared array starts just
-        // after it. EOF is a zero-width span with its own newline.
-        let first = starts[i] - offset;
-        let last = ends[i] - offset;
-        out = out.concat(slice_chars(chars, first, last));
-        out = out.concat("\n");
+    let ctx = LexContext {
+        source: source,
+        path: path,
+        base: fragment.offset
     };
-    out
+    let chars = fragment.chars;
+    let output = spelling_prefix(chars, ctx);
+    if output.last_start == output.last_end { "\n" }
+    else {
+        output.text.concat(slice_chars(chars, output.last_start, output.last_end)).concat("\n\n")
+    }
+}
+
+struct SpellingPrefix {
+    text: String,
+    last_start: Int,
+    last_end: Int
+}
+
+// The caller appends the last spelling after the scan releases the source
+// context, which can otherwise overlap a large allocation for that spelling.
+let spelling_prefix (chars: Array[String]) (ctx: LexContext): SpellingPrefix = {
+    let size = chars.len();
+    let mut start = 0;
+    let mut end = 0;
+    let mut done = false;
+    let mut out = "";
+    for i in 0..(size + 1) {
+        if !done {
+            let next = skip_ws_and_comments(chars, end);
+            done = next == size;
+            if !done {
+                let next_end = lex_one(ctx, chars, next, false).next_pos;
+                if start < end {
+                    out = out.concat(slice_chars(chars, start, end));
+                    out = out.concat("\n");
+                };
+                start = next;
+                end = next_end;
+            };
+        };
+    };
+    SpellingPrefix {
+        text: out,
+        last_start: start,
+        last_end: end
+    }
 }
 
 // Compare against the exact token_texts stream, including the newline
@@ -1596,10 +1599,7 @@ pub let test_source_positions_with_grouped_continuations (): Unit = {
 
 pub let test_lossless_token_span_checks (): Unit = {
     let source = "let x = \"é\" // 😀\r\n";
-    let lexed = tokenize_spanned(source);
-    let spans = tokenize_spans(prepare_fragment(source), source, "<source>");
-    assert_eq(spans.starts, lexed.starts);
-    assert_eq(spans.ends, lexed.ends);
+    let spans = tokenize_spanned(source);
     let bytes = source.as_bytes();
     assert_eq(relex(source), source);
     let first_end = checked_span_end(bytes, 0, 0, 0, spans.ends[0]);
@@ -1631,10 +1631,14 @@ pub let test_matching_token_texts_preserves_spellings (): Unit = {
     assert(!matches_token_texts(source.replace("1_000", "1000"), spellings));
     assert(!matches_token_texts(source, spellings.concat("\n")));
     assert(!matches_token_texts(source, ""));
-    assert(matches_token_texts("// empty\r\n", token_texts("")));
+    assert_eq(token_texts("// empty\r\n"), "\n");
+    assert(matches_token_texts("// empty\r\n", "\n"));
     let leading = "// ".concat(String.repeat("é", 1024)).concat("\r\n");
+    assert_eq(token_texts(leading.concat(source)), spellings);
     assert(matches_token_texts(leading.concat(source), spellings));
     assert(!matches_token_texts(source, spellings.slice(0, String.char_len(spellings) - 1)));
+    let raw = str_of_bytes_raw(Bytes.from_array([34, 97, 128, 0, 34]));
+    assert_eq(token_texts(raw).as_bytes().to_array(), [34, 97, 128, 0, 34, 10, 10]);
     let names = "let letter_1 _ @match @9_x";
     let name_spellings = "let\nletter_1\n_\n@match\n@9_x\n\n";
     assert_eq(token_texts(names), name_spellings);
@@ -1660,9 +1664,7 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
     let end = String.char_len(fragment);
     assert_eq(lexed.starts, [0, end]);
     assert_eq(lexed.ends, [end, end]);
-    let spans = tokenize_spans(prepare_fragment(fragment), fragment, "fragment.plum");
-    assert_eq(spans.starts, lexed.starts);
-    assert_eq(spans.ends, lexed.ends);
+    assert_eq(token_texts(fragment), fragment.concat("\n\n"));
     assert_eq(relex(fragment), fragment);
     match lexed.tokens[0] {
         TokInterpStr(pieces) => {
