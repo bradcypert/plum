@@ -319,10 +319,10 @@ let is_native_layout_query (base: parser.PExpr) (name: String): Bool = match bas
 }
 
 let native_layout_query (callee: parser.PExpr): Option[LayoutQuery] = match callee {
-    EGenericInst(EField(base, method), targs) => if is_native_layout_query(base, method) {
+    EGenericInst(EField(base, method, _), targs) => if is_native_layout_query(base, method) {
         Some(LayoutQuery { method: method, targs: targs })
     } else { None },
-    EField(base, method) => if is_native_layout_query(base, method) {
+    EField(base, method, _) => if is_native_layout_query(base, method) {
         Some(LayoutQuery { method: method, targs: [] })
     } else { None },
     _ => None,

@@ -1672,7 +1672,7 @@ let infer_expr_inner
         // own, it just rearranges a call (parser.plum::desugar_pipe).
         EBinary(BPipe, lhs, rhs) => infer_expr(p2, state, env, acc, parser.desugar_pipe(lhs, rhs)),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
-        EField(base, name) => infer_field(p2, state, env, acc, base, name),
+        EField(base, name, _) => infer_field(p2, state, env, acc, base, name),
         ECall(callee, args) => infer_call(p2, state, env, acc, callee, args),
         EBlock(block) => infer_block(p2, state, env, acc, block),
         EIf(cond, then_branch, else_branch) => infer_if(
@@ -1756,7 +1756,7 @@ let infer_expr_for_return
     (expected: ITy): InferResult
 =
     match e {
-        ECall(EField(EIdent("Array", _), "fold"), args) =>
+        ECall(EField(EIdent("Array", _), "fold", _), args) =>
             if args.len() == 3 {
                 infer_array_fold_expected(
                     p2,
@@ -2895,7 +2895,7 @@ let infer_field
 let enum_path_name (base: parser.PExpr): Option[String] =
     match base {
         EIdent(ns, _) => Some(ns),
-        EField(inner, seg) => match enum_path_name(inner) {
+        EField(inner, seg, _) => match enum_path_name(inner) {
             Some(pre) => Some(pre.concat(".").concat(seg)),
             None => None
         },
@@ -3108,6 +3108,23 @@ let find_field_template_acc
 // to know which.
 let module_in_program (p2: Program2) (ns: String): Bool =
     Array.any(p2.sigs, |sig| sig.module == ns) || Array.any(p2.globals, |g| g.module == ns)
+
+// A receiver can still be a bare function or variant after local and global lookup.
+let unbound_associated_namespace (p2: Program2) (ns: String): Bool = {
+    let prefix = canonical_primitive_name(ns).concat(".");
+    let prelude = parser.PRELUDE_MODULE();
+    let known = Option.is_some(best_type_name(p2.ctx, p2.current, ns))
+        || Array.any(
+            p2.sigs,
+            |sig| sig.name.starts_with(prefix)
+                && (
+                    sig.module == p2.current || sig.module == ""
+                        || (sig.module == prelude && sig.is_pub)
+                )
+        );
+    known && Option.is_none(find_sig(p2, ns)) && Option.is_none(builtin_sig(ns))
+        && Array.is_empty(variant_candidates(p2.ctx, ns))
+}
 
 // The module is here and has no such name. Saying "add `use Os;`" to a
 // file that already says it sends the reader to fix something that is
@@ -3480,7 +3497,7 @@ let infer_call_shapes
         // plum`'s `eval_call` does it: evaluating a capitalized unbound
         // name would otherwise "succeed" as a bogus zero-payload variant
         // construction instead of failing.
-        EField(base, method_name) => match base {
+        EField(base, method_name, member_offset) => match base {
             EIdent(ns, namespace_offset) => {
                 if ns == "Array"
                     && (method_name == "map" || method_name == "filter" || method_name == "fold") {
@@ -3653,18 +3670,29 @@ let infer_call_shapes
                                                         "no ${method_name} in ${ns}"
                                                     )
                                                 }
-                                            } else {
-                                                infer_method_call_expected(
-                                                    p2,
-                                                    state,
-                                                    env,
-                                                    acc,
-                                                    base,
-                                                    method_name,
-                                                    args,
-                                                    expected
-                                                )
-                                            },
+                                            } else if !builtin_ns_method(ns, method_name)
+                                                && unbound_associated_namespace(p2, ns) {
+                                                    set_stmt_pos(member_offset);
+                                                    fail_tc(
+                                                        "`${ns}` has no associated function `${method_name}`"
+                                                    );
+                                                    ir_unsupported(
+                                                        acc,
+                                                        state,
+                                                        "no ${method_name} in ${ns}"
+                                                    )
+                                                } else {
+                                                    infer_method_call_expected(
+                                                        p2,
+                                                        state,
+                                                        env,
+                                                        acc,
+                                                        base,
+                                                        method_name,
+                                                        args,
+                                                        expected
+                                                    )
+                                                },
                                         },
                                     },
                                 }
@@ -5958,7 +5986,7 @@ let expand_nested_acc
             extra_path: Array.slice(fields[i].extra_path, 1, fields[i].extra_path.len()),
             value: fields[i].value,
         };
-        let inner = EStructLit([inner_name], [inner_field], Some(EField(base, outer)));
+        let inner = EStructLit([inner_name], [inner_field], Some(EField(base, outer, 0 - 1)));
         expand_nested_acc(p2, info, fields, base, i + 1, acc.push(parser.FieldInitNode {
             offset: fields[i].offset,
             name: outer,
