@@ -2564,7 +2564,7 @@ let lsp_dispatch (req: lsp.Request): Unit =
                     // that changed the tokens would silently
                     // rewrite the user's program. Refuse instead.
                     if out == text { lsp_reply(req.id, JsonArray([])) }
-                    else if lexer.token_texts(out) != lexer.token_texts(text) {
+                    else if !lexer.matches_token_texts(text, lexer.token_texts(out)) {
                         lsp_reply(req.id, JsonArray([]))
                     }
                     else { lsp_reply(req.id, lsp.format_result(out, text)) }
