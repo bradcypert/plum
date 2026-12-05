@@ -1030,36 +1030,56 @@ pub let token_texts_at (source: String) (path: String): String = {
 // after each spelling and the final empty EOF. The source spans stay
 // in character units while both inputs are read as bytes.
 pub let matches_token_texts (source: String) (expected: String): Bool = {
-    let spans = tokenize_spans(prepare_fragment(source), source, "<source>");
-    let bytes = source.as_bytes();
-    let spellings = expected.as_bytes();
-    compare_token_texts(bytes, spellings, spans.starts, spans.ends, 0, 0, 0, 0)
+    let fragment = prepare_fragment(source);
+    let ctx = LexContext {
+        source: source,
+        path: "<source>",
+        base: fragment.offset
+    };
+    compare_token_texts(fragment, ctx, source.as_bytes(), expected.as_bytes())
 }
 
 let compare_token_texts
+    (fragment: LexFragment)
+    (ctx: LexContext)
     (bytes: Bytes)
-    (spellings: Bytes)
-    (starts: Array[Int])
-    (ends: Array[Int])
-    (i: Int)
-    (offset: Int)
-    (at: Int)
-    (expected_at: Int): Bool
-=
-    if i >= starts.len() { expected_at == spellings.len() }
-    else {
-        let start = starts[i];
-        let end = ends[i];
-        let first = advance_source_units(bytes, at, start - offset);
-        let after = advance_source_units(bytes, first, end - start);
-        let newline = expected_at + after - first;
-        if first < 0 || after < 0 || newline >= spellings.len()
-            || bytes_at_raw(spellings, newline) != 10
-            || !same_spelling(bytes, first, after, spellings, expected_at) { false }
-        else {
-            compare_token_texts(bytes, spellings, starts, ends, i + 1, end, after, newline + 1)
-        }
-    }
+    (spellings: Bytes): Bool
+= {
+    let chars = fragment.chars;
+    let size = chars.len();
+    let prefix = fragment.offset;
+    let spelling_size = spellings.len();
+    let mut pos = 0;
+    let mut offset = 0;
+    let mut at = 0;
+    let mut expected_at = 0;
+    let mut done = false;
+    for i in 0..(size + 1) {
+        if !done {
+            let start = skip_ws_and_comments(chars, pos);
+            let end = lex_one(ctx, chars, start, false).next_pos;
+            // A mismatch stops comparisons. The lexer still checks the
+            // rest of the source for diagnostics.
+            if expected_at >= 0 {
+                let first = advance_source_units(bytes, at, prefix + start - offset);
+                let after = advance_source_units(bytes, first, end - start);
+                let newline = expected_at + after - first;
+                if first < 0 || after < 0 || newline >= spelling_size
+                    || bytes_at_raw(spellings, newline) != 10
+                    || !same_spelling(bytes, first, after, spellings, expected_at) {
+                        expected_at = -1;
+                    } else {
+                        at = after;
+                        expected_at = newline + 1;
+                    };
+            };
+            pos = end;
+            offset = prefix + end;
+            done = start == size;
+        };
+    };
+    expected_at == spelling_size
+}
 
 let same_spelling (bytes: Bytes) (at: Int) (end: Int) (other: Bytes) (i: Int): Bool =
     if at >= end { true }
@@ -1612,6 +1632,9 @@ pub let test_matching_token_texts_preserves_spellings (): Unit = {
     assert(!matches_token_texts(source, spellings.concat("\n")));
     assert(!matches_token_texts(source, ""));
     assert(matches_token_texts("// empty\r\n", token_texts("")));
+    let leading = "// ".concat(String.repeat("é", 1024)).concat("\r\n");
+    assert(matches_token_texts(leading.concat(source), spellings));
+    assert(!matches_token_texts(source, spellings.slice(0, String.char_len(spellings) - 1)));
     let names = "let letter_1 _ @match @9_x";
     let name_spellings = "let\nletter_1\n_\n@match\n@9_x\n\n";
     assert_eq(token_texts(names), name_spellings);
