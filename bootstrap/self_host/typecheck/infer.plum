@@ -2902,6 +2902,9 @@ let enum_path_name (base: parser.PExpr): Option[String] =
         _ => None,
     }
 
+let has_bare_variant (p2: Program2) (name: String): Bool =
+    lexer.is_capitalized(name) && !Array.is_empty(variant_candidates(p2.ctx, name))
+
 // `Shade.Light` -- a variant said with its enum, which is the way to
 // say which `Light` you mean when two enums declare one. The enum name
 // resolves the way a TYPE annotation does (the viewer's module, then
@@ -2920,6 +2923,13 @@ let qualified_variant
         None => None,
         Some(ns) =>
             if Option.is_some(tyenv_lookup(env, ns)) { None }
+            // A bare variant can be a receiver. Only resolve its spelling as
+            // a type if an enum of that name actually declares the member.
+            else if has_bare_variant(p2, ns)
+                && !Array.any(
+                    variant_candidates(p2.ctx, tag),
+                    |v| parser.bare_type_name(v.enum_name) == ns
+                ) { None }
             else {
                 match best_enum(p2.ctx, p2.current, ns) {
                     None => None,
@@ -3110,21 +3120,20 @@ let module_in_program (p2: Program2) (ns: String): Bool =
     Array.any(p2.sigs, |sig| sig.module == ns) || Array.any(p2.globals, |g| g.module == ns)
 
 // A receiver can still be a bare function or variant after local and global lookup.
-let unbound_associated_namespace (p2: Program2) (ns: String): Bool = {
-    let prefix = canonical_primitive_name(ns).concat(".");
-    let prelude = parser.PRELUDE_MODULE();
-    let known = Option.is_some(best_type_name(p2.ctx, p2.current, ns))
-        || Array.any(
-            p2.sigs,
-            |sig| sig.name.starts_with(prefix)
-                && (
-                    sig.module == p2.current || sig.module == ""
-                        || (sig.module == prelude && sig.is_pub)
-                )
-        );
-    known && Option.is_none(find_sig(p2, ns)) && Option.is_none(builtin_sig(ns))
-        && Array.is_empty(variant_candidates(p2.ctx, ns))
-}
+let unbound_associated_namespace (p2: Program2) (ns: String): Bool =
+    if has_bare_variant(p2, ns) || Option.is_some(find_sig(p2, ns))
+        || Option.is_some(builtin_sig(ns)) { false }
+    else {
+        let prefix = canonical_primitive_name(ns).concat(".");
+        let prelude = parser.PRELUDE_MODULE();
+        Option.is_some(best_type_name(p2.ctx, p2.current, ns))
+            || Array.any(p2.sigs, |sig|
+                sig.name.starts_with(prefix)
+                    && (
+                        sig.module == p2.current || sig.module == ""
+                            || (sig.module == prelude && sig.is_pub)
+                    ))
+    }
 
 // The module is here and has no such name. Saying "add `use Os;`" to a
 // file that already says it sends the reader to fix something that is

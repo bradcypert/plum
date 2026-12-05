@@ -13,6 +13,8 @@
 use light;
 use dark;
 
+enum Label { Shade }
+
 let describe (s: light.Shade): String = match s {
     light.Shade.On => "light on",
     light.Shade.Off => "light off",
@@ -33,5 +35,6 @@ let main (): Unit = {
     println(describe(light.Shade.Off));
     println(describe_dark(dark.Shade.On));
     println(describe_dark(dark.Shade.Off));
-    println(watts(dark.Lamp { watts: 60 }).to_string())
+    println(watts(dark.Lamp { watts: 60 }).to_string());
+    println(Shade.to_string())
 }
