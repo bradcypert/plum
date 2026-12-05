@@ -204,6 +204,29 @@ let integer_magnitude_start (chars: Array[String]) (pos: Int) (end: Int): Int =
         else { pos }
     }
 
+let max_integer_magnitude = "18446744073709551615"
+
+// Only the digit count and the first difference from U64's maximum
+// matter. The caller has already identified a digit-and-separator run.
+let integer_magnitude_fits
+    (chars: Array[String])
+    (pos: Int)
+    (end: Int)
+    (limit: Bytes)
+    (digits: Int)
+    (order: Int): Bool
+=
+    if pos == end { digits < limit.len() || order <= 0 }
+    else {
+        let byte = ascii_char_byte(chars[pos]);
+        if byte == 95 { integer_magnitude_fits(chars, pos + 1, end, limit, digits, order) }
+        else if digits == limit.len() { false }
+        else {
+            let next_order = if order == 0 { byte - bytes_at_raw(limit, digits) } else { order };
+            integer_magnitude_fits(chars, pos + 1, end, limit, digits + 1, next_order)
+        }
+    }
+
 // Join the source range once, then remove ASCII separators from the spelling.
 let number_text (chars: Array[String]) (from: Int) (end: Int): String =
     String.replace(slice_chars(chars, from, end), "_", "")
@@ -232,7 +255,7 @@ let scan_exponent (chars: Array[String]) (pos: Int): Int = {
     }
 }
 
-let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): NumResult = {
+let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): NumResult = {
     let int_end = scan_digit_run(chars, pos);
     let has_point = int_end < chars.len() && chars[int_end] == "." && int_end + 1 < chars.len()
         && is_digit_char(chars[int_end + 1]);
@@ -250,13 +273,32 @@ let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): NumResult = 
                 NumResult { token: TokFloat(0.0), next_pos: exp_end }
             },
         }
+    } else if !keep_tokens && int_end - pos < max_integer_magnitude.len() {
+        NumResult { token: TokInt("0"), next_pos: int_end }
     } else {
         // Skip zero padding in the existing character array. Keep the
         // magnitude as text until type checking so it can represent U64.
         let first = integer_magnitude_start(chars, pos, int_end);
-        let magnitude = if first == int_end { "0" } else { number_text(chars, first, int_end) };
-        if magnitude.len() > 20 || (magnitude.len() == 20 && magnitude > "18446744073709551615") {
-            let text = if first == pos { magnitude } else { number_text(chars, pos, int_end) };
+        let magnitude = if keep_tokens && first != int_end { number_text(chars, first, int_end) }
+        else { "0" };
+        let max_digits = max_integer_magnitude.len();
+        let overflow = if keep_tokens {
+            magnitude.len() > max_digits
+                || (magnitude.len() == max_digits && magnitude > max_integer_magnitude)
+        } else {
+            int_end - first >= max_digits
+                && !integer_magnitude_fits(
+                    chars,
+                    first,
+                    int_end,
+                    max_integer_magnitude.as_bytes(),
+                    0,
+                    0
+                )
+        };
+        if overflow {
+            let text = if keep_tokens && first == pos { magnitude }
+            else { number_text(chars, pos, int_end) };
             fail_lex(
                 ctx,
                 pos,
@@ -681,7 +723,7 @@ struct FullTokResult { token: Token, next_pos: Int }
 let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): FullTokResult =
     if pos >= chars.len() { FullTokResult { token: TokEof, next_pos: pos } }
     else if is_digit_char(chars[pos]) {
-        let r = lex_number(ctx, chars, pos);
+        let r = lex_number(ctx, chars, pos, keep_tokens);
         FullTokResult { token: r.token, next_pos: r.next_pos }
     }
     else if chars[pos] == "\"" {
@@ -1736,4 +1778,9 @@ pub let test_numeric_literal_normalization (): Unit = {
         "Int(0) Int(9) Int(18446744073709551615) Float(12.5) Int(10) Ident(\"e\") Plus"
     );
     assert_eq(relex(source), source);
+    // Many separators can make the source range longer than the limit
+    // while leaving a short magnitude, even when its first digit is greater.
+    let separated = "9".concat(String.repeat("_", 64)).concat("7___");
+    assert_eq(token_texts(separated), separated.concat("\n\n"));
+    assert(matches_token_texts(separated, separated.concat("\n\n")));
 }
