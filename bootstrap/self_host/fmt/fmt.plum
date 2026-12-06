@@ -95,7 +95,7 @@ let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit]
         EClosure(_, body) => expr_edits(chars, body, acc),
         EUnary(_, a) => expr_edits(chars, a, acc),
         EBinary(_, l, r) => expr_edits(chars, r, expr_edits(chars, l, acc)),
-        EField(b, _) => expr_edits(chars, b, acc),
+        EField(b, _, _) => expr_edits(chars, b, acc),
         ECall(callee, args) => list_edits(chars, args, 0, expr_edits(chars, callee, acc)),
         EGenericInst(b, _) => expr_edits(chars, b, acc),
         EIndex(b, i) => expr_edits(chars, i, expr_edits(chars, b, acc)),

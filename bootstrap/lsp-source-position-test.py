@@ -78,6 +78,25 @@ def check(compiler):
                 assert b"4 |     missing\n" in diagnostic, diagnostic
                 assert b"\r" not in diagnostic, diagnostic
                 client.notify("didClose", path)
+
+            broken = ("let demo (): Result[Int, String] =\n"
+                      "    Result.add_then(Ok(1), |n| Ok(n))\n")
+            fixed = broken.replace("add_then", "and_then")
+            path.write_text(fixed)
+            client.notify("didOpen", path, broken)
+            client.request("textDocument/formatting")
+            report = client.notifications[-1]["params"]
+            assert report["uri"] == uri(path), report
+            [diagnostic] = report["diagnostics"]
+            assert diagnostic["range"] == {
+                "start": {"line": 1, "character": 11},
+                "end": {"line": 1, "character": 19},
+            }, diagnostic
+            assert diagnostic["message"] == "`Result` has no associated function `add_then`", diagnostic
+
+            client.notify("didChange", path, fixed)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == [], client.notifications[-1]
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)

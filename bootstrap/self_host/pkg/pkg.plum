@@ -254,7 +254,7 @@ let unique_name
 let kind_of (e: parser.PExpr): String = match e {
     EIdent(n, _) => "the name `${n}`",
     ECall(_, _) => "a function call",
-    EField(_, _) => "a field access",
+    EField(_, _, _) => "a field access",
     EIndex(_, _) => "an index",
     EBinary(_, _, _) => "an operator (string interpolation is one)",
     EUnary(_, _) => "an operator",

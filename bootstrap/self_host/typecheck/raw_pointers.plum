@@ -19,9 +19,9 @@ let raw_pointer_constructor_name (base: parser.PExpr) (name: String): Bool = mat
 }
 
 let raw_pointer_constructor (callee: parser.PExpr): Option[Array[parser.Ty]] = match callee {
-    EGenericInst(EField(base, name), targs) =>
+    EGenericInst(EField(base, name, _), targs) =>
         if raw_pointer_constructor_name(base, name) { Some(targs) } else { None },
-    EField(base, name) => if raw_pointer_constructor_name(base, name) { Some([]) } else { None },
+    EField(base, name, _) => if raw_pointer_constructor_name(base, name) { Some([]) } else { None },
     _ => None,
 }
 

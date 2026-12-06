@@ -160,13 +160,13 @@ let note_expression_reference
             let symbol = expression_symbol(typed);
             if symbol != "" { add_reference(path, off, name, symbol, false) }
         },
-        EField(_, _) => note_value_reference(path, source, typed),
+        EField(_, _, _) => note_value_reference(path, source, typed),
         ECall(callee, _) => match callee {
             EIdent(name, off) => match tyenv_lookup(env, name) {
                 Some(b) => note_local_reference(path, name, off, b.def_offset),
                 None => note_value_reference(path, callee, typed),
             },
-            EField(_, _) => note_value_reference(path, callee, typed),
+            EField(_, _, _) => note_value_reference(path, callee, typed),
             _ => (),
         },
         _ => (),
@@ -176,7 +176,7 @@ let note_expression_reference
 let note_value_reference (path: String) (source: parser.PExpr) (typed: TExpr): Unit = {
     let symbol = expression_symbol(typed);
     if symbol != "" {
-        match reference_name(path, source) {
+        match reference_name(source) {
             Some(site) => add_reference(path, site.offset, site.name, symbol, false),
             None => (),
         }
@@ -185,9 +185,7 @@ let note_value_reference (path: String) (source: parser.PExpr) (typed: TExpr): U
 
 struct ReferenceName { name: String, offset: Int }
 
-// EField carries no member offset. Recover it from the lossless token
-// stream anchored at its base identifier, skipping trivia such as comments.
-// Cache each file's tokens for this one compiler subprocess.
+// Cache each file's tokens for locating declarations in this subprocess.
 let reference_tokens (path: String): lexer.LexedSource =
     match Map.get(REFERENCE_SOURCES.get(), path) {
         Some(tokens) => tokens,
@@ -199,14 +197,10 @@ let reference_tokens (path: String): lexer.LexedSource =
         },
     }
 
-let reference_name (path: String) (e: parser.PExpr): Option[ReferenceName] = match e {
+let reference_name (e: parser.PExpr): Option[ReferenceName] = match e {
     EIdent(name, off) => Some(ReferenceName { name: name, offset: off }),
-    EField(base, name) => match reference_name(path, base) {
-        None => None,
-        Some(site) => {
-            let tokens = reference_tokens(path);
-            reference_member(tokens, site.offset, name, 0)
-        },
+    EField(_, name, off) => if off < 0 { None } else {
+        Some(ReferenceName { name: name, offset: off })
     },
     _ => None,
 }
@@ -330,8 +324,8 @@ let note_type_qualifier
     (typed: TExpr): Unit
 = {
     let base = match source {
-        EField(base, _) => Some(base),
-        ECall(EField(base, _), _) => Some(base),
+        EField(base, _, _) => Some(base),
+        ECall(EField(base, _, _), _) => Some(base),
         _ => None,
     };
     match base {
@@ -344,7 +338,7 @@ let note_type_qualifier
                     && Option.is_none(find_global_def(p2, head)) {
                         let identity = qualifier_type_identity(p2.ctx, typed);
                         if identity != "" {
-                            match reference_name(path, expr) {
+                            match reference_name(expr) {
                                 Some(site) => add_reference(
                                     path,
                                     site.offset,

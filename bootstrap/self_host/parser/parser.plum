@@ -101,7 +101,8 @@ pub enum PExpr {
     EArray(Array[PExpr]),
     EUnary(UOp, PExpr),
     EBinary(BOp, PExpr, PExpr),
-    EField(PExpr, String),
+    // The offset points at the member name after the dot.
+    EField(PExpr, String, Int),
     ECall(PExpr, Array[PExpr]),
     EGenericInst(PExpr, Array[Ty]),
     EIndex(PExpr, PExpr),
@@ -2166,11 +2167,21 @@ let embed_resolve (rel: String): String =
     if Path.is_absolute(rel) { rel }
     else { Path.join(Path.dirname(current_path(())), rel) }
 
+let parsed_field (base: PExpr) (name: String) (pos: Int): PExpr = {
+    note_span(pos, pos + 1);
+    EField(base, name, offset_at(pos))
+}
+
 let parse_postfix_from (tokens: Array[lexer.Token]) (pos: Int) (expr: PExpr) (ns: Bool): ExprResult =
     match tokens[pos] {
         TokDot => {
             let name_tok = expect_ident(tokens, pos + 1);
-            parse_postfix_from(tokens, name_tok.next_pos, EField(expr, name_tok.name), ns)
+            parse_postfix_from(
+                tokens,
+                name_tok.next_pos,
+                parsed_field(expr, name_tok.name, pos + 1),
+                ns
+            )
         },
         TokLParen => {
             let args_r = parse_arguments(tokens, pos);
@@ -2324,10 +2335,10 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
                 EStr("")
             }
         };
-        let stringified = ECall(EField(inner, "to_string"), []);
+        let stringified = ECall(EField(inner, "to_string", 0 - 1), []);
         let acc2 = match acc {
             None => stringified,
-            Some(prev) => ECall(EField(prev, "concat"), [stringified])
+            Some(prev) => ECall(EField(prev, "concat", 0 - 1), [stringified])
         };
         let lit = match parts[i + 1] {
             PieceLiteral(s) => s,
@@ -2336,7 +2347,7 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
                 ""
             }
         };
-        let acc3 = if lit == "" { acc2 } else { ECall(EField(acc2, "concat"), [EStr(lit)]) };
+        let acc3 = if lit == "" { acc2 } else { ECall(EField(acc2, "concat", 0 - 1), [EStr(lit)]) };
         desugar_interp_str_acc(parts, i + 2, Some(acc3))
     }
 
@@ -2403,7 +2414,7 @@ let parse_path_shaped_expr (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): E
         parse_struct_literal(tokens, path_r.next_pos, path_r.value)
     } else {
         ExprResult {
-            value: path_to_field_chain(path_r.value, offset_at(pos)),
+            value: path_to_field_chain(path_r.value, pos),
             next_pos: path_r.next_pos
         }
     }
@@ -2412,11 +2423,17 @@ let parse_path_shaped_expr (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): E
 // The head of a path carries the position it was parsed at; the
 // segments after it become field accesses, which carry their own.
 let path_to_field_chain (segments: Array[String]) (start: Int): PExpr =
-    path_to_field_chain_acc(segments, 1, EIdent(segments[0], start))
+    path_to_field_chain_acc(segments, start, 1, EIdent(segments[0], offset_at(start)))
 
-let path_to_field_chain_acc (segments: Array[String]) (i: Int) (acc: PExpr): PExpr =
+let path_to_field_chain_acc (segments: Array[String]) (start: Int) (i: Int) (acc: PExpr): PExpr =
     if i >= segments.len() { acc } else {
-        path_to_field_chain_acc(segments, i + 1, EField(acc, segments[i]))
+        // Path tokens alternate identifiers and dots, with trivia omitted.
+        path_to_field_chain_acc(
+            segments,
+            start,
+            i + 1,
+            parsed_field(acc, segments[i], start + 2 * i)
+        )
     }
 
 let parse_expr_path_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[String]): PathResult = {
@@ -3018,7 +3035,7 @@ let render_expr (e: PExpr): String = match e {
         "(${sym} ${render_expr(inner)})"
     },
     EBinary(op, lhs, rhs) => sexpr([op_symbol(op), render_expr(lhs), render_expr(rhs)]),
-    EField(base, name) => "(field ${render_expr(base)} ${name})",
+    EField(base, name, _) => "(field ${render_expr(base)} ${name})",
     ECall(callee, args) => sexpr(
         Array.concat(["call", render_expr(callee)], Array.map(args, |x| render_expr(x)))
     ),
