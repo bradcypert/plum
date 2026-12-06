@@ -68,6 +68,10 @@ def check(compiler):
             ('"${1', '${', 'unterminated string interpolation'),
             ('"${"nested', '"nested', 'unterminated string literal'),
             ('"trailing\\', '\\', 'incomplete escape sequence'),
+            ('"\\x4Z"', '\\x4Z', 'requires exactly two hexadecimal digits'),
+            ('"\\u{10fXfF}"', '\\u{10fXfF}', 'requires 1 to 6 hexadecimal digits'),
+            ('"\\u{0000000}"', '\\u{0000000}', 'requires 1 to 6 hexadecimal digits'),
+            ('"\\u{10fXfF', '\\u{10fXfF', 'requires 1 to 6 hexadecimal digits'),
         ]
         for literal in ('000_18_446_744_073_709_551_616__', '1_000_000_000_000_000_000_000'):
             message = (f"integer literal out of range: {literal.replace('_', '')} "

@@ -357,13 +357,22 @@ let scalar_string (n: Int): String = {
 
 let scan_hex (chars: Array[String]) (pos: Int) (end: Int) (value: Int): Int =
     if pos >= end { value }
-    else { scan_hex(chars, pos + 1, end, value * 16 + hex_digit(chars[pos])) }
+    else {
+        let digit = hex_digit(chars[pos]);
+        if digit < 0 { -1 } else { scan_hex(chars, pos + 1, end, value * 16 + digit) }
+    }
 
 let unicode_escape_end (chars: Array[String]) (pos: Int) (limit: Int): Int =
     if pos >= chars.len() || pos >= limit || chars[pos] == "}" { pos }
     else { unicode_escape_end(chars, pos + 1, limit) }
 
-let escape_char (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int): EscResult =
+let escape_char
+    (ctx: LexContext)
+    (chars: Array[String])
+    (pos: Int)
+    (slash: Int)
+    (keep_text: Bool): EscResult
+=
     if pos >= chars.len() { escape_error(ctx, slash, "incomplete escape sequence", pos) }
     else if chars[pos] == "n" { EscResult { ch: "\n", next_pos: pos + 1 } }
     else if chars[pos] == "t" { EscResult { ch: "\t", next_pos: pos + 1 } }
@@ -372,7 +381,8 @@ let escape_char (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int)
     else if chars[pos] == "\"" { EscResult { ch: "\"", next_pos: pos + 1 } }
     else if chars[pos] == "$" { EscResult { ch: "$", next_pos: pos + 1 } }
     else if chars[pos] == "x" {
-        if pos + 2 >= chars.len() || hex_digit(chars[pos + 1]) < 0 || hex_digit(chars[pos + 2]) < 0 {
+        let code = if pos + 2 < chars.len() { scan_hex(chars, pos + 1, pos + 3, 0) } else { -1 };
+        if code < 0 {
             escape_error(
                 ctx,
                 slash,
@@ -380,8 +390,7 @@ let escape_char (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int)
                 if pos + 1 < chars.len() { pos + 2 } else { chars.len() }
             )
         } else {
-            let code = hex_digit(chars[pos + 1]) * 16 + hex_digit(chars[pos + 2]);
-            EscResult { ch: scalar_string(code), next_pos: pos + 3 }
+            EscResult { ch: if keep_text { scalar_string(code) } else { "" }, next_pos: pos + 3 }
         }
     }
     else if chars[pos] == "u" {
@@ -390,10 +399,9 @@ let escape_char (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int)
         } else {
             let hex_end = unicode_escape_end(chars, pos + 2, pos + 9);
             let count = hex_end - (pos + 2);
-            let digits_ok = count > 0 && count <= 6 && hex_end < chars.len() && chars[hex_end]
-                == "}" &&
-                Array.all(Array.slice(chars, pos + 2, hex_end), |c| hex_digit(c) >= 0);
-            if !digits_ok {
+            let code = if count > 0 && count <= 6 && hex_end < chars.len() && chars[hex_end]
+                == "}" { scan_hex(chars, pos + 2, hex_end, 0) } else { -1 };
+            if code < 0 {
                 escape_error(
                     ctx,
                     slash,
@@ -402,16 +410,13 @@ let escape_char (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int)
                         hex_end
                     }
                 )
+            } else if code > 1114111 || (code >= 55296 && code <= 57343) {
+                escape_error(ctx, slash, "\\u escape is not a Unicode scalar value", hex_end + 1)
             } else {
-                let code = scan_hex(chars, pos + 2, hex_end, 0);
-                if code > 1114111 || (code >= 55296 && code <= 57343) {
-                    escape_error(
-                        ctx,
-                        slash,
-                        "\\u escape is not a Unicode scalar value",
-                        hex_end + 1
-                    )
-                } else { EscResult { ch: scalar_string(code), next_pos: hex_end + 1 } }
+                EscResult {
+                    ch: if keep_text { scalar_string(code) } else { "" },
+                    next_pos: hex_end + 1
+                }
             }
         }
     }
@@ -512,7 +517,7 @@ let scan_string_body
         let marker = chars[end];
         if marker == "\"" { finish_string(pieces, literal, has_interp, keep_text, end + 1) }
         else if marker == "\\" {
-            let esc = escape_char(ctx, chars, end + 1, end);
+            let esc = escape_char(ctx, chars, end + 1, end, keep_text);
             scan_string_body(
                 ctx,
                 open,
@@ -1727,6 +1732,18 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
                 _ => assert(false),
             }
         },
+        _ => assert(false),
+    };
+    let escaped = "\"\\x00\\x41\\xFf\\u{10fFfF}\"";
+    let spellings = escaped.concat("\n\n");
+    assert_eq(relex(escaped), escaped);
+    assert_eq(token_texts(escaped), spellings);
+    assert(matches_token_texts(escaped, spellings));
+    match tokenize(escaped)[0] {
+        TokStr(value) => assert_eq(
+            value.as_bytes().to_array(),
+            [0, 65, 195, 191, 244, 143, 191, 191]
+        ),
         _ => assert(false),
     }
 }
