@@ -3,20 +3,10 @@
 // `infer_expr`/`infer_program` shape, with two real, deliberate
 // simplifications versus the real compiler, both stated up front:
 //
-// 1. **Top-level function signatures must be fully annotated** (every
-//    param, and the return type) — sidesteps the real compiler's
-//    hardest, most historically bug-prone piece entirely: Phase 1/
-//    Phase 2's "pre-declare with fresh vars, unify with annotations
-//    once the body is checked" dance exists ONLY because a signature
-//    might need to be INFERRED. When every signature is already
-//    concrete text, mutual recursion (even genuinely cyclic call
-//    graphs) "just works" for free — every function's signature is
-//    already in the environment before ANY body is checked, no
-//    unification-order dependency at all. Real Hindley-Milner
-//    unification/`Subst`/fresh variables are still fully exercised —
-//    just for expression BODIES and unannotated LOCAL `let`s, not
-//    signature bootstrapping. A top-level function missing an
-//    annotation fails with a clear error, not silent inference.
+// 1. **Top-level parameters are annotated.** A missing return type is
+//    inferred from the body when its signature is needed. Each body has
+//    its own substitutions, and a return inference cycle needs an
+//    annotation to break it. Callers never constrain the inferred type.
 // 2. **No `Scheme`/`generalize` machinery** — Plum's generics are
 //    always explicitly declared (`let f[T] (x: T): T = ...`), never
 //    discovered by generalizing an inferred type the way classic ML
@@ -213,10 +203,23 @@ pub struct FnSig {
     pub module: String,
     pub generics: Array[String],
     pub params: Array[ITy],
-    pub ret: ITy,
+    ret: FnReturn,
     pub is_extern: Bool,
     pub is_pub: Bool
 }
+
+enum FnReturn {
+    KnownReturn(ITy),
+    BodyReturn(ReturnBody, Ref[ReturnState]),
+}
+
+struct ReturnBody {
+    def: parser.LetDefNode,
+    path: String,
+    offset: Int
+}
+
+enum ReturnState { ReturnPending, ReturnChecking, ReturnChecked(TFn) }
 
 // `current` is the module whose body is being checked right now. It is
 // swapped per function rather than threaded as a parameter, for the
@@ -275,7 +278,7 @@ let handle_sigs (module_name: String) (decl: parser.HandleDeclNode) (is_pub: Boo
             module: module_name,
             generics: [],
             params: [ITInt],
-            ret: ty,
+            ret: KnownReturn(ty),
             is_extern: true,
             is_pub: is_pub
         },
@@ -284,7 +287,7 @@ let handle_sigs (module_name: String) (decl: parser.HandleDeclNode) (is_pub: Boo
             module: module_name,
             generics: [],
             params: [ty],
-            ret: ITInt,
+            ret: KnownReturn(ITInt),
             is_extern: true,
             is_pub: is_pub
         },
@@ -331,7 +334,7 @@ let extern_sigs
             module: "",
             generics: [],
             params: params,
-            ret: ret,
+            ret: KnownReturn(ret),
             is_extern: true,
             is_pub: true
         }))
@@ -465,15 +468,20 @@ let collect_sigs_acc
                         |p| resolve_param_ty(ctx, items[i].module, generic_names, p)
                     );
                     let ret = match def.ret_ty {
-                        Some(t) => resolve_ann_seen(ctx, items[i].module, generic_names, t),
-                        None => {
-                            fail_tc(
-                                "top-level function ${def.name} needs an explicit return type annotation"
-                            );
-                            ITUnit
+                        Some(t) => {
+                            let ty = resolve_ann_seen(ctx, items[i].module, generic_names, t);
+                            if def.c_export { check_c_export_types(def, params, ty) };
+                            KnownReturn(ty)
                         },
+                        None => BodyReturn(
+                            ReturnBody {
+                                def: def,
+                                path: items[i].path,
+                                offset: items[i].start
+                            },
+                            ref(ReturnPending)
+                        ),
                     };
-                    if def.c_export { check_c_export_types(def, params, ret) };
                     ERR.set(saved);
                     collect_sigs_acc(
                         ctx,
@@ -647,7 +655,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: ["T"],
             params: [arr_of(tp("T")), tp("T")],
-            ret: arr_of(tp("T")),
+            ret: KnownReturn(arr_of(tp("T"))),
             is_extern: false,
             is_pub: true
         })
@@ -660,7 +668,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: [],
             params: [ITStr],
-            ret: arr_of(ITStr),
+            ret: KnownReturn(arr_of(ITStr)),
             is_extern: false,
             is_pub: true
         })
@@ -671,7 +679,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: [],
             params: [ITStr],
-            ret: ITUnit,
+            ret: KnownReturn(ITUnit),
             is_extern: false,
             is_pub: true
         })
@@ -686,7 +694,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: [],
             params: [],
-            ret: arr_of(ITStr),
+            ret: KnownReturn(arr_of(ITStr)),
             is_extern: false,
             is_pub: true
         })
@@ -768,8 +776,7 @@ let bind_param (env: TyEnv) (p: parser.ParamNode) (ty: ITy): TyEnv =
         },
     }
 
-// --- Checking every function body against its own (already fully
-// known) signature ---
+// --- Checking function bodies ---
 
 pub let check_program (program: parser.ProgramNode): Unit = {
     reset_raw_pointer_usage();
@@ -822,7 +829,7 @@ let check_handle_drops (p2: Program2) (items: Array[parser.ItemNode]) (i: Int): 
                         )
                     } else {
                         match sig.params[0] {
-                            ITInt => match sig.ret {
+                            ITInt => match function_return(p2, sig) {
                                 ITUnit => (),
                                 _ => fail_tc(
                                     "handle ${decl.name}: on_drop '${decl.on_drop}' must return nothing"
@@ -1193,16 +1200,16 @@ let bound_needs (kind: String): String =
     else if kind == "NoRawPtr" { " to support arithmetic" }
     else { " to have equality, and a function has none" }
 
-// Globals have a single initialized type, so later reads cannot resolve
-// an ambiguous specialization in their initializer.
-let has_unresolved_bound_arg (t: ITy): Bool = match t {
+// Only fresh variables are unresolved. Declared generic parameters
+// can appear in a completed signature.
+let has_unresolved_type (t: ITy): Bool = match t {
     ITVar(_) => true,
-    ITFunction(params, ret) => Array.any(params, has_unresolved_bound_arg)
-        || has_unresolved_bound_arg(ret),
-    ITTuple(elems) => Array.any(elems, has_unresolved_bound_arg),
-    ITRef(inner) => has_unresolved_bound_arg(inner),
-    ITStruct(_, args) => Array.any(args, has_unresolved_bound_arg),
-    ITEnum(_, args) => Array.any(args, has_unresolved_bound_arg),
+    ITFunction(params, ret) => Array.any(params, has_unresolved_type)
+        || has_unresolved_type(ret),
+    ITTuple(elems) => Array.any(elems, has_unresolved_type),
+    ITRef(inner) => has_unresolved_type(inner),
+    ITStruct(_, args) => Array.any(args, has_unresolved_type),
+    ITEnum(_, args) => Array.any(args, has_unresolved_type),
     _ => false,
 }
 
@@ -1282,7 +1289,7 @@ let check_call_targs
                 ITUnit
             };
             let kind = reqs[i].kind;
-            let unresolved = if strict_global { has_unresolved_bound_arg(got) } else {
+            let unresolved = if strict_global { has_unresolved_type(got) } else {
                 match got {
                     ITVar(_) => kind == "Integer",
                     _ => false,
@@ -1389,31 +1396,99 @@ let check_fn_typed (p20: Program2) (def: parser.LetDefNode) (module_name: String
         module: module_name,
         generics: [],
         params: [],
-        ret: ITUnit,
+        ret: KnownReturn(ITUnit),
         is_extern: false,
         is_pub: true
     });
-    let p2 = Program2 {
-        sigs: p20.sigs,
-        globals: p20.globals,
-        ctx: p20.ctx,
-        current: module_name,
-        generics: sig.generics
-    };
+    let p2 = Program2 { generics: sig.generics, ..p2x };
+    match sig.ret {
+        BodyReturn(source, state) if source.path == err_path()
+            && source.offset == current_err_offset() => infer_return_body(p2, sig, source, state),
+        _ => check_fn_body(p2, def, sig, Some(function_return(p2, sig))),
+    }
+}
+
+let function_return (p2: Program2) (sig: FnSig): ITy = match sig.ret {
+    KnownReturn(ty) => ty,
+    BodyReturn(source, state) => infer_return_body(p2, sig, source, state).ret,
+}
+
+// Resolve dependencies on demand and keep the typed body for the normal
+// declaration walk. An annotation supplies a signature without visiting its body.
+let infer_return_body
+    (p2: Program2)
+    (sig: FnSig)
+    (source: ReturnBody)
+    (state: Ref[ReturnState]): TFn
+=
+    match state.get() {
+        ReturnChecked(typed) => typed,
+        progress => {
+            let caller = ERR.get();
+            let caller_unsafe = UNSAFE.get();
+            let caller_recording = REFERENCES_ON.get();
+            set_err_pos(source.path, source.offset, sig.name);
+            match progress {
+                ReturnChecking => fail_tc(
+                    "cannot infer return type of ${sig.name} through a recursive call; add an explicit return type annotation"
+                ),
+                _ => (),
+            };
+            state.set(ReturnChecking);
+            UNSAFE.set(false);
+            // A re-inferred global initializer suppresses its own references.
+            // This function body is checked once and needs its own references.
+            REFERENCES_ON.set(REFERENCES_REQUESTED.get());
+            let callee = Program2 {
+                current: sig.module,
+                generics: sig.generics,
+                ..p2
+            };
+            let typed = check_fn_body(callee, source.def, sig, None);
+            if has_unresolved_type(typed.ret) {
+                set_err_pos(source.path, source.offset, sig.name);
+                fail_tc(
+                    "cannot infer return type of ${sig.name}; add an explicit return type annotation"
+                );
+            };
+            state.set(ReturnChecked(typed));
+            ERR.set(caller);
+            UNSAFE.set(caller_unsafe);
+            REFERENCES_ON.set(caller_recording);
+            typed
+        },
+    }
+
+let check_fn_body
+    (p2: Program2)
+    (def: parser.LetDefNode)
+    (sig: FnSig)
+    (expected: Option[ITy]): TFn
+= {
     let env = bind_params(tyenv_empty(()), def.params, sig.params, 0);
+    let state = fresh_state_new(());
+    let empty = subst_empty(());
     // A declared result type can pin an empty Array.fold accumulator
     // before the closure is checked. This matters when a nested closure
     // reads fields from elements of that accumulator.
-    let r = infer_expr_for_return(p2, fresh_state_new(()), env, subst_empty(()), def.body, sig.ret);
-    let body_ty = subst_apply(r.subst, r.ty);
-    let ret_ty = subst_apply(r.subst, sig.ret);
-    let checked = match unify(body_ty, ret_ty) {
-        Ok(s) => subst_compose(s, r.subst),
-        Err(e) => {
-            fail_tc(
-                "function ${def.name}: declared return type ${render_ty(ret_ty)} doesn't match body type ${render_ty(body_ty)} (${e})"
-            );
-            r.subst
+    let r = match expected {
+        Some(ret) => infer_expr_for_return(p2, state, env, empty, def.body, ret),
+        None => infer_expr(p2, state, env, empty, def.body),
+    };
+    let ret_ty = subst_apply(r.subst, Option.unwrap_or(expected, r.ty));
+    let checked = match expected {
+        None => r.subst,
+        Some(_) => {
+            let body_ty = subst_apply(r.subst, r.ty);
+            match unify(body_ty, ret_ty) {
+                Ok(s) => subst_compose(s, r.subst),
+                Err(e) => {
+                    fail_tc(
+                        "function ${def.name}: declared return type ${render_ty(ret_ty)} doesn't match body type ${render_ty(body_ty)} (${e})"
+                    );
+                    r.subst
+                },
+            }
         },
     };
     let resolved = resolve_integer_shifts(checked, r.texpr);
@@ -1421,7 +1496,7 @@ let check_fn_typed (p20: Program2) (def: parser.LetDefNode) (module_name: String
     if raw_pointer_used() { validate_raw_pointer_uses(p2, resolved, r.texpr) };
     TFn {
         name: def.name,
-        module: module_name,
+        module: p2.current,
         path: err_path(()),
         offset: current_err_offset(()),
         generics: sig.generics,
@@ -4467,7 +4542,7 @@ let infer_partial_call_expected
     };
     let fr = fresh_list(state, sig.generics.len());
     let inst_params = Array.map(sig.params, |t| instantiate_template(sig.generics, fr.tys, t));
-    let inst_ret = instantiate_template(sig.generics, fr.tys, sig.ret);
+    let inst_ret = instantiate_template(sig.generics, fr.tys, function_return(p2, sig));
     let supplied = Array.slice(inst_params, 0, args.len());
     let residual = Array.slice(inst_params, args.len(), inst_params.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, inst_ret), expected);
@@ -4620,7 +4695,7 @@ let infer_fn_call_expected
             fail_tc("calling extern function '${sig.name}' requires an 'unsafe' block")
         };
         let ar = infer_call_args(p2, state, env, acc, args, sig.params, 0, []);
-        ir_leaf(sig.ret, ar.subst, ar.state, TExternCall(sig.name, ar.texprs))
+        ir_leaf(function_return(p2, sig), ar.subst, ar.state, TExternCall(sig.name, ar.texprs))
     } else if Array.is_empty(args) && sig.params.len() == 1 && is_unit_ty(sig.params[0]) {
         // `f()` where `f` was declared `let f (): T`. That declaration
         // has ONE parameter -- the empty-tuple pattern -- so the call
@@ -4651,7 +4726,7 @@ let infer_fn_call_expected
                 sig.params,
                 |t| instantiate_template(sig.generics, fr.tys, t)
             );
-            let inst_ret = instantiate_template(sig.generics, fr.tys, sig.ret);
+            let inst_ret = instantiate_template(sig.generics, fr.tys, function_return(p2, sig));
             let seeded = seed_expected_result(acc, inst_ret, expected);
             let ar = infer_call_args(p2, fr.state, env, seeded, args, inst_params, 0, []);
             ir_leaf(

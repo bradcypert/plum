@@ -107,9 +107,11 @@ EnsureClause  ::= "ensure" Expr [ ":" StringLiteral ]
 ```
 
 Zero `Param`s makes this a plain value binding (`let x = 5`); one or
-more makes it a function definition (`let sum n acc = ...`). This is
-deliberate, not a simplification for the grammar's sake. See DESIGN.md,
-"functions are just values" is a load-bearing ML idea, not a decoration.
+more makes it a function definition (`let double (n: Int) = n * 2`).
+The checker requires annotations for top-level parameters other than
+`()`. It can infer an omitted return type from the body when that fixes
+the type and the return dependencies are acyclic. See the
+[language tour](LANGUAGE.md#functions-inference-recursion).
 
 **Contracts** (`require`/`ensure`, DESIGN.md's "Contracts" section) —
 `require` states a precondition, checked on entry; `ensure` states a
@@ -227,17 +229,7 @@ the arrow and the element count:
   empty tuple, which would be a distinct and useless type.
 - **Tuple type**: two or more types with no arrow: `(Int, Float)`.
 
-The tuple case was added in 2026-08. Plum had tuple VALUES from the
-start but no way to write their type, which meant a tuple could only
-ever be INFERRED. That is fine for the real type checker, which infers
-everything, and fatal for the self-hosted one, which requires every
-top-level signature to be annotated. `bootstrap/exec_corpus/tuples/`
-was unrepresentable there for exactly that reason.
-
-Note that neither BACKEND compiles tuple values yet: `plum build`
-rejects a signature involving one, and so does the self-hosted backend.
-Tuples remain an interpreter-only value type; this change is the syntax
-half.
+Tuple types can appear in annotations or be inferred from tuple expressions.
 
 ## Expressions
 

@@ -2,14 +2,18 @@
 
 ## Functions, inference, recursion
 
+Top-level functions declare their parameter types. The empty parameter
+`()` stands for `Unit`. Plum can infer the return type from the function
+body, including types built from the function's declared type parameters.
+An explicit return type constrains the body and is checked against it.
+
 ```plum
-// Give top-level functions explicit parameter and return types.
+let total_of (values: Array[Int]) = Array.fold(values, 0, |a, v| a + v)
+
 let sum (n: Int) (acc: Int): Int = if n == 0 { acc } else { sum(n - 1, acc + n) }
 
 let main (): Unit = {
-    // Local bindings and closure parameters ARE inferred; neither
-    // `total` nor `v` says what it is.
-    let total = Array.fold([1, 2, 3], 0, |a, v| a + v);
+    let total = total_of([1, 2, 3]);
     println(sum(3, total).to_string())
 }
 ```
@@ -17,6 +21,16 @@ let main (): Unit = {
 ```
 12
 ```
+
+Inferable functions can call later declarations. Plum fixes each omitted
+return type from the body before using it at call sites. If the body leaves
+part of the type open, supply a return annotation such as `: Array[Int]`
+for a body of `[]`. Add an annotation to a directly recursive function,
+or to a function in each cycle of mutually dependent omitted returns.
+
+[C exports](docs/c-callable-exports.md) require explicit return types.
+Test discovery requires an explicit `Unit` result for
+[test functions](TUTORIAL.md#8-tests).
 
 A self-recursive call in tail position runs in constant stack space,
 including in debug builds. A pair of mutually recursive functions can

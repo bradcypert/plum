@@ -19,7 +19,7 @@ run `plum run .` to see the result.
 ## 2. Functions and type inference
 
 ```plum
-let double (n: Int): Int = n * 2
+let double (n: Int) = n * 2
 
 let main (): Unit = println(double(21).to_string())
 ```
@@ -28,8 +28,15 @@ let main (): Unit = println(double(21).to_string())
 42
 ```
 
-Parameter and return types are annotations you write on purpose;
-everything inside is inferred. `let total = double(21)` needs no type.
+Top-level functions declare their parameter types. Plum infers that
+`double` returns `Int` from its body. A local binding such as
+`let total = double(21)` can infer its type too.
+
+Add a return annotation when the body leaves the type open, as in
+`let empty (): Array[Int] = []`, or when return inference would follow
+a recursive cycle. An explicit return annotation also lets the compiler
+check that the function returns the type you intended. See the
+[language tour](LANGUAGE.md#functions-inference-recursion) for the full rules.
 
 A function returns the value of its body. In a block, the final
 expression gives the block its value.
@@ -211,8 +218,8 @@ zero stops too.
 ## 8. Tests
 
 The starter project includes a test. To add your own, write a
-top-level function named `test_*` that takes no arguments and returns
-`Unit`. Replace `main.plum` with this example.
+top-level function named `test_*` that takes no arguments and has an
+explicit `: Unit` return annotation. Replace `main.plum` with this example.
 
 ```plum
 let double (n: Int): Int = n * 2

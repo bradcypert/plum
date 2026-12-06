@@ -7259,6 +7259,11 @@ deliberately unscoped until a real need narrows it down.
 
 ## Stage 4: self-hosted type checker — Decided and implemented (2026-08-13)
 
+This section describes the original checker. The current checker infers
+omitted return types from function bodies, caches each typed body, and
+asks for an annotation when return inference reaches a cycle. See the
+[language tour](LANGUAGE.md#functions-inference-recursion) for current rules.
+
 Asked directly whether to build the real thing (full Hindley-Milner
 unification, as the actual compiler does) or a much smaller annotation
 -driven checker; Brad chose full HM over the smaller recommendation.
@@ -16815,10 +16820,10 @@ Pointing the checker at the README found four more:
 **Parameter types are not optional.** The README's first language
 example opened "No mandatory parameter types -- full inference fills
 them in from how the function is used and its own body", and showed
-`let sum n acc = ...`. The checker rejects that: a top-level signature
-needs parameter types AND a return type. Inference works inside a
-function -- local bindings and closure parameters -- not across its
-boundary. The sentence describes the retired Rust compiler.
+`let sum n acc = ...`. The checker at the time rejected it because a
+top-level signature required parameter and return annotations. The current
+checker still requires parameter types and can infer the return type from
+the body. See the [language tour](LANGUAGE.md#functions-inference-recursion).
 
 **The headline module example does not compile.** It constructs
 `shapes.Circle { radius: 2.0 }` from `main.plum` while `radius` has no

@@ -85,8 +85,7 @@ Selected fixtures, and what each pins down:
 
 `exec_corpus/tuples/` used to be the exception: it took an UNANNOTATED
 tuple-shaped parameter (`let swap (t) = match t { (a, b) => (b, a) }`)
-and Plum had no tuple type-ANNOTATION syntax, so it could not satisfy
-this checker's requirement that every top-level signature be annotated.
+and Plum had no tuple type-ANNOTATION syntax for the required parameter type.
 Tuple types were added in 2026-08. The corpus is 32 of 32 now.
 
 ## `non_exhaustive_match/`
