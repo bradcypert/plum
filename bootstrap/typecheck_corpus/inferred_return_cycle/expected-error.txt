@@ -1,0 +1,1 @@
+cannot infer return type of left through a recursive call; add an explicit return type annotation

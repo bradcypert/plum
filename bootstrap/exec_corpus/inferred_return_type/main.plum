@@ -1,0 +1,12 @@
+let main (): Unit = {
+    let rank = rank_for;
+    let result: Int = rank(1);
+    println(result);
+    println(identity("inferred"))
+}
+
+let rank_for (color: Int) = backward_rank(color)
+
+let backward_rank (color: Int) = (6 - color) % 6
+
+let identity[T] (value: T) = value

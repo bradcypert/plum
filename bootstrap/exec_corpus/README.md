@@ -49,8 +49,7 @@ binary prints exactly what the program printed, so neither the echo nor
 the `head` exists any more.
 
 `tuples/` used to be a documented exception — Plum
-had no tuple type-ANNOTATION syntax, so it could not satisfy Stage 4's
-requirement that every top-level signature be annotated. Tuple types
+had no tuple type-ANNOTATION syntax for the required parameter types. Tuple types
 were added in 2026-08 and the fixture is annotated now.
 
 `refs/` used to be the next exception — the self-hosted compiler didn't

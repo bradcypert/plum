@@ -217,15 +217,17 @@ Plum has no interpreter now. The Rust one was retired on 2026-08-25;
   the hard way once already), `context.plum` (struct/enum templates),
   `infer.plum` (fresh vars, `TyEnv`, `infer_expr`/pattern-typing). Two
   deliberate simplifications made "full HM in one session" tractable:
-  top-level signatures must be fully annotated (sidesteps the real
-  compiler's hardest, most bug-prone piece — the Phase 1/Phase 2
+  top-level signatures originally required full annotations (sidestepping
+  the real compiler's hardest, most bug-prone piece — the Phase 1/Phase 2
   signature-bootstrapping split — entirely) and no `Scheme`/
   `generalize` machinery (Plum's generics are always explicitly
   declared, never discovered by generalization, a real difference from
   textbook ML, not a cut corner). See DESIGN.md's "Stage 4: self-hosted
   type checker," "Closures-as-values," and "Arrays" sections for the
   full story, including a real bug found by the very first test
-  (`Option.unwrap_or`'s eager-evaluation trap).
+  (`Option.unwrap_or`'s eager-evaluation trap). See the
+  [language tour](../LANGUAGE.md#functions-inference-recursion) for the
+  current rules for omitted return types.
 
 ## What's next
 

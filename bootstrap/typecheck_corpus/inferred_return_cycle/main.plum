@@ -1,0 +1,3 @@
+let left (n: Int) = if n == 0 { 0 } else { right(n - 1) }
+
+let right (n: Int) = left(n)
