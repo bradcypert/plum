@@ -12,6 +12,8 @@ pub struct Reference {
     pub declaration: Bool
 }
 
+let REFERENCES_REQUESTED: Ref[Bool] = ref(false)
+
 let REFERENCES_ON: Ref[Bool] = ref(false)
 
 let no_references (): Array[Reference] = []
@@ -23,6 +25,7 @@ let empty_reference_sources (): Map[String, lexer.LexedSource] = Map.new(())
 let REFERENCE_SOURCES: Ref[Map[String, lexer.LexedSource]] = ref(empty_reference_sources(()))
 
 pub let record_references (): Unit = {
+    REFERENCES_REQUESTED.set(true);
     REFERENCES_ON.set(true);
     REFERENCES.set(no_references(()));
     REFERENCE_SOURCES.set(empty_reference_sources(()))

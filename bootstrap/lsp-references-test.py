@@ -22,7 +22,11 @@ def check(compiler):
                 "    let local = target(1);\n"
                 "    let nested = { let local = 9; local };\n"
                 "    local + nested\n"
-                "}\n")
+                "}\n"
+                "let print_result (): Unit = println(F.to_string())\n"
+                "let F = helper(())\n"
+                "let helper () = inferred_target(())\n"
+                "let inferred_target (): Int = 1\n")
         main.write_text(text)
         other.write_text("let second (): Int = target(2)\n")
         messages = [lifecycle.request("initialize", "init")]
@@ -45,6 +49,11 @@ def check(compiler):
         refs("shadow", main, 3, 38, [at(main, 3, 34, 5), at(main, 3, 23, 5)], True)
         refs("parameter", main, 0, 12, [at(main, 0, 27, 1), at(main, 0, 12, 1)], True)
         refs("whitespace", main, 2, 0, [])
+        # Reading F checks helper's body before its declaration is visited.
+        inferred_use = at(main, 8, 16, 15)
+        refs("inferred-body", main, 9, 4, [inferred_use])
+        refs("from-inferred-body", main, 8, 16, [inferred_use, at(main, 9, 4, 15)], True)
+        refs("global-initializer", main, 8, 4, [at(main, 7, 8, 6)])
         # Both the querying file and another file can have unsaved edits.
         changed = "// unsaved\nlet second (): Int = target(3) + target(4)\n"
         messages.append(lifecycle.request("textDocument/didOpen", params={

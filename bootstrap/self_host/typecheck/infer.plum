@@ -1426,6 +1426,7 @@ let infer_return_body
         progress => {
             let caller = ERR.get();
             let caller_unsafe = UNSAFE.get();
+            let caller_recording = REFERENCES_ON.get();
             set_err_pos(source.path, source.offset, sig.name);
             match progress {
                 ReturnChecking => fail_tc(
@@ -1435,6 +1436,9 @@ let infer_return_body
             };
             state.set(ReturnChecking);
             UNSAFE.set(false);
+            // A re-inferred global initializer suppresses its own references.
+            // This function body is checked once and needs its own references.
+            REFERENCES_ON.set(REFERENCES_REQUESTED.get());
             let callee = Program2 {
                 current: sig.module,
                 generics: sig.generics,
@@ -1450,6 +1454,7 @@ let infer_return_body
             state.set(ReturnChecked(typed));
             ERR.set(caller);
             UNSAFE.set(caller_unsafe);
+            REFERENCES_ON.set(caller_recording);
             typed
         },
     }
