@@ -7,8 +7,8 @@ import tempfile
 from pathlib import Path
 
 
-def run(compiler, command, target):
-    return subprocess.run([compiler, command, str(target)], capture_output=True,
+def run(compiler, command, target, *args):
+    return subprocess.run([compiler, command, str(target), *args], capture_output=True,
                           text=True, timeout=60)
 
 
@@ -69,13 +69,18 @@ def check(compiler):
             ('"${"nested', '"nested', 'unterminated string literal'),
             ('"trailing\\', '\\', 'incomplete escape sequence'),
         ]
+        for literal in ('000_18_446_744_073_709_551_616__', '1_000_000_000_000_000_000_000'):
+            message = (f"integer literal out of range: {literal.replace('_', '')} "
+                       '(maximum magnitude is 18446744073709551615)')
+            eof_cases.append((literal, literal, message))
         for literal, marker, message in eof_cases:
             source = prefix + literal
             path.write_bytes(source.encode())
             column = source.split('\n')[-1].index(marker) + 1
-            for command, target in [('check', project), ('emit-llvm', project),
-                                    ('tokens', path), ('fmt', path), ('relex', path)]:
-                result = run(compiler, command, target)
+            for command, target, *args in [('check', project), ('emit-llvm', project),
+                                           ('tokens', path), ('fmt', path), ('relex', path),
+                                           ('relex', path, '--tokens')]:
+                result = run(compiler, command, target, *args)
                 output = result.stdout + result.stderr
                 assert result.returncode == 1, (command, literal, output)
                 assert message in output and f'{path}:3:{column}' in output, output
