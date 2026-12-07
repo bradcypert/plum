@@ -330,8 +330,6 @@ let scan_number_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int = {
 
 // --- Strings (including `${...}` interpolation) ---
 
-struct EscResult { ch: String, next_pos: Int }
-
 let hex_digit (c: String): Int = match c {
     "0" => 0,
     "1" => 1,
@@ -358,9 +356,17 @@ let hex_digit (c: String): Int = match c {
     _ => -1,
 }
 
-let escape_error (ctx: LexContext) (offset: Int) (msg: String) (next_pos: Int): EscResult = {
-    fail_lex(ctx, offset, msg);
-    EscResult { ch: "", next_pos: next_pos }
+// The low four bits carry the width after the backslash. Even a
+// six-digit Unicode escape consumes only nine units after the backslash.
+let escape_width_base = 16
+
+let pack_escape (code: Int) (width: Int): Int = code * escape_width_base + width
+
+let escape_width (escape: Int): Int = escape % escape_width_base
+
+let escape_error (ctx: LexContext) (slash: Int) (msg: String): Int = {
+    fail_lex(ctx, slash, msg);
+    1
 }
 
 let scalar_string (n: Int): String = {
@@ -385,69 +391,67 @@ let unicode_escape_end (chars: Array[String]) (pos: Int) (limit: Int): Int =
     if pos >= chars.len() || pos >= limit || chars[pos] == "}" { pos }
     else { unicode_escape_end(chars, pos + 1, limit) }
 
-let escape_char
-    (ctx: LexContext)
-    (chars: Array[String])
-    (pos: Int)
-    (slash: Int)
-    (keep_text: Bool): EscResult
-=
-    if pos >= chars.len() { escape_error(ctx, slash, "incomplete escape sequence", pos) }
-    else if chars[pos] == "n" { EscResult { ch: "\n", next_pos: pos + 1 } }
-    else if chars[pos] == "t" { EscResult { ch: "\t", next_pos: pos + 1 } }
-    else if chars[pos] == "r" { EscResult { ch: "\r", next_pos: pos + 1 } }
-    else if chars[pos] == "\\" { EscResult { ch: "\\", next_pos: pos + 1 } }
-    else if chars[pos] == "\"" { EscResult { ch: "\"", next_pos: pos + 1 } }
-    else if chars[pos] == "$" { EscResult { ch: "$", next_pos: pos + 1 } }
-    else if chars[pos] == "x" {
-        let code = if pos + 2 < chars.len() { scan_hex(chars, pos + 1, pos + 3, 0) } else { -1 };
-        if code < 0 {
-            escape_error(
+let scan_escape (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int): Int =
+    if pos >= chars.len() { escape_error(ctx, slash, "incomplete escape sequence") }
+    else {
+        match chars[pos] {
+            "n" => pack_escape(10, 1),
+            "t" => pack_escape(9, 1),
+            "r" => pack_escape(13, 1),
+            "\\" => pack_escape(92, 1),
+            "\"" => pack_escape(34, 1),
+            "$" => pack_escape(36, 1),
+            "x" => {
+                let code = if pos + 2 < chars.len() { scan_hex(chars, pos + 1, pos + 3, 0) }
+                else { -1 };
+                if code < 0 {
+                    escape_error(ctx, slash, "\\x escape requires exactly two hexadecimal digits")
+                } else { pack_escape(code, 3) }
+            },
+            "u" => {
+                if pos + 1 >= chars.len() || chars[pos + 1] != "{" {
+                    escape_error(ctx, slash, "\\u escape must use the form \\u{...}")
+                } else {
+                    let hex_end = unicode_escape_end(chars, pos + 2, pos + 9);
+                    let count = hex_end - (pos + 2);
+                    let code = if count > 0 && count <= 6 && hex_end < chars.len()
+                        && chars[hex_end] == "}" { scan_hex(chars, pos + 2, hex_end, 0) }
+                    else { -1 };
+                    if code < 0 {
+                        escape_error(
+                            ctx,
+                            slash,
+                            "\\u escape requires 1 to 6 hexadecimal digits in braces"
+                        )
+                    } else if code > 1114111 || (code >= 55296 && code <= 57343) {
+                        escape_error(ctx, slash, "\\u escape is not a Unicode scalar value")
+                    } else { pack_escape(code, hex_end + 1 - pos) }
+                }
+            },
+            unknown => escape_error(
                 ctx,
                 slash,
-                "\\x escape requires exactly two hexadecimal digits",
-                if pos + 1 < chars.len() { pos + 2 } else { chars.len() }
-            )
-        } else {
-            EscResult { ch: if keep_text { scalar_string(code) } else { "" }, next_pos: pos + 3 }
+                "unknown escape ".concat("\\").concat(unknown)
+                    .concat("; supported escapes: n, t, r, backslash, quote, dollar, xNN, u{...}")
+            ),
         }
     }
-    else if chars[pos] == "u" {
-        if pos + 1 >= chars.len() || chars[pos + 1] != "{" {
-            escape_error(ctx, slash, "\\u escape must use the form \\u{...}", pos + 1)
-        } else {
-            let hex_end = unicode_escape_end(chars, pos + 2, pos + 9);
-            let count = hex_end - (pos + 2);
-            let code = if count > 0 && count <= 6 && hex_end < chars.len() && chars[hex_end]
-                == "}" { scan_hex(chars, pos + 2, hex_end, 0) } else { -1 };
-            if code < 0 {
-                escape_error(
-                    ctx,
-                    slash,
-                    "\\u escape requires 1 to 6 hexadecimal digits in braces",
-                    if hex_end < chars.len() && chars[hex_end] == "}" { hex_end + 1 } else {
-                        hex_end
-                    }
-                )
-            } else if code > 1114111 || (code >= 55296 && code <= 57343) {
-                escape_error(ctx, slash, "\\u escape is not a Unicode scalar value", hex_end + 1)
-            } else {
-                EscResult {
-                    ch: if keep_text { scalar_string(code) } else { "" },
-                    next_pos: hex_end + 1
-                }
-            }
-        }
-    }
+
+let escape_text (escape: Int): String = {
+    let code = escape / escape_width_base;
+    if escape_width(escape) > 1 { scalar_string(code) }
     else {
-        escape_error(
-            ctx,
-            slash,
-            "unknown escape ".concat("\\").concat(chars[pos])
-                .concat("; supported escapes: n, t, r, backslash, quote, dollar, xNN, u{...}"),
-            pos + 1
-        )
+        match code {
+            10 => "\n",
+            9 => "\t",
+            13 => "\r",
+            92 => "\\",
+            34 => "\"",
+            36 => "$",
+            _ => "",
+        }
     }
+}
 
 // Skip nested quoted text as written so its delimiters cannot end the
 // surrounding interpolation. The parser lexes it when parsing the expression.
@@ -496,12 +500,10 @@ let finish_string
     (pieces: Array[InterpPiece])
     (acc: String)
     (has_interp: Bool)
-    (keep_text: Bool)
     (next_pos: Int): LexResult
 =
     if has_interp {
-        let completed = if keep_text { pieces.push(PieceLiteral(acc)) } else { pieces };
-        LexResult { token: TokInterpStr(completed), next_pos: next_pos }
+        LexResult { token: TokInterpStr(pieces.push(PieceLiteral(acc))), next_pos: next_pos }
     }
     else { LexResult { token: TokStr(acc), next_pos: next_pos } }
 
@@ -513,8 +515,7 @@ let scan_literal_run (chars: Array[String]) (pos: Int): Int =
         else { scan_literal_run(chars, pos + 1) }
     }
 
-// Join an uninterrupted run once when retaining the token. A caller
-// that needs only spans still checks escapes and interpolation boundaries.
+// Join each uninterrupted run once when retaining the token.
 let scan_string_body
     (ctx: LexContext)
     (open: Int)
@@ -522,43 +523,57 @@ let scan_string_body
     (pos: Int)
     (acc: String)
     (pieces: Array[InterpPiece])
-    (has_interp: Bool)
-    (keep_text: Bool): LexResult
+    (has_interp: Bool): LexResult
 = {
     let end = scan_literal_run(chars, pos);
     if end >= chars.len() {
         fail_lex(ctx, open, "unterminated string literal");
-        finish_string(pieces, acc, has_interp, keep_text, end)
+        finish_string(pieces, acc, has_interp, end)
     } else {
-        let literal = if keep_text { acc.concat(slice_chars(chars, pos, end)) } else { "" };
+        let literal = acc.concat(slice_chars(chars, pos, end));
         let marker = chars[end];
-        if marker == "\"" { finish_string(pieces, literal, has_interp, keep_text, end + 1) }
+        if marker == "\"" { finish_string(pieces, literal, has_interp, end + 1) }
         else if marker == "\\" {
-            let esc = escape_char(ctx, chars, end + 1, end, keep_text);
+            let escape = scan_escape(ctx, chars, end + 1, end);
             scan_string_body(
                 ctx,
                 open,
                 chars,
-                esc.next_pos,
-                if keep_text { literal.concat(esc.ch) } else { "" },
+                end + 1 + escape_width(escape),
+                literal.concat(escape_text(escape)),
                 pieces,
-                has_interp,
-                keep_text
+                has_interp
             )
         } else {
             let from = end + 2;
             let close = scan_interp_expr(ctx, end, chars, from, 0);
-            let next_pieces = if keep_text {
-                pieces.push(PieceLiteral(literal))
-                    .push(PieceExpr(slice_chars(chars, from, close), ctx.base + from))
-            } else { pieces };
-            scan_string_body(ctx, open, chars, close + 1, "", next_pieces, true, keep_text)
+            let next_pieces = pieces.push(PieceLiteral(literal))
+                .push(PieceExpr(slice_chars(chars, from, close), ctx.base + from));
+            scan_string_body(ctx, open, chars, close + 1, "", next_pieces, true)
         }
     }
 }
 
-let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_text: Bool): LexResult =
-    scan_string_body(ctx, pos, chars, pos + 1, "", [], false, keep_text)
+let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
+    scan_string_body(ctx, pos, chars, pos + 1, "", [], false)
+
+let scan_string_end (ctx: LexContext) (open: Int) (chars: Array[String]) (pos: Int): Int = {
+    let end = scan_literal_run(chars, pos);
+    if end >= chars.len() {
+        fail_lex(ctx, open, "unterminated string literal");
+        end
+    } else {
+        let marker = chars[end];
+        if marker == "\"" { end + 1 }
+        else if marker == "\\" {
+            let escape = scan_escape(ctx, chars, end + 1, end);
+            scan_string_end(ctx, open, chars, end + 1 + escape_width(escape))
+        } else {
+            let close = scan_interp_expr(ctx, end, chars, end + 2, 0);
+            scan_string_end(ctx, open, chars, close + 1)
+        }
+    }
+}
 
 // --- Identifiers and keywords ---
 
@@ -723,7 +738,7 @@ let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
     match token_start(chars, pos) {
         EndOfInput => LexResult { token: TokEof, next_pos: pos },
         NumberStart => lex_number(ctx, chars, pos),
-        StringStart => lex_string(ctx, chars, pos, true),
+        StringStart => lex_string(ctx, chars, pos),
         BuiltinStart => {
             let end = scan_builtin_end(ctx, chars, pos);
             LexResult { token: TokBuiltin(slice_chars(chars, pos + 1, end)), next_pos: end }
@@ -744,7 +759,7 @@ let lex_token_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int =
     match token_start(chars, pos) {
         EndOfInput => pos,
         NumberStart => scan_number_end(ctx, chars, pos),
-        StringStart => lex_string(ctx, chars, pos, false).next_pos,
+        StringStart => scan_string_end(ctx, pos, chars, pos + 1),
         BuiltinStart => scan_builtin_end(ctx, chars, pos),
         IdentStart => scan_ident_chars(chars, pos),
         OperatorStart => pos + operator_width(lex_operator(ctx, chars, pos)),
@@ -1751,7 +1766,7 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
         },
         _ => assert(false),
     };
-    let escaped = "\"\\x00\\x41\\xFf\\u{10fFfF}\"";
+    let escaped = "\"\\n\\t\\r\\\\\\\"\\$\\x00\\x41\\xFf\\u{10fFfF}\"";
     let spellings = escaped.concat("\n\n");
     assert_eq(relex(escaped), escaped);
     assert_eq(token_texts(escaped), spellings);
@@ -1759,7 +1774,7 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
     match tokenize(escaped)[0] {
         TokStr(value) => assert_eq(
             value.as_bytes().to_array(),
-            [0, 65, 195, 191, 244, 143, 191, 191]
+            [10, 9, 13, 92, 34, 36, 0, 65, 195, 191, 244, 143, 191, 191]
         ),
         _ => assert(false),
     }
