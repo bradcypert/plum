@@ -154,8 +154,6 @@ let ascii_ident_start (byte: Int): Bool =
 
 let is_digit_char (c: String): Bool = ascii_digit(ascii_char_byte(c))
 
-let is_ident_start_char (c: String): Bool = ascii_ident_start(ascii_char_byte(c))
-
 let is_ident_continue_char (c: String): Bool = {
     let byte = ascii_char_byte(c);
     ascii_ident_start(byte) || ascii_digit(byte)
@@ -189,7 +187,7 @@ let fail_lex (ctx: LexContext) (offset: Int) (msg: String): Unit =
 
 // --- Numbers ---
 
-struct NumResult { token: Token, next_pos: Int }
+struct LexResult { token: Token, next_pos: Int }
 
 let scan_digit_run (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
@@ -255,7 +253,7 @@ let scan_exponent (chars: Array[String]) (pos: Int): Int = {
     }
 }
 
-let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): NumResult = {
+let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): LexResult = {
     let int_end = scan_digit_run(chars, pos);
     let has_point = int_end < chars.len() && chars[int_end] == "." && int_end + 1 < chars.len()
         && is_digit_char(chars[int_end + 1]);
@@ -267,14 +265,14 @@ let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens:
     if has_point || has_exp {
         let text = number_text(chars, pos, exp_end);
         match String.parse_float(text) {
-            Ok(f) => NumResult { token: TokFloat(f), next_pos: exp_end },
+            Ok(f) => LexResult { token: TokFloat(f), next_pos: exp_end },
             Err(_) => {
                 fail_lex(ctx, pos, "float literal out of range: ".concat(text));
-                NumResult { token: TokFloat(0.0), next_pos: exp_end }
+                LexResult { token: TokFloat(0.0), next_pos: exp_end }
             },
         }
     } else if !keep_tokens && int_end - pos < max_integer_magnitude.len() {
-        NumResult { token: TokInt("0"), next_pos: int_end }
+        LexResult { token: TokInt("0"), next_pos: int_end }
     } else {
         // Skip zero padding in the existing character array. Keep the
         // magnitude as text until type checking so it can represent U64.
@@ -305,7 +303,7 @@ let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens:
                 "integer literal out of range: ${text} (maximum magnitude is 18446744073709551615)"
             );
         };
-        NumResult { token: TokInt(magnitude), next_pos: int_end }
+        LexResult { token: TokInt(magnitude), next_pos: int_end }
     }
 }
 
@@ -473,20 +471,18 @@ let scan_interp_expr
         else { scan_interp_expr(ctx, open, chars, pos + 1, depth) }
     }
 
-struct StrResult { token: Token, next_pos: Int }
-
 let finish_string
     (pieces: Array[InterpPiece])
     (acc: String)
     (has_interp: Bool)
     (keep_text: Bool)
-    (next_pos: Int): StrResult
+    (next_pos: Int): LexResult
 =
     if has_interp {
         let completed = if keep_text { pieces.push(PieceLiteral(acc)) } else { pieces };
-        StrResult { token: TokInterpStr(completed), next_pos: next_pos }
+        LexResult { token: TokInterpStr(completed), next_pos: next_pos }
     }
-    else { StrResult { token: TokStr(acc), next_pos: next_pos } }
+    else { LexResult { token: TokStr(acc), next_pos: next_pos } }
 
 let scan_literal_run (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
@@ -506,7 +502,7 @@ let scan_string_body
     (acc: String)
     (pieces: Array[InterpPiece])
     (has_interp: Bool)
-    (keep_text: Bool): StrResult
+    (keep_text: Bool): LexResult
 = {
     let end = scan_literal_run(chars, pos);
     if end >= chars.len() {
@@ -540,12 +536,10 @@ let scan_string_body
     }
 }
 
-let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_text: Bool): StrResult =
+let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_text: Bool): LexResult =
     scan_string_body(ctx, pos, chars, pos + 1, "", [], false, keep_text)
 
 // --- Identifiers and keywords ---
-
-struct IdentResult { token: Token, next_pos: Int }
 
 let scan_ident_chars (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
@@ -588,34 +582,13 @@ let keyword_or_ident (text: String): Token = match text {
 // A keyword after `@` is accepted here and rejected in the parser as an
 // unknown builtin -- `@match` should say "there is no builtin called
 // match", not "expected an identifier".
-let lex_builtin
-    (ctx: LexContext)
-    (chars: Array[String])
-    (pos: Int)
-    (keep_tokens: Bool): IdentResult
-= {
+let scan_builtin_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int = {
     let end = scan_ident_chars(chars, pos + 1);
-    if end == pos + 1 {
-        fail_lex(ctx, pos, "expected a builtin name after `@`");
-        IdentResult { token: TokEof, next_pos: pos + 1 }
-    } else {
-        let name = if keep_tokens { slice_chars(chars, pos + 1, end) } else { "" };
-        IdentResult { token: TokBuiltin(name), next_pos: end }
-    }
-}
-
-let lex_ident_or_keyword (chars: Array[String]) (pos: Int) (keep_tokens: Bool): IdentResult = {
-    let end = scan_ident_chars(chars, pos);
-    // Span-only callers discard the token. Keywords and identifiers
-    // use the same character scan, so only full tokens need the name.
-    let token = if keep_tokens { keyword_or_ident(slice_chars(chars, pos, end)) }
-    else { TokIdent("") };
-    IdentResult { token: token, next_pos: end }
+    if end == pos + 1 { fail_lex(ctx, pos, "expected a builtin name after `@`") };
+    end
 }
 
 // --- Operators and punctuation ---
-
-struct OpResult { token: Token, next_pos: Int }
 
 // `c` is one Unicode scalar from `chars_of`, encoded as UTF-8.
 let char_code (c: String): Int = {
@@ -630,122 +603,130 @@ let code_hex (n: Int) (width: Int): String =
     if n == 0 && width <= 0 { "" }
     else { code_hex(n / 16, width - 1).concat("0123456789ABCDEF".slice(n % 16, n % 16 + 1)) }
 
-let unexpected_char (ctx: LexContext) (pos: Int) (c: String): OpResult = {
+let unexpected_char (ctx: LexContext) (pos: Int) (c: String): Token = {
     let n = char_code(c);
     // Codes also make invisible Unicode characters unambiguous without
     // requiring a Unicode printability table in the compiler.
     let shown = if n >= 32 && n <= 126 { "`${c}`" } else { "U+".concat(code_hex(n, 4)) };
     fail_lex(ctx, pos, "unexpected character ".concat(shown));
-    OpResult { token: TokEof, next_pos: 0 }
+    TokEof
 }
 
-let lex_operator (ctx: LexContext) (chars: Array[String]) (pos: Int): OpResult =
-    if chars[pos] == "(" { OpResult { token: TokLParen, next_pos: pos + 1 } }
-    else if chars[pos] == ")" { OpResult { token: TokRParen, next_pos: pos + 1 } }
-    else if chars[pos] == "{" { OpResult { token: TokLBrace, next_pos: pos + 1 } }
-    else if chars[pos] == "}" { OpResult { token: TokRBrace, next_pos: pos + 1 } }
-    else if chars[pos] == "[" { OpResult { token: TokLBracket, next_pos: pos + 1 } }
-    else if chars[pos] == "]" { OpResult { token: TokRBracket, next_pos: pos + 1 } }
-    else if chars[pos] == "," { OpResult { token: TokComma, next_pos: pos + 1 } }
-    else if chars[pos] == ";" { OpResult { token: TokSemicolon, next_pos: pos + 1 } }
-    else if chars[pos] == ":" { OpResult { token: TokColon, next_pos: pos + 1 } }
-    else if chars[pos] == "." {
-        if pos + 1 < chars.len() && chars[pos + 1] == "." {
-            OpResult { token: TokDotDot, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokDot, next_pos: pos + 1 } }
+// Longest match first. Plum uses [T] for generics, so shifts never
+// need to be split into angle brackets by the parser.
+let lex_operator (ctx: LexContext) (chars: Array[String]) (pos: Int): Token =
+    match chars[pos] {
+        "(" => TokLParen,
+        ")" => TokRParen,
+        "{" => TokLBrace,
+        "}" => TokRBrace,
+        "[" => TokLBracket,
+        "]" => TokRBracket,
+        "," => TokComma,
+        ";" => TokSemicolon,
+        ":" => TokColon,
+        "." => if char_at(chars, pos + 1) == "." { TokDotDot } else { TokDot },
+        "=" => match char_at(chars, pos + 1) {
+            "=" => TokEqEq,
+            ">" => TokFatArrow,
+            _ => TokEq,
+        },
+        "!" => if char_at(chars, pos + 1) == "=" { TokNotEq } else { TokBang },
+        "<" => match char_at(chars, pos + 1) {
+            "=" => TokLtEq,
+            "<" => TokShl,
+            _ => TokLt,
+        },
+        ">" => match char_at(chars, pos + 1) {
+            "=" => TokGtEq,
+            ">" => TokShr,
+            _ => TokGt,
+        },
+        "+" => TokPlus,
+        "-" => if char_at(chars, pos + 1) == ">" { TokArrow } else { TokMinus },
+        "*" => TokStar,
+        "/" => TokSlash,
+        "%" => TokPercent,
+        "^" => TokCaret,
+        "~" => TokTilde,
+        "&" => if char_at(chars, pos + 1) == "&" { TokAndAnd } else { TokAmp },
+        "|" => match char_at(chars, pos + 1) {
+            ">" => TokPipeGt,
+            "|" => TokOrOr,
+            _ => TokPipe,
+        },
+        unexpected => unexpected_char(ctx, pos, unexpected),
     }
-    else if chars[pos] == "=" {
-        if pos + 1 < chars.len() && chars[pos + 1] == "=" {
-            OpResult { token: TokEqEq, next_pos: pos + 2 }
-        }
-        else if pos + 1 < chars.len() && chars[pos + 1] == ">" {
-            OpResult { token: TokFatArrow, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokEq, next_pos: pos + 1 } }
-    }
-    else if chars[pos] == "!" {
-        if pos + 1 < chars.len() && chars[pos + 1] == "=" {
-            OpResult { token: TokNotEq, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokBang, next_pos: pos + 1 } }
-    }
-    else if chars[pos] == "<" {
-        if pos + 1 < chars.len() && chars[pos + 1] == "=" {
-            OpResult { token: TokLtEq, next_pos: pos + 2 }
-        }
-        // Longest match first, the same rule `&&` and `||` follow. No
-        // generic syntax uses angle brackets here -- Plum spells them
-        // `[T]` -- so `>>` never has to be split back apart the way it
-        // does in C++ and Rust.
-        else if pos + 1 < chars.len() && chars[pos + 1] == "<" {
-            OpResult { token: TokShl, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokLt, next_pos: pos + 1 } }
-    }
-    else if chars[pos] == ">" {
-        if pos + 1 < chars.len() && chars[pos + 1] == "=" {
-            OpResult { token: TokGtEq, next_pos: pos + 2 }
-        }
-        else if pos + 1 < chars.len() && chars[pos + 1] == ">" {
-            OpResult { token: TokShr, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokGt, next_pos: pos + 1 } }
-    }
-    else if chars[pos] == "+" { OpResult { token: TokPlus, next_pos: pos + 1 } }
-    else if chars[pos] == "-" {
-        if pos + 1 < chars.len() && chars[pos + 1] == ">" {
-            OpResult { token: TokArrow, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokMinus, next_pos: pos + 1 } }
-    }
-    else if chars[pos] == "*" { OpResult { token: TokStar, next_pos: pos + 1 } }
-    else if chars[pos] == "/" { OpResult { token: TokSlash, next_pos: pos + 1 } }
-    else if chars[pos] == "%" { OpResult { token: TokPercent, next_pos: pos + 1 } }
-    else if chars[pos] == "^" { OpResult { token: TokCaret, next_pos: pos + 1 } }
-    else if chars[pos] == "~" { OpResult { token: TokTilde, next_pos: pos + 1 } }
-    else if chars[pos] == "&" {
-        if pos + 1 < chars.len() && chars[pos + 1] == "&" {
-            OpResult { token: TokAndAnd, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokAmp, next_pos: pos + 1 } }
-    }
-    else if chars[pos] == "|" {
-        if pos + 1 < chars.len() && chars[pos + 1] == ">" {
-            OpResult { token: TokPipeGt, next_pos: pos + 2 }
-        }
-        else if pos + 1 < chars.len() && chars[pos + 1] == "|" {
-            OpResult { token: TokOrOr, next_pos: pos + 2 }
-        }
-        else { OpResult { token: TokPipe, next_pos: pos + 1 } }
-    }
-    else { unexpected_char(ctx, pos, chars[pos]) }
+
+// Operators have static token values. These ones consume a second unit.
+let operator_width (token: Token): Int = match token {
+    TokDotDot => 2,
+    TokEqEq => 2,
+    TokFatArrow => 2,
+    TokNotEq => 2,
+    TokLtEq => 2,
+    TokShl => 2,
+    TokGtEq => 2,
+    TokShr => 2,
+    TokArrow => 2,
+    TokAndAnd => 2,
+    TokPipeGt => 2,
+    TokOrOr => 2,
+    _ => 1,
+}
 
 // --- Top-level driver ---
 
-struct FullTokResult { token: Token, next_pos: Int }
+enum TokenStart {
+    EndOfInput,
+    NumberStart,
+    StringStart,
+    BuiltinStart,
+    IdentStart,
+    OperatorStart
+}
 
-let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): FullTokResult =
-    if pos >= chars.len() { FullTokResult { token: TokEof, next_pos: pos } }
-    else if is_digit_char(chars[pos]) {
-        let r = lex_number(ctx, chars, pos, keep_tokens);
-        FullTokResult { token: r.token, next_pos: r.next_pos }
-    }
-    else if chars[pos] == "\"" {
-        let r = lex_string(ctx, chars, pos, keep_tokens);
-        FullTokResult { token: r.token, next_pos: r.next_pos }
-    }
-    else if chars[pos] == "@" {
-        let r = lex_builtin(ctx, chars, pos, keep_tokens);
-        FullTokResult { token: r.token, next_pos: r.next_pos }
-    }
-    else if is_ident_start_char(chars[pos]) {
-        let r = lex_ident_or_keyword(chars, pos, keep_tokens);
-        FullTokResult { token: r.token, next_pos: r.next_pos }
-    }
+let token_start (chars: Array[String]) (pos: Int): TokenStart =
+    if pos >= chars.len() { EndOfInput }
     else {
-        let r = lex_operator(ctx, chars, pos);
-        FullTokResult { token: r.token, next_pos: r.next_pos }
+        let c = chars[pos];
+        let byte = ascii_char_byte(c);
+        if ascii_digit(byte) { NumberStart }
+        else if c == "\"" { StringStart }
+        else if c == "@" { BuiltinStart }
+        else if ascii_ident_start(byte) { IdentStart }
+        else { OperatorStart }
+    }
+
+let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
+    match token_start(chars, pos) {
+        EndOfInput => LexResult { token: TokEof, next_pos: pos },
+        NumberStart => lex_number(ctx, chars, pos, true),
+        StringStart => lex_string(ctx, chars, pos, true),
+        BuiltinStart => {
+            let end = scan_builtin_end(ctx, chars, pos);
+            LexResult { token: TokBuiltin(slice_chars(chars, pos + 1, end)), next_pos: end }
+        },
+        IdentStart => {
+            let end = scan_ident_chars(chars, pos);
+            LexResult { token: keyword_or_ident(slice_chars(chars, pos, end)), next_pos: end }
+        },
+        OperatorStart => {
+            let token = lex_operator(ctx, chars, pos);
+            LexResult { token: token, next_pos: pos + operator_width(token) }
+        },
+    }
+
+// Spelling and coverage checks need the boundary only. Keep the same
+// classification, operator rules, and diagnostics as full tokenization.
+let lex_token_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int =
+    match token_start(chars, pos) {
+        EndOfInput => pos,
+        NumberStart => lex_number(ctx, chars, pos, false).next_pos,
+        StringStart => lex_string(ctx, chars, pos, false).next_pos,
+        BuiltinStart => scan_builtin_end(ctx, chars, pos),
+        IdentStart => scan_ident_chars(chars, pos),
+        OperatorStart => pos + operator_width(lex_operator(ctx, chars, pos)),
     }
 
 // `let mut`/`for` (a bounded loop, NOT the original's unbounded
@@ -884,7 +865,7 @@ let tokenize_chars
     for tok_step in 0..(chars.len() + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
-            let r = lex_one(ctx, chars, start, true);
+            let r = lex_one(ctx, chars, start);
             match r.token {
                 // EOF is empty and sits at the very end, so the final
                 // gap -- a trailing comment, a trailing newline -- is
@@ -1059,7 +1040,7 @@ let spelling_prefix (chars: Array[String]) (ctx: LexContext): SpellingPrefix = {
             let next = skip_ws_and_comments(chars, end);
             done = next == size;
             if !done {
-                let next_end = lex_one(ctx, chars, next, false).next_pos;
+                let next_end = lex_token_end(ctx, chars, next);
                 if start < end {
                     out = out.concat(slice_chars(chars, start, end));
                     out = out.concat("\n");
@@ -1107,7 +1088,7 @@ let compare_token_texts
     for i in 0..(size + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
-            let end = lex_one(ctx, chars, start, false).next_pos;
+            let end = lex_token_end(ctx, chars, start);
             // A mismatch stops comparisons. The lexer still checks the
             // rest of the source for diagnostics.
             if expected_at >= 0 {
@@ -1193,7 +1174,7 @@ let check_coverage (fragment: LexFragment) (ctx: LexContext) (bytes: Bytes): Str
     for i in 0..(size + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
-            let end = lex_one(ctx, chars, start, false).next_pos;
+            let end = lex_token_end(ctx, chars, start);
             // Keep lexing after a coverage error so lexer diagnostics
             // still take precedence, as in the buffered scan.
             if error == "" {
@@ -1549,7 +1530,7 @@ pub let test_ascii_identifier_classification (): Unit = {
         };
         let start = letters.contains(text) || text == "_";
         let digit = digits.contains(text);
-        assert_eq(is_ident_start_char(text), start);
+        assert_eq(ascii_ident_start(ascii_char_byte(text)), start);
         assert_eq(is_ident_continue_char(text), start || digit);
         assert_eq(is_digit_char(text), digit);
         assert_eq(is_capitalized(text), upper.contains(text));
@@ -1557,11 +1538,11 @@ pub let test_ascii_identifier_classification (): Unit = {
     assert(is_capitalized("Zé"));
     assert(!is_capitalized("Ä"));
     assert(!is_capitalized(""));
-    assert(!is_ident_start_char("aa"));
+    assert(!ascii_ident_start(ascii_char_byte("aa")));
     assert(!is_digit_char("١"));
     let grouped = unsafe { Bytes.from_array([65, 128]).as_cstr().as_string() };
     assert(!is_capitalized(grouped));
-    assert(!is_ident_start_char(grouped));
+    assert(!ascii_ident_start(ascii_char_byte(grouped)));
 }
 
 pub let test_source_positions_newlines (): Unit = {
@@ -1667,6 +1648,21 @@ pub let test_lossless_token_span_checks (): Unit = {
     let comment = "//é".as_bytes();
     assert_eq(advance_trivia(comment, 0, 2), -1);
     assert_eq(advance_trivia(comment, 0, 3), comment.len());
+
+    let operators = "(){}[],;: . .. = == => ! != < <= << > >= >> + - -> * / % ^ ~ & && | |> ||";
+    let expected =
+        "( ) { } [ ] , ; : . .. = == => ! != < <= << > >= >> + - -> * / % ^ ~ & && | |> ||"
+            .split(" ").push("");
+    let spellings = Array.join(expected, "\n").concat("\n");
+    assert_eq(relex(operators), operators);
+    assert_eq(token_texts(operators), spellings);
+    assert(matches_token_texts(operators, spellings));
+    let chars = source_chars(operators);
+    let lexed = tokenize_spanned(operators);
+    assert_eq(lexed.tokens.len(), expected.len());
+    for i in 0..expected.len() {
+        assert_eq(token_text_at(chars, lexed, i), expected[i]);
+    };
 }
 
 pub let test_matching_token_texts_preserves_spellings (): Unit = {
