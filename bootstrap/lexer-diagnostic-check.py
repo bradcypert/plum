@@ -77,6 +77,9 @@ def check(compiler):
             message = (f"integer literal out of range: {literal.replace('_', '')} "
                        '(maximum magnitude is 18446744073709551615)')
             eof_cases.append((literal, literal, message))
+        for literal in ('1_0.0_0e+4_00', '1e4_00_'):
+            message = f"float literal out of range: {literal.replace('_', '')}"
+            eof_cases.append((literal, literal, message))
         for literal, marker, message in eof_cases:
             source = prefix + literal
             path.write_bytes(source.encode())

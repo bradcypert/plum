@@ -253,58 +253,79 @@ let scan_exponent (chars: Array[String]) (pos: Int): Int = {
     }
 }
 
-let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int) (keep_tokens: Bool): LexResult = {
-    let int_end = scan_digit_run(chars, pos);
-    let has_point = int_end < chars.len() && chars[int_end] == "." && int_end + 1 < chars.len()
-        && is_digit_char(chars[int_end + 1]);
+// No fractional part or exponent leaves the end of the integer unchanged.
+let scan_number_suffix (chars: Array[String]) (int_end: Int): Int = {
+    let has_point = char_at(chars, int_end) == "."
+        && is_digit_char(char_at(chars, int_end + 1));
     let mantissa_end = if has_point { scan_digit_run(chars, int_end + 1) } else { int_end };
-    // An exponent makes the literal a FLOAT even with no decimal point,
-    // which is why this is checked independently of `has_point`.
-    let exp_end = scan_exponent(chars, mantissa_end);
-    let has_exp = exp_end != mantissa_end;
-    if has_point || has_exp {
-        let text = number_text(chars, pos, exp_end);
+    scan_exponent(chars, mantissa_end)
+}
+
+let fail_float_range (ctx: LexContext) (pos: Int) (text: String): Unit =
+    fail_lex(ctx, pos, "float literal out of range: ".concat(text))
+
+let validate_float_span (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): Unit = {
+    let text = number_text(chars, pos, end);
+    match String.parse_float(text) {
+        Ok(_) => (),
+        Err(_) => fail_float_range(ctx, pos, text),
+    }
+}
+
+let fail_integer_range (ctx: LexContext) (pos: Int) (text: String): Unit =
+    fail_lex(
+        ctx,
+        pos,
+        "integer literal out of range: ${text} (maximum magnitude is 18446744073709551615)"
+    )
+
+let read_integer_literal (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): String = {
+    // Keep the normalized magnitude as text until type checking.
+    let first = integer_magnitude_start(chars, pos, end);
+    let magnitude = if first == end { "0" } else { number_text(chars, first, end) };
+    let max_digits = max_integer_magnitude.len();
+    if magnitude.len() > max_digits
+        || (magnitude.len() == max_digits && magnitude > max_integer_magnitude) {
+            let text = if first == pos { magnitude } else { number_text(chars, pos, end) };
+            fail_integer_range(ctx, pos, text);
+        };
+    magnitude
+}
+
+let validate_integer_span (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): Unit = {
+    let max_digits = max_integer_magnitude.len();
+    if end - pos >= max_digits {
+        let first = integer_magnitude_start(chars, pos, end);
+        if end - first >= max_digits
+            && !integer_magnitude_fits(chars, first, end, max_integer_magnitude.as_bytes(), 0, 0) {
+                fail_integer_range(ctx, pos, number_text(chars, pos, end));
+            };
+    };
+}
+
+let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult = {
+    let int_end = scan_digit_run(chars, pos);
+    let end = scan_number_suffix(chars, int_end);
+    if end == int_end {
+        LexResult { token: TokInt(read_integer_literal(ctx, chars, pos, end)), next_pos: end }
+    } else {
+        let text = number_text(chars, pos, end);
         match String.parse_float(text) {
-            Ok(f) => LexResult { token: TokFloat(f), next_pos: exp_end },
+            Ok(f) => LexResult { token: TokFloat(f), next_pos: end },
             Err(_) => {
-                fail_lex(ctx, pos, "float literal out of range: ".concat(text));
-                LexResult { token: TokFloat(0.0), next_pos: exp_end }
+                fail_float_range(ctx, pos, text);
+                LexResult { token: TokFloat(0.0), next_pos: end }
             },
         }
-    } else if !keep_tokens && int_end - pos < max_integer_magnitude.len() {
-        LexResult { token: TokInt("0"), next_pos: int_end }
-    } else {
-        // Skip zero padding in the existing character array. Keep the
-        // magnitude as text until type checking so it can represent U64.
-        let first = integer_magnitude_start(chars, pos, int_end);
-        let magnitude = if keep_tokens && first != int_end { number_text(chars, first, int_end) }
-        else { "0" };
-        let max_digits = max_integer_magnitude.len();
-        let overflow = if keep_tokens {
-            magnitude.len() > max_digits
-                || (magnitude.len() == max_digits && magnitude > max_integer_magnitude)
-        } else {
-            int_end - first >= max_digits
-                && !integer_magnitude_fits(
-                    chars,
-                    first,
-                    int_end,
-                    max_integer_magnitude.as_bytes(),
-                    0,
-                    0
-                )
-        };
-        if overflow {
-            let text = if keep_tokens && first == pos { magnitude }
-            else { number_text(chars, pos, int_end) };
-            fail_lex(
-                ctx,
-                pos,
-                "integer literal out of range: ${text} (maximum magnitude is 18446744073709551615)"
-            );
-        };
-        LexResult { token: TokInt(magnitude), next_pos: int_end }
     }
+}
+
+let scan_number_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int = {
+    let int_end = scan_digit_run(chars, pos);
+    let end = scan_number_suffix(chars, int_end);
+    if end == int_end { validate_integer_span(ctx, chars, pos, end) }
+    else { validate_float_span(ctx, chars, pos, end) };
+    end
 }
 
 // --- Strings (including `${...}` interpolation) ---
@@ -701,7 +722,7 @@ let token_start (chars: Array[String]) (pos: Int): TokenStart =
 let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
     match token_start(chars, pos) {
         EndOfInput => LexResult { token: TokEof, next_pos: pos },
-        NumberStart => lex_number(ctx, chars, pos, true),
+        NumberStart => lex_number(ctx, chars, pos),
         StringStart => lex_string(ctx, chars, pos, true),
         BuiltinStart => {
             let end = scan_builtin_end(ctx, chars, pos);
@@ -722,7 +743,7 @@ let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
 let lex_token_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int =
     match token_start(chars, pos) {
         EndOfInput => pos,
-        NumberStart => lex_number(ctx, chars, pos, false).next_pos,
+        NumberStart => scan_number_end(ctx, chars, pos),
         StringStart => lex_string(ctx, chars, pos, false).next_pos,
         BuiltinStart => scan_builtin_end(ctx, chars, pos),
         IdentStart => scan_ident_chars(chars, pos),
@@ -1796,4 +1817,14 @@ pub let test_numeric_literal_normalization (): Unit = {
     let separated = "9".concat(String.repeat("_", 64)).concat("7___");
     assert_eq(token_texts(separated), separated.concat("\n\n"));
     assert(matches_token_texts(separated, separated.concat("\n\n")));
+
+    let suffixes = "1. 1..2 1._2 1.0e-2 1e+3 1e+_2 1e-9999";
+    let spellings = "1\n.\n1\n..\n2\n1\n.\n_2\n1.0e-2\n1e+3\n1\ne\n+\n_2\n1e-9999\n\n";
+    assert_eq(relex(suffixes), suffixes);
+    assert_eq(token_texts(suffixes), spellings);
+    assert(matches_token_texts(suffixes, spellings));
+    assert_eq(
+        render_tokens(tokenize(suffixes)),
+        "Int(1) Dot Int(1) DotDot Int(2) Int(1) Dot Ident(\"_2\") Float(0.01) Float(1000) Int(1) Ident(\"e\") Plus Ident(\"_2\") Float(0)"
+    );
 }
