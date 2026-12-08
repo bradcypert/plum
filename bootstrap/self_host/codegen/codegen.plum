@@ -4548,6 +4548,30 @@ let cg_concat_array_range
     }
 }
 
+let cg_concat_byte_range
+    (p: CgProgram)
+    (env: Array[CgSlot])
+    (n: Int)
+    (args: Array[typecheck.TExpr])
+    (ret: CgTy): Emit
+= {
+    // Prepare both owned byte arguments before evaluating the bounds. An
+    // alias or a bound expression that rebinds a slot must keep its old value.
+    let a = cg_args(p, env, n, args);
+    let reg = cg_reg(a.n);
+    Emit {
+        code: a.code.concat(
+            "  ${reg} = call ptr @plum_bytes_concat_range(${cg_join_commas(a.vals)})\n"
+        ),
+        allocas: a.allocas,
+        releases: a.releases,
+        globals: a.globals,
+        val: reg,
+        ty: ret,
+        n: a.n + 1
+    }
+}
+
 let cg_fn_call
     (p: CgProgram)
     (env: Array[CgSlot])
@@ -4572,6 +4596,16 @@ let cg_fn_call
         match args[0].node {
             TFnCall(m, f, xs, ts) if m == "<prelude>" && f == "Array.slice" && xs.len() == 3
                 && ts.len() == 1 => cg_leaf_tail(p, tail, cg_concat_array_range(p, env, n, xs)),
+            _ => cg_fn_call_real(p, env, n, module_name, name, args, targs, ret, tail, pending),
+        }
+    } else if module_name == "<prelude>" && name == "Bytes.concat" && args.len() == 2 {
+        match args[1].node {
+            TFnCall(m, f, xs, _) if m == "<prelude>" && f == "Bytes.slice" && xs.len() == 3 =>
+                cg_leaf_tail(
+                    p,
+                    tail,
+                    cg_concat_byte_range(p, env, n, [args[0], xs[0], xs[1], xs[2]], ret)
+                ),
             _ => cg_fn_call_real(p, env, n, module_name, name, args, targs, ret, tail, pending),
         }
     } else if cg_is_array_zip_with(module_name, name) {

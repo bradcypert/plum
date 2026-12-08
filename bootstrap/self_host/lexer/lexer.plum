@@ -858,7 +858,8 @@ pub let tokenize_fragment_at
 
 struct LexFragment {
     chars: Array[String],
-    offset: Int
+    offset: Int,
+    byte_start: Int
 }
 
 let prepare_fragment (fragment: String): LexFragment
@@ -872,7 +873,11 @@ let prepare_fragment (fragment: String): LexFragment
     };
     let text = if prefix.byte == 0 { fragment }
     else { str_of_bytes_raw(bytes.slice(prefix.byte, size)) };
-    LexFragment { chars: chars_of(text), offset: prefix.offset }
+    LexFragment {
+        chars: chars_of(text),
+        offset: prefix.offset,
+        byte_start: prefix.byte
+    }
 }
 
 // A caller with random-access text can tokenize its existing character
@@ -1042,20 +1047,44 @@ let scan_trivia
 // Every token's source spelling, one per line, with trivia excluded.
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
+let append_spelling (out: String) (bytes: Bytes) (from: Int) (to: Int): String =
+    str_of_bytes_raw(Bytes.concat(out.as_bytes(), Bytes.slice(bytes, from, to)))
+
 pub let token_texts_at (source: String) (path: String): String = {
     let fragment = prepare_fragment(source);
+    let bytes = source.as_bytes();
+    let chars = fragment.chars;
     let ctx = LexContext {
         source: source,
         path: path,
         base: fragment.offset
     };
-    let chars = fragment.chars;
-    let output = spelling_prefix(chars, ctx);
+    // Every source unit occupies at least one byte. Equal lengths make the
+    // existing character offsets byte offsets relative to the skipped prefix.
+    let byte_start = if chars.len() == bytes.len() - fragment.byte_start { fragment.byte_start }
+    else { -1 };
+    let backing = if byte_start >= 0 { bytes } else { "".as_bytes() };
+    let output = spelling_prefix(chars, ctx, backing, byte_start);
     if output.last_start == output.last_end { "\n" }
+    else if output.last_start + 1 == output.last_end {
+        output.text.concat(chars[output.last_start]).concat("\n\n")
+    }
     else {
-        output.text.concat(slice_chars(chars, output.last_start, output.last_end)).concat("\n\n")
+        spelling_append(output.text, chars, backing, byte_start, output.last_start, output.last_end)
+            .concat("\n\n")
     }
 }
+
+let spelling_append
+    (out: String)
+    (chars: Array[String])
+    (bytes: Bytes)
+    (byte_start: Int)
+    (start: Int)
+    (end: Int): String
+=
+    if byte_start >= 0 { append_spelling(out, bytes, byte_start + start, byte_start + end) }
+    else { out.concat(slice_chars(chars, start, end)) }
 
 struct SpellingPrefix {
     text: String,
@@ -1063,9 +1092,14 @@ struct SpellingPrefix {
     last_end: Int
 }
 
-// The caller appends the last spelling after the scan releases the source
-// context, which can otherwise overlap a large allocation for that spelling.
-let spelling_prefix (chars: Array[String]) (ctx: LexContext): SpellingPrefix = {
+// The caller appends the last spelling after the scan releases its source
+// context. Delay each append until the following token has been validated.
+let spelling_prefix
+    (chars: Array[String])
+    (ctx: LexContext)
+    (bytes: Bytes)
+    (byte_start: Int): SpellingPrefix
+= {
     let size = chars.len();
     let mut start = 0;
     let mut end = 0;
@@ -1078,7 +1112,8 @@ let spelling_prefix (chars: Array[String]) (ctx: LexContext): SpellingPrefix = {
             if !done {
                 let next_end = lex_token_end(ctx, chars, next);
                 if start < end {
-                    out = out.concat(slice_chars(chars, start, end));
+                    out = if start + 1 == end { out.concat(chars[start]) }
+                    else { spelling_append(out, chars, bytes, byte_start, start, end) };
                     out = out.concat("\n");
                 };
                 start = next;
