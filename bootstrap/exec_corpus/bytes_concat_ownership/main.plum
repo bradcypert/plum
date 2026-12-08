@@ -48,6 +48,23 @@ let main (): Unit = {
     let twice = Bytes.concat(raw, raw);
     assert_eq(twice.to_array(), [0, 255, 128, 195, 169, 0, 255, 128, 195, 169]);
     assert_eq(raw.to_array(), [0, 255, 128, 195, 169]);
+    let joined_range = Bytes.concat(raw, Bytes.slice(raw, 1, 3));
+    assert_eq(joined_range.to_array(), [0, 255, 128, 195, 169, 255, 128]);
+    assert_eq(raw.to_array(), [0, 255, 128, 195, 169]);
+    assert(Bytes.concat(raw, Bytes.slice(raw, -2, 99)) == twice);
+    assert(Bytes.concat(raw, Bytes.slice(raw, 99, 1)) == raw);
+    assert_eq(Bytes.concat(Bytes.empty(), Bytes.slice(raw, 2, 4)).to_array(), [128, 195]);
+    let mut range_source = Bytes.from_array([10, 20, 30]);
+    let range_joined = Bytes.concat(raw, Bytes.slice(
+        range_source,
+        {
+            range_source = Bytes.empty();
+            1
+        },
+        3
+    ));
+    assert_eq(range_joined.to_array(), [0, 255, 128, 195, 169, 20, 30]);
+    assert(range_source == Bytes.empty());
     let text = "abc".repeat(40);
     let bytes = text.as_bytes();
     let view = unsafe { text.as_cstr() };
