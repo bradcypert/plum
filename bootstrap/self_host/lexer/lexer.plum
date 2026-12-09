@@ -1382,26 +1382,39 @@ let offset_of_acc
         else { offset_of_acc(bytes, size, line, col, at + width, i + width, l + 1, 1) }
     }
 
-// The IDENTIFIER token containing `offset`, or "" if the position is on
-// anything else. This is what makes name-based hover and
-// go-to-definition possible without spans on every expression: the
-// lexer already records where each token starts, and an identifier's
-// length is its own text.
+// The identifier containing the source offset, or "" for other tokens.
+// Validate the whole file so later lexer errors still reach the caller.
 pub let ident_at (source: String) (offset: Int): String = {
-    let lexed = tokenize_spanned(source);
-    ident_at_acc(lexed.tokens, lexed.starts, offset, 0)
+    let fragment = prepare_fragment(source);
+    let ctx = LexContext {
+        source: source,
+        path: "<source>",
+        base: fragment.offset
+    };
+    let local = if offset < fragment.offset { -1 } else { offset - fragment.offset };
+    ident_at_acc(ctx, fragment.chars, local, 0, "")
 }
 
-let ident_at_acc (tokens: Array[Token]) (starts: Array[Int]) (offset: Int) (i: Int): String =
-    if i >= tokens.len() || i >= starts.len() { "" }
+let ident_at_acc
+    (ctx: LexContext)
+    (chars: Array[String])
+    (offset: Int)
+    (pos: Int)
+    (name: String): String
+= {
+    let start = skip_ws_and_comments(chars, pos);
+    if start == chars.len() { name }
     else {
-        match tokens[i] {
-            TokIdent(name) =>
-                if offset >= starts[i] && offset < starts[i] + name.len() { name }
-                else { ident_at_acc(tokens, starts, offset, i + 1) },
-            _ => ident_at_acc(tokens, starts, offset, i + 1),
-        }
+        let end = lex_token_end(ctx, chars, start);
+        let found = if offset >= start && offset < end && token_start(chars, start) == IdentStart {
+            match keyword_or_ident(slice_chars(chars, start, end)) {
+                TokIdent(text) => text,
+                _ => "",
+            }
+        } else { name };
+        ident_at_acc(ctx, chars, offset, end, found)
     }
+}
 
 // The text of the line containing offset, without its newline.
 pub let line_text (source: String) (offset: Int): String = {
@@ -1780,6 +1793,21 @@ pub let test_matching_token_texts_preserves_spellings (): Unit = {
     ]);
 }
 
+pub let test_ident_at_token_boundaries (): Unit = {
+    let source = "let alpha = @embed_file(\"λ \${inside}\")\r\n_ true beta";
+    assert_eq(ident_at(source, -1), "");
+    assert_eq(ident_at(source, 1), "");
+    assert_eq(ident_at(source, 4), "alpha");
+    assert_eq(ident_at(source, 8), "alpha");
+    assert_eq(ident_at(source, 9), "");
+    assert_eq(ident_at(source, 14), "");
+    assert_eq(ident_at(source, 29), "");
+    assert_eq(ident_at(source, offset_of(source, 2, 1)), "");
+    assert_eq(ident_at(source, offset_of(source, 2, 3)), "");
+    assert_eq(ident_at(source, offset_of(source, 2, 8)), "beta");
+    assert_eq(ident_at(source, offset_of(source, 2, 12)), "");
+}
+
 pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
     let prefix = "// 🐦\r\n";
     let literal_start = "\"é\\n\\$".concat("{literal}");
@@ -1872,6 +1900,9 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     assert_eq(dense.starts[0], start);
     assert_eq(dense.starts[7000], start + 14000);
     assert_eq(dense.ends[7000], start + 14004);
+    assert_eq(ident_at(dense_source, start - 1), "");
+    assert_eq(ident_at(dense_source, start), "x");
+    assert_eq(ident_at(dense_source, start + 14001), "last");
     assert_eq(relex(dense_source), dense_source);
     assert_eq(token_texts(dense_source), String.repeat("x\n", 7000).concat("last\n\n"));
     assert(matches_token_texts(dense_source, token_texts(dense_source)));
