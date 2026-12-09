@@ -2712,47 +2712,47 @@ let lsp_answer_query_in
         Err(_) => JsonNull,
         Ok(src) => {
             let off = lexer.offset_of(src, position.line, position.col);
-            let at = lexer.line_col(src, off);
-            let name = lexer.ident_at(src, off);
-            if name == "" { JsonNull }
-            else {
-                // Hover prefers the checker: it knows a local's type,
-                // where the name index only knows top-level
-                // definitions and would answer for whatever
-                // top-level name a local happens to shadow.
-                // Go-to-definition still uses the index -- the
-                // checker records types, not binding SITES.
-                let answer = lsp_query(snapshot.root, path, at.line, at.col);
-                let inferred = lsp.query_field(answer, "type");
-                let def_line = lsp.query_int(answer, "defLine");
-                // What the answer is ABOUT: the name under the
-                // cursor. `ident_at` already found it, so its extent
-                // is the cursor's line and the name's own length --
-                // no span table needed for this one, and no parse.
-                let here = ident_range(src, off, name);
-                if method == "textDocument/hover" && inferred != "" {
-                    lsp.hover_text(name.concat(": ").concat(inferred), here)
-                }
-                // A LOCAL's binding site, which the name index does
-                // not have: it only knows top-level definitions, so
-                // without this a local jumps to whatever top-level
-                // name it happens to share.
-                else if method == "textDocument/definition" && def_line > 0 {
-                    lsp.location_at(real, def_line, lsp.query_int(answer, "defCol"), name.len())
-                }
-                else {
-                    match lsp.find_def(lsp_defs(snapshot.root), name, 0) {
-                        None => JsonNull,
-                        Some(d) => if method == "textDocument/hover" { lsp.hover_result(d, here) } else {
-                            lsp.location_at(
-                                snapshot_restore(snapshot, d.path),
-                                d.line,
-                                d.col,
-                                d.name.len()
-                            )
-                        },
+            match lexer.ident_span_at(src, off) {
+                None => JsonNull,
+                Some(ident) => {
+                    let at = lexer.line_col(src, off);
+                    let name = ident.name;
+                    // Hover prefers the checker: it knows a local's type,
+                    // where the name index only knows top-level
+                    // definitions and would answer for whatever
+                    // top-level name a local happens to shadow.
+                    // Go-to-definition still uses the index -- the
+                    // checker records types, not binding SITES.
+                    let answer = lsp_query(snapshot.root, path, at.line, at.col);
+                    let inferred = lsp.query_field(answer, "type");
+                    let def_line = lsp.query_int(answer, "defLine");
+                    let here = ident_range(src, ident);
+                    if method == "textDocument/hover" && inferred != "" {
+                        lsp.hover_text(name.concat(": ").concat(inferred), here)
                     }
-                }
+                    // A LOCAL's binding site, which the name index does
+                    // not have: it only knows top-level definitions, so
+                    // without this a local jumps to whatever top-level
+                    // name it happens to share.
+                    else if method == "textDocument/definition" && def_line > 0 {
+                        lsp.location_at(real, def_line, lsp.query_int(answer, "defCol"), name.len())
+                    }
+                    else {
+                        match lsp.find_def(lsp_defs(snapshot.root), name, 0) {
+                            None => JsonNull,
+                            Some(d) => if method == "textDocument/hover" {
+                                lsp.hover_result(d, here)
+                            } else {
+                                lsp.location_at(
+                                    snapshot_restore(snapshot, d.path),
+                                    d.line,
+                                    d.col,
+                                    d.name.len()
+                                )
+                            },
+                        }
+                    }
+                },
             }
         },
     }
@@ -2780,28 +2780,15 @@ let lsp_answer_completion_at (snapshot: LspSnapshot) (at: lexer.LineCol): JsonVa
     }
 }
 
-// The extent of the identifier that `lexer.ident_at` matched. It starts
-// at or before `off` -- the cursor may be in the middle of the word --
-// so this walks back to the name's first character rather than assuming
-// the cursor is on it.
-let ident_range (src: String) (off: Int) (name: String): lsp.Rng = {
-    let start = name_start(src, off, name);
-    let a = lexer.line_col(src, start);
+let ident_range (src: String) (ident: lexer.IdentSpan): lsp.Rng = {
+    let a = lexer.line_col(src, ident.start);
     lsp.Rng {
         sl: a.line,
         sc: a.col,
         el: a.line,
-        ec: a.col + name.len()
+        ec: a.col + ident.name.len()
     }
 }
-
-let name_start (src: String) (off: Int) (name: String): Int = name_start_acc(src, off, name, 0)
-
-let name_start_acc (src: String) (off: Int) (name: String) (back: Int): Int =
-    if back >= name.len() || off - back < 0 { off }
-    else if lexer.ident_at(src, off - back) == name
-        && (off - back == 0 || lexer.ident_at(src, off - back - 1) != name) { off - back }
-    else { name_start_acc(src, off, name, back + 1) }
 
 let lsp_locals (root: String) (path: String) (line: Int) (col: Int): Array[lsp.Completion] =
     match lsp_run(["locals", root, path, line.to_string(), col.to_string()]) {
@@ -2998,14 +2985,15 @@ let selection_acc
 // expression: selecting `xs` before `xs.len()` is what makes the first
 // keypress useful. It comes from the LEXER, so it is there even when
 // the file does not parse and the span table came back empty.
-let chain_rngs (text: String) (spans: Array[OffSpan]) (off: Int): Array[lsp.Rng] = {
-    let name = lexer.ident_at(text, off);
-    let seed = if name == "" { [] } else { [ident_range(text, off, name)] };
-    // Seeded with the NAME's own width, so a recorded span that is
-    // exactly the identifier -- the leaf the precedence chain also
-    // records -- is not offered again as a second, identical step.
-    rngs_of(text, span_chain(spans, off, if name == "" { 0 - 1 } else { name.len() }, []), 0, seed)
-}
+let chain_rngs (text: String) (spans: Array[OffSpan]) (off: Int): Array[lsp.Rng] =
+    match lexer.ident_span_at(text, off) {
+        None => rngs_of(text, span_chain(spans, off, -1, []), 0, []),
+        Some(ident) => {
+            // Skip the identical identifier range in the parser's span chain.
+            let parents = span_chain(spans, off, ident.name.len(), []);
+            rngs_of(text, parents, 0, [ident_range(text, ident)])
+        },
+    }
 
 let rngs_of (text: String) (sp: Array[OffSpan]) (i: Int) (acc: Array[lsp.Rng]): Array[lsp.Rng] =
     if i >= sp.len() { acc }

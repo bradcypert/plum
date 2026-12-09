@@ -1382,9 +1382,11 @@ let offset_of_acc
         else { offset_of_acc(bytes, size, line, col, at + width, i + width, l + 1, 1) }
     }
 
-// The identifier containing the source offset, or "" for other tokens.
+pub struct IdentSpan { pub name: String, pub start: Int }
+
+// The identifier and its original offset, when the cursor is on its name.
 // Validate the whole file so later lexer errors still reach the caller.
-pub let ident_at (source: String) (offset: Int): String = {
+pub let ident_span_at (source: String) (offset: Int): Option[IdentSpan] = {
     let fragment = prepare_fragment(source);
     let ctx = LexContext {
         source: source,
@@ -1392,27 +1394,33 @@ pub let ident_at (source: String) (offset: Int): String = {
         base: fragment.offset
     };
     let local = if offset < fragment.offset { -1 } else { offset - fragment.offset };
-    ident_at_acc(ctx, fragment.chars, local, 0, "")
+    ident_span_at_acc(ctx, fragment.chars, local, 0, None)
 }
 
-let ident_at_acc
+pub let ident_at (source: String) (offset: Int): String =
+    match ident_span_at(source, offset) {
+        Some(ident) => ident.name,
+        None => "",
+    }
+
+let ident_span_at_acc
     (ctx: LexContext)
     (chars: Array[String])
     (offset: Int)
     (pos: Int)
-    (name: String): String
+    (found: Option[IdentSpan]): Option[IdentSpan]
 = {
     let start = skip_ws_and_comments(chars, pos);
-    if start == chars.len() { name }
+    if start == chars.len() { found }
     else {
         let end = lex_token_end(ctx, chars, start);
-        let found = if offset >= start && offset < end && token_start(chars, start) == IdentStart {
+        let span = if offset >= start && offset < end && token_start(chars, start) == IdentStart {
             match keyword_or_ident(slice_chars(chars, start, end)) {
-                TokIdent(text) => text,
-                _ => "",
+                TokIdent(name) => Some(IdentSpan { name: name, start: ctx.base + start }),
+                _ => None,
             }
-        } else { name };
-        ident_at_acc(ctx, chars, offset, end, found)
+        } else { found };
+        ident_span_at_acc(ctx, chars, offset, end, span)
     }
 }
 
@@ -1903,6 +1911,11 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     assert_eq(ident_at(dense_source, start - 1), "");
     assert_eq(ident_at(dense_source, start), "x");
     assert_eq(ident_at(dense_source, start + 14001), "last");
+    assert_eq(ident_span_at(dense_source, start - 1), None);
+    assert_eq(
+        ident_span_at(dense_source, start + 14002),
+        Some(IdentSpan { name: "last", start: start + 14000 })
+    );
     assert_eq(relex(dense_source), dense_source);
     assert_eq(token_texts(dense_source), String.repeat("x\n", 7000).concat("last\n\n"));
     assert(matches_token_texts(dense_source, token_texts(dense_source)));

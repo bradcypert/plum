@@ -36,18 +36,19 @@ def check(compiler):
                 path.write_bytes(text.encode())
                 client.notify("didOpen", path, text)
                 params = {"textDocument": {"uri": uri(path)},
-                          "position": {"line": 3, "character": 4}}
+                          "position": {"line": 3, "character": 7}}
+                name_range = {"start": {"line": 3, "character": 4},
+                              "end": {"line": 3, "character": 9}}
                 hover = client.request("textDocument/hover", params)
                 assert hover is not None and "Int" in hover["contents"]["value"], (endings, hover)
+                assert hover["range"] == name_range, (endings, hover)
                 definition = client.request("textDocument/definition", params)
                 assert definition["range"] == {
                     "start": {"line": 2, "character": 8},
                     "end": {"line": 2, "character": 13}}, (endings, definition)
                 selection = client.request("textDocument/selectionRange", {
                     "textDocument": {"uri": uri(path)}, "positions": [params["position"]]})
-                assert selection[0]["range"] == {
-                    "start": {"line": 3, "character": 4},
-                    "end": {"line": 3, "character": 9}}, (endings, selection)
+                assert selection[0]["range"] == name_range, (endings, selection)
                 completions = client.request("textDocument/completion", params)
                 assert any(item["label"] == "value" for item in completions["items"]), completions
 
