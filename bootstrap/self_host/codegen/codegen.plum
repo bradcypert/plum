@@ -4548,21 +4548,20 @@ let cg_concat_array_range
     }
 }
 
-let cg_concat_byte_range
+let cg_consuming_byte_range
     (p: CgProgram)
     (env: Array[CgSlot])
     (n: Int)
     (args: Array[typecheck.TExpr])
-    (ret: CgTy): Emit
+    (ret: CgTy)
+    (symbol: String): Emit
 = {
-    // Prepare both owned byte arguments before evaluating the bounds. An
-    // alias or a bound expression that rebinds a slot must keep its old value.
+    // Prepare owned arguments before evaluating the bounds so a bound
+    // expression can rebind the source without invalidating its old value.
     let a = cg_args(p, env, n, args);
     let reg = cg_reg(a.n);
     Emit {
-        code: a.code.concat(
-            "  ${reg} = call ptr @plum_bytes_concat_range(${cg_join_commas(a.vals)})\n"
-        ),
+        code: a.code.concat("  ${reg} = call ptr ${symbol}(${cg_join_commas(a.vals)})\n"),
         allocas: a.allocas,
         releases: a.releases,
         globals: a.globals,
@@ -4571,6 +4570,16 @@ let cg_concat_byte_range
         n: a.n + 1
     }
 }
+
+let cg_char_byte_range (arg: typecheck.TExpr): Option[Array[typecheck.TExpr]] =
+    match arg.node {
+        TFnCall(_, "str_of_bytes_raw", args, _) if args.len() == 1 => match args[0].node {
+            TFnCall(m, "Bytes.slice", bounds, _) if m == "<prelude>" && bounds.len() == 3 =>
+                Some(bounds),
+            _ => None,
+        },
+        _ => None,
+    }
 
 let cg_fn_call
     (p: CgProgram)
@@ -4592,6 +4601,15 @@ let cg_fn_call
         // Keep a temporary owner when evaluating the index can invalidate
         // the byte source's slot. Stable reads use the slot's existing owner.
         cg_leaf_tail(p, tail, cg_borrowed_binop(p, env, n, args[0], args[1], "@plum_bytes_at", ret))
+    } else if name == "chars_of" && args.len() == 1 {
+        match cg_char_byte_range(args[0]) {
+            Some(range) => cg_leaf_tail(
+                p,
+                tail,
+                cg_consuming_byte_range(p, env, n, range, ret, "@plum_chars_of_byte_range")
+            ),
+            None => cg_fn_call_real(p, env, n, module_name, name, args, targs, ret, tail, pending),
+        }
     } else if module_name == "<prelude>" && name == "Array.concat_all" && args.len() == 1 {
         match args[0].node {
             TFnCall(m, f, xs, ts) if m == "<prelude>" && f == "Array.slice" && xs.len() == 3
@@ -4604,7 +4622,14 @@ let cg_fn_call
                 cg_leaf_tail(
                     p,
                     tail,
-                    cg_concat_byte_range(p, env, n, [args[0], xs[0], xs[1], xs[2]], ret)
+                    cg_consuming_byte_range(
+                        p,
+                        env,
+                        n,
+                        [args[0], xs[0], xs[1], xs[2]],
+                        ret,
+                        "@plum_bytes_concat_range"
+                    )
                 ),
             _ => cg_fn_call_real(p, env, n, module_name, name, args, targs, ret, tail, pending),
         }

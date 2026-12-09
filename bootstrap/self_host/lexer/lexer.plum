@@ -871,10 +871,10 @@ let prepare_fragment (fragment: String): LexFragment
         Some(prefix) => prefix,
         None => TriviaPrefix { byte: 0, offset: 0 },
     };
-    let text = if prefix.byte == 0 { fragment }
-    else { str_of_bytes_raw(bytes.slice(prefix.byte, size)) };
+    let chars = if prefix.byte == 0 { chars_of(fragment) }
+    else { chars_of(str_of_bytes_raw(Bytes.slice(bytes, prefix.byte, size))) };
     LexFragment {
-        chars: chars_of(text),
+        chars: chars,
         offset: prefix.offset,
         byte_start: prefix.byte
     }
@@ -973,11 +973,9 @@ struct TriviaPrefix {
     offset: Int
 }
 
-// A large prefix can be scanned before chars_of. Keep the original
-// source for spans and diagnostics. Limit the suffix copy to half the
-// storage saved by eliding the prefix's eight-byte character slots.
-let usable_trivia_prefix (size: Int) (at: Int) (count: Int): Option[TriviaPrefix] =
-    if count >= 1024 && size - at <= count * 4 { Some(TriviaPrefix { byte: at, offset: count }) }
+// Scan large prefixes before building the suffix's character array.
+let usable_trivia_prefix (at: Int) (count: Int): Option[TriviaPrefix] =
+    if count >= 1024 { Some(TriviaPrefix { byte: at, offset: count }) }
     else { None }
 
 let trivia_ascii (bytes: Bytes) (at: Int) (next: Int): Int =
@@ -996,7 +994,7 @@ let leading_trivia
     (count: Int)
     (comment: Bool): Option[TriviaPrefix]
 =
-    if at >= size { usable_trivia_prefix(size, at, count) }
+    if at >= size { usable_trivia_prefix(at, count) }
     else {
         let next = unit_end(bytes, size, at + 1);
         let byte = trivia_ascii(bytes, at, next);
@@ -1007,7 +1005,7 @@ let leading_trivia
         else if starts_line_comment(bytes, size, next, byte) {
             leading_trivia(bytes, size, next + 1, count + 2, true)
         }
-        else { usable_trivia_prefix(size, at, count) }
+        else { usable_trivia_prefix(at, count) }
     }
 
 // Seek to the end of a gap while checking that it contains only
@@ -1694,6 +1692,20 @@ pub let test_source_positions_with_grouped_continuations (): Unit = {
     assert_eq(offset_of(raw, 3, 1), 6);
     assert_eq(line_text(raw, 5).as_bytes().to_array(), [10, 128, 66]);
     assert_eq(line_text(raw, 6).as_bytes().to_array(), [67, 128, 129]);
+
+    let mut bytes = Bytes.from_array([65, 128, 129, 66, 13]);
+    let units = chars_of(str_of_bytes_raw(Bytes.slice(
+        bytes,
+        {
+            bytes = Bytes.empty();
+            1
+        },
+        4
+    )));
+    assert_eq(units.len(), 2);
+    assert_eq(units[0].as_bytes().to_array(), [128, 129]);
+    assert_eq(units[1], "B");
+    assert(bytes == Bytes.empty());
 }
 
 pub let test_lossless_token_span_checks (): Unit = {
@@ -1852,7 +1864,17 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     match eof.tokens[0] {
         TokEof => (),
         _ => assert(false),
-    }
+    };
+
+    let dense_body = String.repeat("x ", 7000).concat("last");
+    let dense_source = prefix.concat(dense_body);
+    let dense = tokenize_spanned(dense_source);
+    assert_eq(dense.starts[0], start);
+    assert_eq(dense.starts[7000], start + 14000);
+    assert_eq(dense.ends[7000], start + 14004);
+    assert_eq(relex(dense_source), dense_source);
+    assert_eq(token_texts(dense_source), String.repeat("x\n", 7000).concat("last\n\n"));
+    assert(matches_token_texts(dense_source, token_texts(dense_source)));
 }
 
 pub let test_numeric_literal_normalization (): Unit = {
