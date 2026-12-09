@@ -213,8 +213,12 @@ let def_position_fields (path: String) (off: Int): Array[JsonEntry] =
 // someone is typing -- would take the server down. A child that dies
 // simply yields no index.
 let cmd_defs (dir: String): Unit = {
-    let items = collect_project(dir);
-    println(lsp.encode_json(JsonArray(defs_of(items, 0, []))));
+    let files = prepare_inputs(dir).files;
+    parser.record_definition_positions(true);
+    let items = parse_source_files(files, 0, []);
+    let positions = parser.recorded_definition_positions();
+    parser.record_definition_positions(false);
+    println(lsp.encode_json(JsonArray(defs_of(items, positions, 0, []))));
 }
 
 // Members of whatever is immediately before a `.` -- the struct's own
@@ -2068,39 +2072,44 @@ let completion_json (name: String) (kind: String) (detail: String): JsonValue =
         JsonEntry { key: "detail", value: JsonString(detail) },
     ])
 
-let defs_of (items: Array[parser.ItemNode]) (i: Int) (acc: Array[JsonValue]): Array[JsonValue] =
+let defs_of
+    (items: Array[parser.ItemNode])
+    (positions: Array[lexer.LineCol])
+    (i: Int)
+    (acc: Array[JsonValue]): Array[JsonValue]
+=
     if i >= items.len() { acc }
     else {
-        match def_entry(items[i]) {
-            Some(e) => defs_of(items, i + 1, acc.push(e)),
-            None => defs_of(items, i + 1, acc),
+        match def_entry(items[i], positions[i]) {
+            Some(e) => defs_of(items, positions, i + 1, acc.push(e)),
+            None => defs_of(items, positions, i + 1, acc),
         }
     }
 
-let def_entry (item: parser.ItemNode): Option[JsonValue] =
+let def_entry (item: parser.ItemNode) (lc: lexer.LineCol): Option[JsonValue] =
     match item.kind {
-        IKLet(def) => Some(def_json(item, def.name, "function", def_signature(def))),
-        IKStruct(decl) => Some(def_json(item, decl.name, "struct", "struct ".concat(decl.name))),
-        IKNativeStruct(decl) => Some(
-            def_json(item, decl.name, "struct", "extern \"C\" struct ${decl.name}")
+        IKLet(def) => Some(def_json(item, lc, def.name, "function", def_signature(def))),
+        IKStruct(decl) => Some(
+            def_json(item, lc, decl.name, "struct", "struct ".concat(decl.name))
         ),
-        IKEnum(decl) => Some(def_json(item, decl.name, "enum", "enum ".concat(decl.name))),
+        IKNativeStruct(decl) => Some(
+            def_json(item, lc, decl.name, "struct", "extern \"C\" struct ${decl.name}")
+        ),
+        IKEnum(decl) => Some(def_json(item, lc, decl.name, "enum", "enum ".concat(decl.name))),
         _ => None,
     }
 
-// The position is stored as a character OFFSET; the server wants a
-// line and column, and resolving one needs the file the item came
-// from. Read per item: an index is built once per request, and a
-// project is a handful of files.
 // `doc` rides along with every definition, so hover can show what was
 // written above the declaration. It is the same `ItemNode.doc` that
 // `plum doc` publishes -- one representation, which is what carrying
 // comments as trivia bought.
-let def_json (item: parser.ItemNode) (name: String) (kind: String) (detail: String): JsonValue = {
-    let lc = match source_read_path(item.path) {
-        Ok(src) => lexer.line_col(src, name_offset(src, item.start, item.end, name)),
-        Err(_) => lexer.LineCol { line: 1, col: 1 },
-    };
+let def_json
+    (item: parser.ItemNode)
+    (lc: lexer.LineCol)
+    (name: String)
+    (kind: String)
+    (detail: String): JsonValue
+=
     JsonObject([
         JsonEntry { key: "name", value: JsonString(name) },
         JsonEntry { key: "path", value: JsonString(item.path) },
@@ -2110,21 +2119,6 @@ let def_json (item: parser.ItemNode) (name: String) (kind: String) (detail: Stri
         JsonEntry { key: "detail", value: JsonString(detail) },
         JsonEntry { key: "doc", value: JsonString(item.doc) },
     ])
-}
-
-// Where the item's NAME is written. `item.start` is the `let`, the
-// `struct`, or -- since `pub` joined the item's span -- the `pub`, so
-// jumping there put the caret before a keyword and the range this now
-// returns would have highlighted the keyword's first letter.
-//
-// Scanned forward from the item's start rather than recorded, because
-// the name follows its keyword immediately and the scan is over a dozen
-// characters. Bounded by the item's own end so a name that somehow is
-// not there stops at the item rather than running into the next one.
-let name_offset (src: String) (from: Int) (to: Int) (name: String): Int =
-    if from >= to { from }
-    else if lexer.ident_at(src, from) == name { from }
-    else { name_offset(src, from + 1, to, name) }
 
 // What hover shows: the declaration as written, near enough to be
 // recognisable without re-rendering the whole AST.
