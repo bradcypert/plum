@@ -1492,42 +1492,21 @@ let escape_str_chars (chars: Array[String]) (i: Int) (acc: String): String =
 // golden, not swallowed.
 let quote (s: String): String = "\"".concat(escape_str_chars(chars_of(s), 0, "")).concat("\"")
 
-// `let mut` + TWO single-`.concat()` statements, NOT the more obvious
-// `Array.fold(strs, "", |acc, s| .. acc.concat(" ").concat(s))` — a
-// real, measured performance fix, not a style preference. In the
-// chained form the OUTER `.concat(s)`'s receiver is a freshly-built
-// TEMPORARY (the result of `acc.concat(" ")`), and `plum-ir::fbip`'s
-// reuse analysis only ever marks a BARE VARIABLE receiver as
-// reuse-eligible — so that outer concat always took the allocate-a-
-// fresh-string-and-copy-everything path, copying the whole accumulated
-// output once per token. Building this file's own 163KB token dump that
-// way cost 2.8GB of string allocation (measured with `PLUM_ALLOC_STATS`
-// — it was ~98% of all memory the tokenizer touched). Splitting into
-// two statements gives each `.concat()` a bare `acc` receiver, so both
-// reuse in place. See DESIGN.md's "Array push scaling bug" section.
-//
-// Behavioral note: separator placement is keyed off the INDEX (`i > 0`)
-// rather than the old version's `acc == ""` test. Those differ only if
-// an element is itself the empty string — the old form would then treat
-// the FOLLOWING element as if it were first and omit its separator.
-// Nothing here renders to `""` (`render_token` always produces at least
-// a tag name), so this is a fix to a latent edge case, not a change to
-// any behavior the corpus actually exercises — 98/98 fixtures confirm
-// byte-identical output either way.
-let string_join_with_space (strs: Array[String]): String = {
-    let mut acc = "";
-    for i in 0..strs.len() {
-        if i > 0 {
-            acc = acc.concat(" ");
-        };
-        acc = acc.concat(strs[i]);
-    };
-    acc
-}
-
 let render_interp_piece (p: InterpPiece): String = match p {
     PieceLiteral(s) => "Literal(${quote(s)})",
     PieceExpr(s, _) => "Expr(${quote(s)})",
+}
+
+// Separate appends let both updates reuse the owned output buffer.
+let render_interp_pieces (pieces: Array[InterpPiece]): String = {
+    let mut out = "";
+    for i in 0..pieces.len() {
+        if i > 0 {
+            out = out.concat(" ");
+        };
+        out = out.concat(render_interp_piece(pieces[i]));
+    };
+    out
 }
 
 pub let render_token (t: Token): String = match t {
@@ -1536,7 +1515,7 @@ pub let render_token (t: Token): String = match t {
     TokInt(n) => "Int(${n})",
     TokFloat(f) => "Float(${f})",
     TokStr(s) => "Str(${quote(s)})",
-    TokInterpStr(pieces) => "InterpStr(${string_join_with_space(Array.map(pieces, |p| render_interp_piece(p)))})",
+    TokInterpStr(pieces) => "InterpStr(${render_interp_pieces(pieces)})",
     TokTrue => "True",
     TokFalse => "False",
     TokUnderscore => "Underscore",
@@ -1598,17 +1577,37 @@ pub let render_token (t: Token): String = match t {
 // `Eof` is deliberately excluded — same reasoning as `plum_syntax::
 // render::render_tokens`'s own doc comment: constant, uninteresting
 // boilerplate every single token stream would otherwise end with.
-pub let render_tokens (tokens: Array[Token]): String =
-    string_join_with_space(Array.map(
-        Array.filter(
-            tokens,
-            |t| match t {
-                TokEof => false,
-                _ => true
-            }
-        ),
-        |t| render_token(t)
-    ))
+pub let render_tokens (tokens: Array[Token]): String = {
+    let mut out = "";
+    let mut has_token = false;
+    for i in 0..tokens.len() {
+        let token = tokens[i];
+        match token {
+            TokEof => (),
+            _ => {
+                if has_token {
+                    out = out.concat(" ");
+                };
+                out = out.concat(render_token(token));
+                has_token = true;
+            },
+        };
+    };
+    out
+}
+
+pub let test_render_tokens_skips_eof_and_preserves_separators (): Unit = {
+    assert_eq(render_tokens([]), "");
+    assert_eq(render_tokens([TokEof, TokEof]), "");
+    assert_eq(
+        render_tokens([TokEof, TokIdent("one"), TokEof, TokPlus, TokInt("2"), TokEof]),
+        "Ident(\"one\") Plus Int(2)"
+    );
+    assert_eq(
+        render_tokens([TokInterpStr([PieceLiteral(""), PieceExpr("one", 2), PieceLiteral("!")])]),
+        "InterpStr(Literal(\"\") Expr(\"one\") Literal(\"!\"))"
+    );
+}
 
 pub let test_ascii_identifier_classification (): Unit = {
     let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
