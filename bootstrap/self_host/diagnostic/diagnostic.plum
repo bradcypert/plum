@@ -20,12 +20,15 @@ pub struct Diagnostic {
 
 let STRUCTURED: Ref[Bool] = ref(false)
 
+// A private worker status separates structured errors from legacy panics.
+pub let reported_error_status (): Int = 2
+
 pub let use_structured_output (): Unit = STRUCTURED.set(true)
 
 pub let fail (diagnostic: Diagnostic) (terminal: (Unit) -> String): Unit =
     if STRUCTURED.get() {
         write_report([diagnostic]);
-        Os.exit_with(1)
+        Os.exit_with(reported_error_status(()))
     } else { panic_raw(terminal(())) }
 
 pub let write_report (diagnostics: Array[Diagnostic]): Unit = {

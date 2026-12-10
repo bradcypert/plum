@@ -310,9 +310,10 @@ pub let with_end (d: Diagnostic) (line: Int) (col: Int): Diagnostic =
 // what an error is. Coupled to that format on purpose: one renderer,
 // one parser, and `lexer.render_at` is where the format lives.
 pub let parse_diagnostic (output: String): Option[Diagnostic] = {
-    let lines = String.lines(output);
-    if Array.is_empty(lines) { None }
+    let text = String.trim_end(output);
+    if text == "" { None }
     else {
+        let lines = String.lines(text);
         let message = strip_prefix(lines[0], "error: ");
         find_arrow(lines, message, 1)
     }

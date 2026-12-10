@@ -152,7 +152,7 @@ def check(compiler):
 
             # The worker supplies the exact unconverted range and typed data.
             path.write_bytes(generic.encode())
-            with_code = check_report(compiler, path, 1)
+            with_code = check_report(compiler, path, 2)
             assert with_code["schema"] == 1, with_code
             [reported] = with_code["diagnostics"]
             start = generic.rindex("render")

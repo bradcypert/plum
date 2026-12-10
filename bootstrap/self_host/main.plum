@@ -2261,22 +2261,17 @@ let run_process (program: String) (args: Array[String]): Result[Process.ProcessR
 let lsp_check (snapshot: LspSnapshot): Result[Option[lsp.Diagnostic], String] =
     match lsp_run(["__check_diagnostics", snapshot.root]) {
         Err(err) => Err(err),
+        // Project loading and older producers still exit with terminal text.
+        Ok(r) if r.exit_code == 1 => match lsp.parse_diagnostic(r.stdout.concat(r.stderr)) {
+            Some(d) => Ok(Some(lsp_locate_diagnostic(d, None, snapshot))),
+            None => Err("legacy check worker error had no diagnostic"),
+        },
         Ok(r) => match diagnostic.read_report(r.stdout) {
             Ok(reports) => if r.exit_code == 0 && Array.is_empty(reports) { Ok(None) }
-            else if r.exit_code == 1 && reports.len() == 1 {
+            else if r.exit_code == diagnostic.reported_error_status(()) && reports.len() == 1 {
                 Ok(Some(lsp_compiler_diagnostic(reports[0], snapshot)))
             } else { Err("inconsistent check worker report") },
-            Err(err) => {
-                // Project loading and older producers can still exit with
-                // terminal text. A missing or corrupt report is unavailable.
-                let legacy = String.trim(r.stdout.concat(r.stderr));
-                if r.exit_code == 1 && legacy != "" && !legacy.starts_with("{") {
-                    match lsp.parse_diagnostic(legacy) {
-                        Some(d) => Ok(Some(lsp_locate_diagnostic(d, None, snapshot))),
-                        None => Err(err),
-                    }
-                } else { Err(err) }
-            },
+            Err(err) => Err(err),
         },
     }
 
