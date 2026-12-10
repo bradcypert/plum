@@ -628,6 +628,59 @@ let peek_is_contextual_kw (tokens: Array[lexer.Token]) (pos: Int) (word: String)
 pub let parse_program (tokens: Array[lexer.Token]): ProgramNode =
     ProgramNode { items: parse_items_acc(tokens, 0, []) }
 
+let DEFINITION_POSITIONS_ON: Ref[Bool] = ref(false)
+
+let no_definition_positions (unit: Unit): Array[lexer.LineCol] = []
+
+let DEFINITION_POSITIONS: Ref[Array[lexer.LineCol]] = ref(no_definition_positions(()))
+
+// One entry per parsed item, in source order. Only the definition index
+// needs this table, so ordinary parser calls leave recording disabled.
+pub let record_definition_positions (on: Bool): Unit = {
+    DEFINITION_POSITIONS_ON.set(on);
+    DEFINITION_POSITIONS.set(no_definition_positions(()))
+}
+
+pub let recorded_definition_positions (): Array[lexer.LineCol] = DEFINITION_POSITIONS.get()
+
+let record_definition_position (tokens: Array[lexer.Token]) (pos: Int) (item: ItemNode): Unit = {
+    let keyword = if item.is_pub { pos + 1 } else { pos };
+    let name_offset = match item.kind {
+        IKLet(def) => {
+            let name = keyword + (if def.c_export { 3 } else { 1 });
+            // The definition index has historically used the item end
+            // for a qualified name whose spelling spans multiple tokens.
+            if check(tokens, name + 1, TokDot) { item.end } else { offset_at(name) }
+        },
+        IKStruct(_) | IKEnum(_) => offset_at(keyword + 1),
+        IKNativeStruct(_) => offset_at(keyword + 3),
+        _ => -1,
+    };
+    let location = if name_offset < 0 { lexer.LineCol { line: 1, col: 1 } }
+    else { lexer.line_col(CTX.get().source, name_offset) };
+    let positions = DEFINITION_POSITIONS.get();
+    DEFINITION_POSITIONS.set(no_definition_positions(()));
+    DEFINITION_POSITIONS.set(positions.push(location))
+}
+
+pub let test_record_definition_positions (): Unit = {
+    let source = "use Misc;\r\n/// λ\r\npub let first = 1\r\n"
+        .concat("extern \"C\" struct Payload {}\r")
+        .concat("pub extern \"C\" let exported (): Int = 2\n")
+        .concat("enum Color { Red }\nlet Payload.make = 0\r\nstruct Local {}\n");
+    let lexed = lexer.tokenize_spanned(source);
+    set_source_context("definitions.plum", source, lexed.starts, lexed.ends);
+    record_definition_positions(true);
+    let items = parse_program(lexed.tokens).items;
+    let locations = recorded_definition_positions();
+    record_definition_positions(false);
+    set_source_context("", "", [], []);
+    assert_eq(items.len(), locations.len());
+    assert_eq(Array.map(locations, |at| at.line), [1, 3, 4, 5, 6, 7, 8]);
+    assert_eq(Array.map(locations, |at| at.col), [1, 9, 19, 20, 6, 21, 8]);
+    assert_eq(recorded_definition_positions().len(), 0);
+}
+
 let is_at_eof (tokens: Array[lexer.Token]) (pos: Int): Bool = check(tokens, pos, TokEof)
 
 let parse_items_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[ItemNode]): Array[ItemNode] =
@@ -635,6 +688,7 @@ let parse_items_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[ItemNode
     else {
         let r = parse_item(tokens, pos);
         note_offsets(r.value.start, r.value.end);
+        if DEFINITION_POSITIONS_ON.get() { record_definition_position(tokens, pos, r.value) };
         parse_items_acc(tokens, r.next_pos, acc.push(r.value))
     }
 
