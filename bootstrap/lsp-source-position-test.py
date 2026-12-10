@@ -179,7 +179,67 @@ def check(compiler):
             if client.proc.poll() is None:
                 client.proc.kill()
                 client.proc.wait()
+    check_syntax_diagnostics(compiler)
     print("source positions across line endings: ok")
+
+
+def check_syntax_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-syntax-diagnostics-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        clean = "let demo (): Unit = ()\n"
+        path.write_bytes(clean.encode())
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize")
+            client.notify("didOpen", path, clean)
+            cases = (
+                ('// a CRLF line\r\nlet demo (): Unit = { let label = "é😀"; ` }\r\n', '`',
+                 "LEX_ERROR", "unexpected character"),
+                ('let demo (): String = "é😀${1 + `}"\r\n', '`',
+                 "LEX_ERROR", "unexpected character"),
+                ('let true = 1\n', 'true', "PARSE_ERROR", "expected an identifier"),
+                ('let demo (): Int =', '', "PARSE_ERROR", "expected an expression"),
+            )
+            for source, token, code, message in cases:
+                start = source.index(token) if token else len(source)
+                end = start + len(token)
+                prefix = source[:start]
+                line = prefix.count("\n")
+                col = len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                published = client.notifications[-1]["params"]
+                assert published["uri"] == uri(path), published
+                [diagnostic] = published["diagnostics"]
+                assert diagnostic.get("code") == code and message in diagnostic["message"], diagnostic
+                assert diagnostic["range"] == {
+                    "start": {"line": line, "character": col},
+                    "end": {"line": line, "character": col + len(token)},
+                }, diagnostic
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [reported] = check_report(compiler, path, 2)["diagnostics"]
+                location = reported["location"]
+                assert reported["code"] == code and reported["message"] == diagnostic["message"], reported
+                assert (location["start"], location["end"]) == (start, end), reported
+                path.write_bytes(clean.encode())
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
 
 
 def check_report(compiler, path, exit_code):
