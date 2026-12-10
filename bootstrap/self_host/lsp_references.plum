@@ -34,7 +34,7 @@ let cmd_references (dir: String) (path: String) (line: Int) (col: Int) (include:
                 match source_read_path(node.path) {
                     Err(_) => (),
                     Ok(text) => {
-                        let at = reference_lsp_position(text, node.offset);
+                        let at = lsp_source_position(text, node.offset);
                         let location = lsp.location_at(node.path, at.line, at.col, node.name.len());
                         if !Array.contains(locations, location) {
                             locations = locations.push(location);
@@ -126,12 +126,13 @@ let reference_lsp_offset (src: String) (position: lsp.Position): Int = {
     off
 }
 
-let reference_lsp_position (src: String) (off: Int): lexer.LineCol = {
+let lsp_source_position (src: String) (off: Int): lexer.LineCol = {
     let at = lexer.line_col(src, off);
     let cs = chars_of(src);
     let start = lexer.offset_of(src, at.line, 1);
     let mut col = 1;
-    for i in start..off {
+    let end = if off < cs.len() { off } else { cs.len() };
+    for i in start..end {
         col = col + if cs[i].as_bytes().len() >= 4 { 2 } else { 1 };
     };
     lexer.LineCol { line: at.line, col: col }

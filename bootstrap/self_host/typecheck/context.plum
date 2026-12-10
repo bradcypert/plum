@@ -14,6 +14,7 @@ use parser;
 use treefs;
 use lexer;
 use Os;
+use diagnostic;
 
 // `is_pub` was parsed into `StructFieldNode` and dropped here until
 // 2026-08-27, which is why `pub` on a field did nothing.
@@ -144,19 +145,40 @@ pub let set_stmt_pos (offset: Int): Unit =
 // a compiler bug has no user source to point at.
 pub let fail_at_err (msg: String): Unit = {
     let e = ERR.get();
-    if e.path == "" || e.offset < 0 {
-        panic_raw(
-            "self-hosted type checker: ".concat(msg)
-                .concat(if e.fn_name == "" { "" } else { " (checking '${e.fn_name}')" })
-        )
-    }
-    else {
-        match treefs.read_source(e.path) {
-            Ok(src) => panic_raw(lexer.render_at(src, e.path, e.offset, msg)),
-            Err(_) => panic_raw("self-hosted type checker: ".concat(msg)),
-        }
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "TYPE_ERROR",
+        message: msg,
+        location: type_error_location(e.offset, None),
+        data: JsonNull,
+    })
+}
+
+let type_error_location (start: Int) (end: Option[Int]): Option[diagnostic.Location] = {
+    let path = err_path(());
+    if path == "" || start < 0 { None } else {
+        Some(diagnostic.Location {
+            path: path,
+            start: start,
+            end: end
+        })
     }
 }
+
+let fail_type_diagnostic (d: diagnostic.Diagnostic): Unit =
+    diagnostic.fail(
+        d,
+        |_unit| match d.location {
+            None => {
+                let name = ERR.get().fn_name;
+                "self-hosted type checker: ".concat(d.message)
+                    .concat(if name == "" { "" } else { " (checking '${name}')" })
+            },
+            Some(loc) => match treefs.read_source(loc.path) {
+                Ok(src) => lexer.render_at(src, loc.path, loc.start, d.message),
+                Err(_) => "self-hosted type checker: ".concat(d.message),
+            },
+        }
+    )
 
 let fail_ctx (msg: String): Unit = fail_at_err(msg)
 

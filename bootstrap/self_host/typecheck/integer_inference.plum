@@ -98,7 +98,8 @@ let infer_expected
                         elems,
                         Array.map(elems, |elem| args[0]),
                         0,
-                        []
+                        [],
+                        ""
                     );
                     ir_leaf(expected, r.subst, r.state, TArrayLit(r.texprs))
                 },
@@ -106,7 +107,7 @@ let infer_expected
             },
             ETuple(elems) => match expected {
                 ITTuple(tys) => if tys.len() == elems.len() {
-                    let r = infer_call_args(p2, state, env, acc, elems, tys, 0, []);
+                    let r = infer_call_args(p2, state, env, acc, elems, tys, 0, [], "");
                     ir_leaf(expected, r.subst, r.state, TTupleLit(r.texprs))
                 } else { infer_expr(p2, state, env, acc, e) },
                 _ => infer_expr(p2, state, env, acc, e),
@@ -326,7 +327,7 @@ let infer_variant_call_expected
     if payload.len() != args.len() {
         fail_tc("variant expects a different number of arguments");
     };
-    let ar = infer_call_args(p2, fr.state, env, seeded, args, payload, 0, []);
+    let ar = infer_call_args(p2, fr.state, env, seeded, args, payload, 0, [], "");
     ir_leaf(
         subst_apply(ar.subst, ret),
         ar.subst,

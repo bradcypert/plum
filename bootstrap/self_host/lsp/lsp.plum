@@ -23,8 +23,8 @@
 // in-process check would take the server down with the first type error
 // a user typed — which is every keystroke of a half-written program.
 // The same reason `test` runs each test in its own process. The child
-// is this binary re-invoked as `check`, and its own diagnostic text,
-// already carrying `path:line:col`, is what becomes the diagnostic.
+// is this binary re-invoked in check-worker mode. Compiler diagnostics
+// arrive with source offsets. Older producers still use terminal text.
 //
 // That rule is not only about the CHECKER, which is what it took a
 // crash to notice. The PARSER aborts the same way, so anything in this
@@ -271,28 +271,34 @@ pub let capabilities (): JsonValue =
 // `-->` line and thrown away, so every diagnostic was attributed to
 // whatever document triggered the check -- harmless when that only
 // happened on save, actively misleading once it happens per keystroke.
-// `end_line`/`end_col` start out equal to `line`/`col`: the checker's
-// text reports one position and that is all it reports. `widen` fills
-// them in from the spans, and a diagnostic nobody widened is exactly
-// the zero-width point this published before.
 pub struct Diagnostic {
     pub path: String,
     pub line: Int,
     pub col: Int,
     pub end_line: Int,
     pub end_col: Int,
-    pub message: String
+    pub message: String,
+    pub code: String,
+    pub data: JsonValue
 }
 
-// The same diagnostic, ending somewhere else.
-pub let with_end (d: Diagnostic) (line: Int) (col: Int): Diagnostic =
+pub let diagnostic_point (path: String) (line: Int) (col: Int) (message: String): Diagnostic =
     Diagnostic {
-        path: d.path,
-        line: d.line,
-        col: d.col,
+        path: path,
+        line: line,
+        col: col,
         end_line: line,
         end_col: col,
-        message: d.message
+        message: message,
+        code: "",
+        data: JsonNull,
+    }
+
+pub let with_end (d: Diagnostic) (line: Int) (col: Int): Diagnostic =
+    Diagnostic {
+        end_line: line,
+        end_col: col,
+        ..d
     }
 
 // The checker's own output, parsed back. It looks like
@@ -313,44 +319,21 @@ pub let parse_diagnostic (output: String): Option[Diagnostic] = {
 }
 
 let find_arrow (lines: Array[String]) (message: String) (i: Int): Option[Diagnostic] =
-    if i >= lines.len() {
-        // A message with no `-->` still deserves to be reported; it just
-        // has nowhere better to point than the top of the file.
-        Some(Diagnostic {
-            path: "",
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 1,
-            message: message
-        })
-    } else {
+    if i >= lines.len() { Some(diagnostic_point("", 1, 1, message)) }
+    else {
         let t = String.trim_start(lines[i]);
         if t.starts_with("--> ") {
             let rest = String.slice(t, 4, t.len());
             let parts = rest.split(":");
             if parts.len() >= 3 {
-                Some(Diagnostic {
-                    // Everything before the final two colons. A path may
-                    // contain colons of its own, so this rejoins rather
-                    // than taking `parts[0]`.
-                    path: Array.join(Array.slice(parts, 0, parts.len() - 2), ":"),
-                    line: Result.unwrap_or(String.parse_int(parts[parts.len() - 2]), 1),
-                    col: Result.unwrap_or(String.parse_int(parts[parts.len() - 1]), 1),
-                    end_line: Result.unwrap_or(String.parse_int(parts[parts.len() - 2]), 1),
-                    end_col: Result.unwrap_or(String.parse_int(parts[parts.len() - 1]), 1),
-                    message: message,
-                })
-            } else {
-                Some(Diagnostic {
-                    path: "",
-                    line: 1,
-                    col: 1,
-                    end_line: 1,
-                    end_col: 1,
-                    message: message
-                })
-            }
+                // A path can contain colons, so rejoin all but the last two fields.
+                Some(diagnostic_point(
+                    Array.join(Array.slice(parts, 0, parts.len() - 2), ":"),
+                    Result.unwrap_or(String.parse_int(parts[parts.len() - 2]), 1),
+                    Result.unwrap_or(String.parse_int(parts[parts.len() - 1]), 1),
+                    message
+                ))
+            } else { Some(diagnostic_point("", 1, 1, message)) }
         } else { find_arrow(lines, message, i + 1) }
     }
 
@@ -407,8 +390,8 @@ pub let selection_range_json (chain: Array[Rng]) (i: Int): JsonValue =
 // cannot, which reproduces the old zero-width point exactly. A
 // diagnostic that underlines nothing is still better than one that
 // underlines the wrong thing.
-pub let diagnostic_json (d: Diagnostic): JsonValue =
-    JsonObject([
+pub let diagnostic_json (d: Diagnostic): JsonValue = {
+    let fields = [
         JsonEntry {
             key: "range",
             value: range_json(Rng {
@@ -421,7 +404,16 @@ pub let diagnostic_json (d: Diagnostic): JsonValue =
         JsonEntry { key: "severity", value: JsonNumber(1.0) },
         JsonEntry { key: "source", value: JsonString("plum") },
         JsonEntry { key: "message", value: JsonString(d.message) },
-    ])
+    ];
+    let coded = if d.code == "" { fields } else {
+        fields.push(JsonEntry { key: "code", value: JsonString(d.code) })
+    };
+    JsonObject(
+        if d.data == JsonNull { coded } else {
+            coded.push(JsonEntry { key: "data", value: d.data })
+        }
+    )
+}
 
 pub let publish_message (uri: String) (diagnostics: Array[JsonValue]): String =
     notification("textDocument/publishDiagnostics", JsonObject([

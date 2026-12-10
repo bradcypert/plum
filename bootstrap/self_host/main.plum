@@ -58,6 +58,7 @@ use lexer;
 use parser;
 use lsp;
 use typecheck;
+use diagnostic;
 use codegen;
 use shims;
 use highlight;
@@ -2257,13 +2258,43 @@ let run_process (program: String) (args: Array[String]): Result[Process.ProcessR
 // error a user typed. Re-invoking THIS executable is the same trick
 // `cmd_test` uses -- no path to look up, and no chance of running a
 // different build than this one.
-let lsp_check (dir: String): Option[lsp.Diagnostic] =
-    match lsp_run(["check", dir]) {
-        Err(_) => None,
-        Ok(r) => if r.exit_code == 0 { None } else {
-            lsp.parse_diagnostic(r.stdout.concat(r.stderr))
+let lsp_check (snapshot: LspSnapshot): Result[Option[lsp.Diagnostic], String] =
+    match lsp_run(["__check_diagnostics", snapshot.root]) {
+        Err(err) => Err(err),
+        Ok(r) => match diagnostic.read_report(r.stdout) {
+            Ok(reports) => if r.exit_code == 0 && Array.is_empty(reports) { Ok(None) }
+            else if r.exit_code == 1 && reports.len() == 1 {
+                Ok(Some(lsp_compiler_diagnostic(reports[0], snapshot)))
+            } else { Err("inconsistent check worker report") },
+            Err(err) => {
+                // Project loading and older producers can still exit with
+                // terminal text. A missing or corrupt report is unavailable.
+                let legacy = String.trim(r.stdout.concat(r.stderr));
+                if r.exit_code == 1 && legacy != "" && !legacy.starts_with("{") {
+                    match lsp.parse_diagnostic(legacy) {
+                        Some(d) => Ok(Some(lsp_locate_diagnostic(d, None, snapshot))),
+                        None => Err(err),
+                    }
+                } else { Err(err) }
+            },
         },
     }
+
+let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): lsp.Diagnostic = {
+    let point = match d.location {
+        Some(loc) => lsp.diagnostic_point(loc.path, 1, 1, d.message),
+        None => lsp.diagnostic_point("", 1, 1, d.message),
+    };
+    lsp_locate_diagnostic(
+        lsp.Diagnostic {
+            code: d.code,
+            data: d.data,
+            ..point
+        },
+        d.location,
+        snapshot
+    )
+}
 
 // A request gets the declared project and dependency roots with live source
 // buffers overlaid. Creation owns failure cleanup; callers own
@@ -2355,40 +2386,69 @@ let lsp_with_snapshot
 // Everything here degrades to the old zero-width point: a file that
 // does not parse has no spans, and an error with no construct around it
 // keeps the position it came with.
-let widen (d: lsp.Diagnostic) (snapshot: LspSnapshot): lsp.Diagnostic = {
-    let real = snapshot_restore(snapshot, d.path);
-    if real == "" { d }
+let widen (d: lsp.Diagnostic) (src: String) (real: String) (off: Int): lsp.Diagnostic = {
+    let chain = span_chain(lsp_spans(real, src), off, 0 - 1, []);
+    if Array.is_empty(chain) { d }
     else {
-        match snapshot_read(snapshot, d.path) {
-            Err(_) => d,
-            Ok(src) => {
-                let off = lexer.offset_of(src, d.line, d.col);
-                let chain = span_chain(lsp_spans(real, src), off, 0 - 1, []);
-                if Array.is_empty(chain) { d }
-                else {
-                    let e = lexer.line_col(src, chain[0].end);
-                    if e.line == d.line { lsp.with_end(d, e.line, e.col) }
-                    else { lsp.with_end(d, d.line, line_width(src, d.line) + 1) }
-                }
-            },
-        }
+        let e = lexer.line_col(src, chain[0].end);
+        if e.line == d.line { lsp.with_end(d, e.line, e.col) }
+        else { lsp.with_end(d, d.line, line_width(src, d.line) + 1) }
     }
 }
+
+let lsp_locate_diagnostic
+    (d: lsp.Diagnostic)
+    (location: Option[diagnostic.Location])
+    (snapshot: LspSnapshot): lsp.Diagnostic
+=
+    match snapshot_read(snapshot, d.path) {
+        Err(_) => d,
+        Ok(src) => {
+            let start = match location {
+                Some(loc) => loc.start,
+                None => lexer.offset_of(src, d.line, d.col),
+            };
+            let end = match location {
+                Some(loc) => loc.end,
+                None => None,
+            };
+            let last = match end {
+                Some(off) => off,
+                None => {
+                    let at = lexer.line_col(src, start);
+                    let scalar = lsp.Diagnostic {
+                        line: at.line,
+                        col: at.col,
+                        end_line: at.line,
+                        end_col: at.col,
+                        ..d
+                    };
+                    let range = widen(scalar, src, snapshot_restore(snapshot, d.path), start);
+                    lexer.offset_of(src, range.end_line, range.end_col)
+                },
+            };
+            let sl = lsp_source_position(src, start);
+            let el = lsp_source_position(src, last);
+            lsp.Diagnostic {
+                line: sl.line,
+                col: sl.col,
+                end_line: el.line,
+                end_col: el.col,
+                ..d
+            }
+        },
+    }
 
 // How many characters line `line` has, so a multi-line construct can be
 // underlined to the end of the line it starts on and no further.
 let line_width (src: String) (line: Int): Int = {
     let ls = String.lines(src);
-    if line - 1 >= ls.len() || line < 1 { 1 } else { ls[line - 1].len() }
+    if line - 1 >= ls.len() || line < 1 { 1 } else { String.char_len(ls[line - 1]) }
 }
 
 // Attribute the check to the original project, not its temporary root or
 // whichever open document happened to initiate this check.
-let lsp_publish (uri: String) (d0: Option[lsp.Diagnostic]) (snapshot: LspSnapshot): Unit = {
-    let d = match d0 {
-        Some(x) => Some(widen(x, snapshot)),
-        None => None
-    };
+let lsp_publish (uri: String) (d: Option[lsp.Diagnostic]) (snapshot: LspSnapshot): Unit = {
     let roots = Array.map(snapshot.roots, |root| root.original);
     let result = match d {
         None => LspDiagnostics {
@@ -2656,7 +2716,10 @@ let lsp_diagnose_document (uri: String): Unit = {
         // missing imports. Do not publish invented diagnostics from it.
         None => (),
         Some(snapshot) => {
-            lsp_publish(uri, lsp_check(snapshot.root), snapshot);
+            match lsp_check(snapshot) {
+                Ok(report) => lsp_publish(uri, report, snapshot),
+                Err(_) => (),
+            };
             let c = Os.remove_tree(snapshot.container);
             ()
         },
@@ -5663,6 +5726,11 @@ let mkdir_ok (name: String): Bool =
         Err(_) => false,
     }
 
+let check_project (path: String): Unit =
+    typecheck.check_program(
+        codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(path) })
+    )
+
 let main (): Unit = {
     buildcache.configure_profile(());
     let native_args = args();
@@ -5798,6 +5866,10 @@ let main (): Unit = {
         );
     } else if argv[0] == "new" {
         cmd_new(argv[1]);
+    } else if argv[0] == "__check_diagnostics" {
+        diagnostic.use_structured_output(());
+        check_project(argv[1]);
+        diagnostic.write_report([]);
     } else if argv[0] == "check" {
         // Handled before `read_file` below: the argument may be a
         // DIRECTORY, which `read_file` can't open at all.
@@ -5814,9 +5886,7 @@ let main (): Unit = {
         //
         // Reading the real thing costs ~20ms. The table cost four
         // wrong answers.
-        typecheck.check_program(
-            codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(argv[1]) })
-        );
+        check_project(argv[1]);
         println("ok");
     } else if argv[0] == "test" && Result.unwrap_or(Os.is_directory(argv[1]), false) {
         cmd_test(argv[1], build_options(argv, native_target()));
