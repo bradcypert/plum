@@ -4728,7 +4728,18 @@ let infer_fn_call_expected
             );
             let inst_ret = instantiate_template(sig.generics, fr.tys, function_return(p2, sig));
             let seeded = seed_expected_result(acc, inst_ret, expected);
-            let ar = infer_call_args(p2, fr.state, env, seeded, args, inst_params, 0, []);
+            let and_then = sig.name == "Result.and_then" && sig.module == parser.PRELUDE_MODULE();
+            let ar = infer_call_args_for(
+                p2,
+                fr.state,
+                env,
+                seeded,
+                args,
+                inst_params,
+                0,
+                [],
+                and_then
+            );
             ir_leaf(
                 subst_apply(ar.subst, inst_ret),
                 ar.subst,
@@ -4754,6 +4765,19 @@ let infer_call_args
     (param_tys: Array[ITy])
     (i: Int)
     (texprs: Array[TExpr]): CallArgsResult
+=
+    infer_call_args_for(p2, state, env, acc, args, param_tys, i, texprs, false)
+
+let infer_call_args_for
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (args: Array[parser.PExpr])
+    (param_tys: Array[ITy])
+    (i: Int)
+    (texprs: Array[TExpr])
+    (and_then: Bool): CallArgsResult
 =
     if i >= args.len() || i >= param_tys.len() {
         CallArgsResult {
@@ -4786,15 +4810,47 @@ let infer_call_args
             want => infer_expected(p2, state, env, acc, args[i], want),
         };
         let r = seeded;
-        let s2 = match unify(subst_apply(r.subst, r.ty), subst_apply(r.subst, param_tys[i])) {
+        let actual = subst_apply(r.subst, r.ty);
+        let s2 = match unify(actual, subst_apply(r.subst, param_tys[i])) {
             Ok(s) => subst_compose(s, r.subst),
             Err(e) => {
-                fail_tc("argument ${i}: ${e}");
+                let bad_return = if and_then && i == 1 { non_result_callback_return(actual) }
+                else { None };
+                match bad_return {
+                    Some(ret) => {
+                        match args[i] {
+                            EIdent(_, offset) => set_stmt_pos(offset),
+                            EField(_, _, offset) => set_stmt_pos(offset),
+                            _ => (),
+                        };
+                        fail_tc(
+                            "`Result.and_then` expects a callback that returns a `Result`, but this callback returns `${render_ty(ret)}`"
+                        )
+                    },
+                    None => fail_tc("argument ${i}: ${e}"),
+                };
                 r.subst
             },
         };
-        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
+        infer_call_args_for(
+            p2,
+            r.state,
+            env,
+            s2,
+            args,
+            param_tys,
+            i + 1,
+            texprs.push(r.texpr),
+            and_then
+        )
     }
+
+let non_result_callback_return (ty: ITy): Option[ITy] = match ty {
+    ITFunction(_, ITEnum(name, _)) if name == parser.qualify_type(parser.PRELUDE_MODULE(), "Result") => None,
+    ITFunction(_, ITVar(_)) => None,
+    ITFunction(_, ret) => Some(ret),
+    _ => None,
+}
 
 // --- Builtin methods, as DATA ---
 //

@@ -98,6 +98,29 @@ def check(compiler):
             client.notify("didChange", path, fixed)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == [], client.notifications[-1]
+
+            broken = ("let parse (text: String): Array[String] = String.lines(text)\n"
+                      "let demo (input: Result[String, String]): Result[Array[String], String] =\n"
+                      "    input |> Result.and_then(_, parse)\n")
+            client.notify("didChange", path, broken)
+            client.request("textDocument/formatting")
+            report = client.notifications[-1]["params"]
+            assert report["uri"] == uri(path), report
+            [diagnostic] = report["diagnostics"]
+            assert diagnostic["range"] == {
+                "start": {"line": 2, "character": 32},
+                "end": {"line": 2, "character": 37},
+            }, diagnostic
+            assert diagnostic["message"] == (
+                "`Result.and_then` expects a callback that returns a `Result`, "
+                "but this callback returns `Array[String]`"
+            ), diagnostic
+
+            fixed = broken.replace("Result.and_then", "Result.map")
+            client.notify("didChange", path, fixed)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == [], client.notifications[-1]
+
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)
