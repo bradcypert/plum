@@ -1045,7 +1045,7 @@ let scan_trivia
 // Every token's source spelling, one per line, with trivia excluded.
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
-let append_spelling (out: String) (bytes: Bytes) (from: Int) (to: Int): String =
+let append_byte_range (out: String) (bytes: Bytes) (from: Int) (to: Int): String =
     str_of_bytes_raw(Bytes.concat(out.as_bytes(), Bytes.slice(bytes, from, to)))
 
 pub let token_texts_at (source: String) (path: String): String = {
@@ -1081,7 +1081,7 @@ let spelling_append
     (start: Int)
     (end: Int): String
 =
-    if byte_start >= 0 { append_spelling(out, bytes, byte_start + start, byte_start + end) }
+    if byte_start >= 0 { append_byte_range(out, bytes, byte_start + start, byte_start + end) }
     else { out.concat(slice_chars(chars, start, end)) }
 
 struct SpellingPrefix {
@@ -1474,23 +1474,41 @@ let spaces (n: Int): String = if n <= 0 { "" } else { spaces(n - 1).concat(" ") 
 
 // --- Rendering (must match `plum_syntax::render::render_tokens`) ---
 
-let escape_str_chars (chars: Array[String]) (i: Int) (acc: String): String =
-    if i >= chars.len() { acc }
-    else if chars[i] == "\n" { escape_str_chars(chars, i + 1, acc.concat("\\n")) }
-    else if chars[i] == "\t" { escape_str_chars(chars, i + 1, acc.concat("\\t")) }
-    else if chars[i] == "\r" { escape_str_chars(chars, i + 1, acc.concat("\\r")) }
-    else if chars[i] == "\\" { escape_str_chars(chars, i + 1, acc.concat("\\\\")) }
-    else if chars[i] == "\"" { escape_str_chars(chars, i + 1, acc.concat("\\\"")) }
-    else { escape_str_chars(chars, i + 1, acc.concat(chars[i])) }
+// An escape applies only to a one-byte source unit. Preserve a matching
+// byte verbatim when raw continuation bytes belong to the same unit.
+let quote_run_end (bytes: Bytes) (size: Int) (at: Int): Int =
+    if at >= size { at }
+    else {
+        let byte = bytes_at_raw(bytes, at);
+        let next = at + 1;
+        if (byte == 9 || byte == 10 || byte == 13 || byte == 34 || byte == 92)
+            && unit_end(bytes, size, next) == next { at }
+        else { quote_run_end(bytes, size, next) }
+    }
 
-// Mirrors Rust's `format!("{s:?}")` for the simple ASCII strings this
-// corpus's fixtures actually contain (`\n`/`\t`/`\r`/`\\`/`"` escapes)
-// — NOT a general Rust-`Debug`-compatible string escaper (no `\u{...}`
-// handling for arbitrary control/non-ASCII characters). A real gap if
-// Stage 2 ever needs one, not a silent one: an un-escaped character
-// would show up directly in the output, visibly wrong against the
-// golden, not swallowed.
-let quote (s: String): String = "\"".concat(escape_str_chars(chars_of(s), 0, "")).concat("\"")
+let quote_escape (byte: Int): String = match byte {
+    9 => "\\t",
+    10 => "\\n",
+    13 => "\\r",
+    34 => "\\\"",
+    _ => "\\\\",
+}
+
+let append_quoted_runs (bytes: Bytes) (size: Int) (start: Int) (out: String): String = {
+    let end = quote_run_end(bytes, size, start);
+    let joined = append_byte_range(out, bytes, start, end);
+    if end == size { joined.concat("\"") }
+    else {
+        let escaped = quote_escape(bytes_at_raw(bytes, end));
+        append_quoted_runs(bytes, size, end + 1, joined.concat(escaped))
+    }
+}
+
+// Keep the token dump's five ASCII escapes and copy all other bytes.
+let quote (s: String): String = {
+    let bytes = s.as_bytes();
+    append_quoted_runs(bytes, bytes.len(), 0, "\"")
+}
 
 let render_interp_piece (p: InterpPiece): String = match p {
     PieceLiteral(s) => "Literal(${quote(s)})",
@@ -1607,6 +1625,38 @@ pub let test_render_tokens_skips_eof_and_preserves_separators (): Unit = {
         render_tokens([TokInterpStr([PieceLiteral(""), PieceExpr("one", 2), PieceLiteral("!")])]),
         "InterpStr(Literal(\"\") Expr(\"one\") Literal(\"!\"))"
     );
+}
+
+pub let test_token_quotes_preserve_raw_source_units (): Unit = {
+    let raw = str_of_bytes_raw(
+        Bytes.from_array([10, 128, 9, 129, 13, 130, 92, 131, 34, 132, 0, 10, 9, 13, 92, 34])
+    );
+    assert_eq(quote(raw).as_bytes().to_array(), [
+        34,
+        10,
+        128,
+        9,
+        129,
+        13,
+        130,
+        92,
+        131,
+        34,
+        132,
+        0,
+        92,
+        110,
+        92,
+        116,
+        92,
+        114,
+        92,
+        92,
+        92,
+        34,
+        34
+    ]);
+    assert_eq(quote("λ🙂"), "\"λ🙂\"");
 }
 
 pub let test_ascii_identifier_classification (): Unit = {
