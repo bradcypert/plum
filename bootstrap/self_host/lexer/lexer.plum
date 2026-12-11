@@ -42,6 +42,8 @@
 // be added later if/when Stage 2 (the parser) turns out to need them
 // for its own error messages.
 
+use diagnostic;
+
 pub enum Token {
     TokIdent(String),
     TokInt(String),
@@ -183,7 +185,21 @@ struct LexContext {
 }
 
 let fail_lex (ctx: LexContext) (offset: Int) (msg: String): Unit =
-    panic_raw(render_at(ctx.source, ctx.path, ctx.base + offset, msg))
+    fail_lex_at(ctx, offset, None, msg)
+
+let fail_lex_at (ctx: LexContext) (offset: Int) (width: Option[Int]) (msg: String): Unit = {
+    let start = ctx.base + offset;
+    fail_source(
+        ctx.source,
+        diagnostic.Location {
+            path: ctx.path,
+            start: start,
+            end: Option.map(width, |length| start + length),
+        },
+        "LEX_ERROR",
+        msg
+    )
+}
 
 // --- Numbers ---
 
@@ -644,7 +660,7 @@ let unexpected_char (ctx: LexContext) (pos: Int) (c: String): Token = {
     // Codes also make invisible Unicode characters unambiguous without
     // requiring a Unicode printability table in the compiler.
     let shown = if n >= 32 && n <= 126 { "`${c}`" } else { "U+".concat(code_hex(n, 4)) };
-    fail_lex(ctx, pos, "unexpected character ".concat(shown));
+    fail_lex_at(ctx, pos, Some(1), "unexpected character ".concat(shown));
     TokEof
 }
 
@@ -1442,6 +1458,22 @@ let line_end_at (bytes: Bytes) (size: Int) (at: Int): Int =
         if byte_newline_width(bytes, size, at, next) > 0 { at }
         else { line_end_at(bytes, size, next) }
     }
+
+pub let fail_source
+    (source: String)
+    (loc: diagnostic.Location)
+    (code: String)
+    (message: String): Unit
+=
+    diagnostic.fail(
+        diagnostic.Diagnostic {
+            code: code,
+            message: message,
+            location: if loc.path == "" { None } else { Some(loc) },
+            data: JsonNull,
+        },
+        |_unit| render_at(source, loc.path, loc.start, message)
+    )
 
 // The `--> file:line:col` + source line + caret block every real
 // compiler error carries, and which no self-hosted diagnostic has ever

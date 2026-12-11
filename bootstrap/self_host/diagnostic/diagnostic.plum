@@ -1,0 +1,115 @@
+use Encoding;
+use Json;
+use Os;
+use treefs;
+
+// Half-open Unicode scalar offsets into the source the compiler checked.
+// A missing end means the producer only knows a starting position.
+pub struct Location {
+    pub path: String,
+    pub start: Int,
+    pub end: Option[Int]
+}
+
+pub struct Diagnostic {
+    pub code: String,
+    pub message: String,
+    pub location: Option[Location],
+    pub data: JsonValue
+}
+
+let STRUCTURED: Ref[Bool] = ref(false)
+
+// A private worker status separates structured errors from legacy panics.
+pub let reported_error_status (): Int = 2
+
+pub let use_structured_output (): Unit = STRUCTURED.set(true)
+
+pub let fail (diagnostic: Diagnostic) (terminal: (Unit) -> String): Unit =
+    if STRUCTURED.get() {
+        write_report([diagnostic]);
+        Os.exit_with(reported_error_status(()))
+    } else { panic_raw(terminal(())) }
+
+pub let write_report (diagnostics: Array[Diagnostic]): Unit = {
+    let report = JsonObject([
+        JsonEntry { key: "schema", value: JsonNumber(1.0) },
+        JsonEntry { key: "diagnostics", value: JsonArray(Array.map(diagnostics, encode)) },
+    ]);
+    match json_stringify(report) {
+        Ok(text) => println(text),
+        Err(err) => panic_raw("diagnostic serialization failed: ${err}"),
+    }
+}
+
+let encode (d: Diagnostic): JsonValue = JsonObject([
+    JsonEntry { key: "code", value: JsonString(d.code) },
+    JsonEntry { key: "message", value: JsonString(d.message) },
+    JsonEntry {
+        key: "location",
+        value: match d.location {
+            None => JsonNull,
+            Some(loc) => JsonObject([
+                // Paths may contain native filename bytes that cannot be encoded as JSON text.
+                JsonEntry {
+                    key: "pathHex",
+                    value: JsonString(Encoding.hex_encode(loc.path.as_bytes()))
+                },
+                JsonEntry { key: "start", value: JsonNumber(loc.start.to_float()) },
+                JsonEntry {
+                    key: "end",
+                    value: match loc.end {
+                        None => JsonNull,
+                        Some(end) => JsonNumber(end.to_float()),
+                    }
+                },
+            ]),
+        }
+    },
+    JsonEntry { key: "data", value: d.data },
+])
+
+pub let read_report (text: String): Result[Array[Diagnostic], String] = {
+    let report = Json.and_then(Json.field("schema", Json.int(())), |schema| {
+        if schema == 1 { Json.field("diagnostics", Json.list(diagnostic_decoder(()))) }
+        else { Json.fail("unsupported diagnostic schema") }
+    });
+    Json.decode_string(report, text)
+}
+
+let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map4(
+    Json.field("code", Json.string(())),
+    Json.field("message", Json.string(())),
+    Json.field("location", Json.nullable(location_decoder(()))),
+    Json.field("data", Json.value(())),
+    |code, message, location, data| Diagnostic {
+        code: code,
+        message: message,
+        location: location,
+        data: data
+    }
+)
+
+let location_decoder (): Json.Decoder[Location] = {
+    let raw = Json.map3(
+        Json.field("pathHex", Json.string(())),
+        Json.field("start", Json.int(())),
+        Json.field("end", Json.nullable(Json.int(()))),
+        |path, start, end| (path, start, end)
+    );
+    Json.and_then(raw, |parts| {
+        let (path, start, end) = parts;
+        if path == "" || start < 0 || Option.unwrap_or(end, start) < start {
+            Json.fail("invalid diagnostic location")
+        } else {
+            match Encoding.hex_decode(path) {
+                Ok(bytes) => Json.succeed(Location {
+                    path: treefs.native_text(bytes),
+                    start: start,
+                    end: end
+                }),
+                Err(err) => Json.fail(err),
+            }
+        }
+    })
+}

@@ -30,6 +30,7 @@
 use Os;
 use parser;
 use lexer;
+use diagnostic;
 
 // --- Where a type error happened ---
 //
@@ -4156,7 +4157,7 @@ let infer_partial_closure_call
     let supplied = Array.slice(ptys, 0, args.len());
     let residual = Array.slice(ptys, args.len(), ptys.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, ret), expected);
-    let ar = infer_call_args(p2, state, env, seeded, args, supplied, 0, []);
+    let ar = infer_call_args(p2, state, env, seeded, args, supplied, 0, [], "");
     let names = partial_param_names(residual.len(), 0, []);
     let res_tys = Array.map(residual, |t| subst_apply(ar.subst, t));
     let ret_ty = subst_apply(ar.subst, ret);
@@ -4246,7 +4247,8 @@ let infer_closure_call_exact
         args,
         Array.map(fr.tys, |t| subst_apply(seeded, t)),
         0,
-        []
+        [],
+        ""
     );
     ir_leaf(
         subst_apply(ar.subst, retf.ty),
@@ -4546,7 +4548,7 @@ let infer_partial_call_expected
     let supplied = Array.slice(inst_params, 0, args.len());
     let residual = Array.slice(inst_params, args.len(), inst_params.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, inst_ret), expected);
-    let ar = infer_call_args(p2, fr.state, env, seeded, args, supplied, 0, []);
+    let ar = infer_call_args(p2, fr.state, env, seeded, args, supplied, 0, [], sig.name);
     let names = partial_param_names(residual.len(), 0, []);
     let res_tys = Array.map(residual, |t| subst_apply(ar.subst, t));
     let ret_ty = subst_apply(ar.subst, inst_ret);
@@ -4694,7 +4696,7 @@ let infer_fn_call_expected
         if !UNSAFE.get() {
             fail_tc("calling extern function '${sig.name}' requires an 'unsafe' block")
         };
-        let ar = infer_call_args(p2, state, env, acc, args, sig.params, 0, []);
+        let ar = infer_call_args(p2, state, env, acc, args, sig.params, 0, [], sig.name);
         ir_leaf(function_return(p2, sig), ar.subst, ar.state, TExternCall(sig.name, ar.texprs))
     } else if Array.is_empty(args) && sig.params.len() == 1 && is_unit_ty(sig.params[0]) {
         // `f()` where `f` was declared `let f (): T`. That declaration
@@ -4728,7 +4730,7 @@ let infer_fn_call_expected
             );
             let inst_ret = instantiate_template(sig.generics, fr.tys, function_return(p2, sig));
             let seeded = seed_expected_result(acc, inst_ret, expected);
-            let ar = infer_call_args(p2, fr.state, env, seeded, args, inst_params, 0, []);
+            let ar = infer_call_args(p2, fr.state, env, seeded, args, inst_params, 0, [], sig.name);
             ir_leaf(
                 subst_apply(ar.subst, inst_ret),
                 ar.subst,
@@ -4753,7 +4755,8 @@ let infer_call_args
     (args: Array[parser.PExpr])
     (param_tys: Array[ITy])
     (i: Int)
-    (texprs: Array[TExpr]): CallArgsResult
+    (texprs: Array[TExpr])
+    (callee: String): CallArgsResult
 =
     if i >= args.len() || i >= param_tys.len() {
         CallArgsResult {
@@ -4786,15 +4789,68 @@ let infer_call_args
             want => infer_expected(p2, state, env, acc, args[i], want),
         };
         let r = seeded;
-        let s2 = match unify(subst_apply(r.subst, r.ty), subst_apply(r.subst, param_tys[i])) {
+        let actual = subst_apply(r.subst, r.ty);
+        let expected = subst_apply(r.subst, param_tys[i]);
+        let s2 = match unify(actual, expected) {
             Ok(s) => subst_compose(s, r.subst),
             Err(e) => {
-                fail_tc("argument ${i}: ${e}");
+                match callback_return_mismatch(actual, expected) {
+                    Some(returns) => fail_callback_return(args[i], callee, i, returns),
+                    None => fail_tc("argument ${i}: ${e}"),
+                };
                 r.subst
             },
         };
-        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
+        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr), callee)
     }
+
+let fail_callback_return
+    (arg: parser.PExpr)
+    (callee: String)
+    (index: Int)
+    (returns: CallbackReturnTypes): Unit
+= {
+    let actual = callback_type_name(render_ty(returns.actual));
+    let expected = callback_type_name(render_ty(returns.expected));
+    let want = match returns.expected {
+        ITEnum(name, _) if !same_enum_type(returns.actual, name) => "a `${callback_type_name(name)}`",
+        _ => "`${expected}`",
+    };
+    let requirement = if callee == "" { "Expected" } else { "`${callee}` expects" };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "CALLBACK_RETURN_TYPE_MISMATCH",
+        message: "${requirement} a callback that returns ${want}, but this callback returns `${actual}`",
+        location: argument_location(arg),
+        data: JsonObject([
+            JsonEntry { key: "argument", value: JsonNumber((index + 1).to_float()) },
+            JsonEntry { key: "expected", value: JsonString(expected) },
+            JsonEntry { key: "actual", value: JsonString(actual) },
+        ]),
+    })
+}
+
+let callback_type_name (name: String): String =
+    String.replace(name, "${parser.PRELUDE_MODULE()}.", "")
+
+let same_enum_type (ty: ITy) (name: String): Bool = match ty {
+    ITEnum(actual, _) => actual == name,
+    _ => false,
+}
+
+let argument_location (arg: parser.PExpr): Option[diagnostic.Location] = {
+    let token = match arg {
+        EIdent(name, offset) => Some((name, offset)),
+        EField(_, name, offset) => Some((name, offset)),
+        _ => None,
+    };
+    match token {
+        Some((name, offset)) if offset >= 0 => type_error_location(
+            offset,
+            Some(offset + String.char_len(name))
+        ),
+        _ => type_error_location(current_err_offset(()), None),
+    }
+}
 
 // --- Builtin methods, as DATA ---
 //

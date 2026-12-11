@@ -36,6 +36,7 @@
 use Os;
 use Path;
 use lexer;
+use diagnostic;
 use buildcache;
 use compiler_metadata;
 
@@ -393,7 +394,16 @@ pub let display_type_name (qname: String): String = {
 // --- lexer.Token-stream helpers (the `(tokens, pos) -> (value, next_pos)`
 // idiom this whole self-hosting effort has used since the lexer) ---
 
-let fail (msg: String): Unit = panic_raw(msg)
+let fail (msg: String): Unit =
+    diagnostic.fail(
+        diagnostic.Diagnostic {
+            code: "PARSE_ERROR",
+            message: msg,
+            location: None,
+            data: JsonNull,
+        },
+        |_unit| msg
+    )
 
 // --- Source context, for locating a parse error ---
 //
@@ -569,8 +579,21 @@ pub let current_path (unit: Unit): String = CTX.get().path
 
 let fail_at (pos: Int) (msg: String): Unit = {
     let ctx = CTX.get();
-    if ctx.source == "" || pos >= ctx.starts.len() { panic_raw(msg) }
-    else { panic_raw(lexer.render_at(ctx.source, ctx.path, ctx.starts[pos], msg)) }
+    if ctx.source == "" || pos < 0 || pos >= ctx.starts.len() { fail(msg) }
+    else {
+        let start = ctx.starts[pos];
+        let end = end_offset_at(pos);
+        lexer.fail_source(
+            ctx.source,
+            diagnostic.Location {
+                path: ctx.path,
+                start: start,
+                end: if end >= start { Some(end) } else { None },
+            },
+            "PARSE_ERROR",
+            msg
+        )
+    }
 }
 
 let check (tokens: Array[lexer.Token]) (pos: Int) (expected: lexer.Token): Bool =

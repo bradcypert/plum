@@ -318,16 +318,34 @@ let unify_pairwise
         }
     }
 
-let unify_fn_types (p1: Array[ITy]) (r1: ITy) (p2: Array[ITy]) (r2: ITy): Result[Subst, String] =
+let unify_fn_parameters (p1: Array[ITy]) (p2: Array[ITy]): Result[Subst, String] =
     if p1.len() != p2.len() { Err("function arity mismatch") }
-    else {
-        match unify_pairwise(p1, p2, 0, subst_empty(())) {
+    else { unify_pairwise(p1, p2, 0, subst_empty(())) }
+
+let unify_fn_types (p1: Array[ITy]) (r1: ITy) (p2: Array[ITy]) (r2: ITy): Result[Subst, String] =
+    match unify_fn_parameters(p1, p2) {
+        Err(e) => Err(e),
+        Ok(acc) => match unify(subst_apply(acc, r1), subst_apply(acc, r2)) {
             Err(e) => Err(e),
-            Ok(acc) => match unify(subst_apply(acc, r1), subst_apply(acc, r2)) {
-                Err(e) => Err(e),
-                Ok(step) => Ok(subst_compose(step, acc)),
+            Ok(step) => Ok(subst_compose(step, acc)),
+        },
+    }
+
+struct CallbackReturnTypes { actual: ITy, expected: ITy }
+
+// Called after unification fails. If the function parameters unify, the
+// failure was in the return types with those parameter substitutions applied.
+let callback_return_mismatch (actual: ITy) (expected: ITy): Option[CallbackReturnTypes] =
+    match (actual, expected) {
+        (ITFunction(actual_params, actual_ret), ITFunction(expected_params, expected_ret)) =>
+            match unify_fn_parameters(actual_params, expected_params) {
+                Err(_) => None,
+                Ok(acc) => Some(CallbackReturnTypes {
+                    actual: subst_apply(acc, actual_ret),
+                    expected: subst_apply(acc, expected_ret),
+                }),
             },
-        }
+        _ => None,
     }
 
 let type_mismatch (a: ITy) (b: ITy): Result[Subst, String] =
