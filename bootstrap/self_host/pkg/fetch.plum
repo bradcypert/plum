@@ -2,6 +2,7 @@ use treefs;
 use Encoding;
 use Crypto;
 use Process;
+use diagnostic;
 
 // Fetching a git dependency into the global cache.
 //
@@ -548,13 +549,13 @@ pub let fetch_dep (d: Dep): String = {
 
 // The same check `fetch_dep` runs, for a cache entry that is already
 // there. `plum build` calls this on every git dependency.
-pub let verify_cached (d: Dep) (dir: String): Unit = verify(d, dir)
-
-let verify (d: Dep) (dir: String): Unit =
+pub let verify_cached (d: Dep) (dir: String) (manifest: String): Unit =
     match verify_result(d, dir) {
         Ok(_) => (),
-        Err(e) => panic_raw(e)
+        Err(e) => diagnostic.fail_load("INVALID_DEPENDENCY", manifest, e),
     }
+
+let verify (d: Dep) (dir: String): Unit = verify_cached(d, dir, "")
 
 let verify_result (d: Dep) (dir: String): Result[Unit, String] =
     if String.is_empty(d.sha256) { validate_package(dir) }

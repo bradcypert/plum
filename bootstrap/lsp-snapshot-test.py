@@ -481,7 +481,111 @@ def check_diagnostics(compiler):
     print("lsp diagnostic ownership: ok")
 
 
+def check_project_loading(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-lsp-project-load-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path, manifest = project / "main.plum", project / "plum.pkg"
+        source = "let main (): Unit = ()\n"
+        valid = 'Package { name: "app" }'
+        path.write_text(source)
+        manifest.write_text('Package { name: 12 }')
+        client = Client(compiler, scratch)
+        visible = {}
+
+        def drain():
+            client.request("textDocument/formatting")
+            for message in client.notifications:
+                if message["method"] == "textDocument/publishDiagnostics":
+                    params = message["params"]
+                    visible[params["uri"]] = params["diagnostics"]
+            client.notifications.clear()
+
+        def diagnostic(code, text):
+            [item] = visible.get(uri(manifest), [])
+            assert item.get("code") == code and text in item["message"], item
+            assert not visible.get(uri(path)), visible
+            return item
+
+        try:
+            client.request("initialize")
+            client.notify("didOpen", path, source)
+            drain()
+            diagnostic("INVALID_MANIFEST", "string")
+
+            manifest.write_text('Package {')
+            client.notify("didSave", path)
+            drain()
+            item = diagnostic("PARSE_ERROR", "expected")
+            assert item["range"]["start"] == {"line": 0, "character": len("Package {")}, item
+
+            duplicate = ('Package { name: "app", deps: [Dep { name: "long_name", path: "." }, '
+                         'Dep { name: "long_name", path: "." }] }')
+            manifest.write_text(duplicate)
+            client.notify("didSave", path)
+            drain()
+            item = diagnostic("INVALID_MANIFEST", "duplicate dependency name")
+            col = duplicate.rindex("name:")
+            assert item["range"] == {
+                "start": {"line": 0, "character": col},
+                "end": {"line": 0, "character": col + len("name")},
+            }, item
+
+            missing = 'Package { name: "app", deps: [Dep { name: "lib", path: "../missing" }] }'
+            manifest.write_text(missing)
+            client.notify("didSave", path)
+            drain()
+            missing_report = diagnostic("MISSING_DEPENDENCY", "lib")
+            # Snapshot and direct checks report the same expected configuration failure.
+            args = ["__check_diagnostics", native_path(path)]
+            body = json.dumps([arg.encode().hex() for arg in args]).encode()
+            wire = b"Content-Length: %d\r\n\r\n" % len(body) + body
+            result = subprocess.run([compiler, "__lsp_command"], input=wire, capture_output=True, timeout=60)
+            assert result.returncode == 2, result
+            [reported] = json.loads(result.stdout)["diagnostics"]
+            assert reported["code"] == missing_report["code"], reported
+
+            manifest.write_text(valid)
+            # An unsaved manifest makes the snapshot unavailable. Keep the
+            # previous result until a valid check can replace it.
+            client.notify("didOpen", manifest, valid + "\n")
+            drain()
+            assert visible[uri(manifest)] == [missing_report], visible
+            client.send("textDocument/didSave", {"textDocument": {"uri": uri(manifest)}, "text": valid})
+            drain()
+            assert visible[uri(manifest)] == [], visible
+
+            client.notify("didClose", manifest)
+            dependency = root / "lib"
+            dependency.mkdir()
+            dep_manifest = dependency / "plum.pkg"
+            dep_manifest.write_text('Package { name: 12 }')
+            manifest.write_text(missing.replace("../missing", "../lib"))
+            client.notify("didSave", path)
+            drain()
+            [dep_error] = visible[uri(dep_manifest)]
+            assert dep_error["code"] == "INVALID_MANIFEST", dep_error
+            dep_manifest.write_text('Package { name: "lib" }')
+            client.notify("didSave", path)
+            drain()
+            assert visible[uri(dep_manifest)] == [], visible
+
+            client.notify("didClose", path)
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+    print("lsp project loading diagnostics: ok")
+
+
 if __name__ == "__main__":
     check(sys.argv[1])
     check_roots(sys.argv[1])
     check_diagnostics(sys.argv[1])
+    check_project_loading(sys.argv[1])
