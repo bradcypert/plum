@@ -4,6 +4,7 @@ use Process;
 use treefs;
 use pkg;
 use lsp;
+use diagnostic;
 
 // Snapshot preparation is a child-process operation. Parsing a malformed
 // manifest or refusing a filesystem entry must not abort the LSP server.
@@ -21,6 +22,12 @@ struct LspSnapshot {
     target: String,
     roots: Array[LspRootMap],
     paths: Array[LspPathMap]
+}
+
+enum SnapshotOutcome {
+    SnapshotReady(LspSnapshot),
+    ProjectLoadFailed(String, diagnostic.Diagnostic),
+    SnapshotUnavailable,
 }
 
 struct SnapshotRoot {
@@ -163,34 +170,46 @@ let snapshot_overlay (roots: Array[SnapshotRoot]) (buffers: Array[SnapshotBuffer
         if index >= 0 {
             let root = roots[index];
             let relative = Option.unwrap_or(source_relative_option(root.original, buffer.path), "");
-            if relative == "plum.pkg" {
-                panic_raw("save manifest edits before requesting source analysis")
-            };
-            let reject = root.manifest.symlinks == "reject";
-            let digest = snapshot_digest(buffer.text);
-            let original_id = snapshot_identity(root.source, relative, reject);
-            if original_id != "" {
-                let previous = snapshot_record(originals, original_id, digest, buffer.path);
-                ()
-            };
-            let expected = snapshot_identity(root.destination, relative, reject);
-            let already = match treefs.recalled(copies, expected) {
-                None => false,
-                Some(previous) => {
-                    if !previous.starts_with(digest.concat("\n")) {
-                        panic_raw("conflicting editor buffers for ${buffer.path}")
+            if relative == pkg.manifest_name(()) {
+                match snapshot_held_text(root.source, relative, false) {
+                    Ok(saved) if saved == buffer.text => (),
+                    _ => panic_raw("save manifest edits before requesting source analysis"),
+                }
+            } else {
+                let reject = root.manifest.symlinks == "reject";
+                let digest = snapshot_digest(buffer.text);
+                let original_id = snapshot_identity(root.source, relative, reject);
+                if original_id != "" {
+                    let previous = snapshot_record(originals, original_id, digest, buffer.path);
+                    ()
+                };
+                let expected = snapshot_identity(root.destination, relative, reject);
+                let already = match treefs.recalled(copies, expected) {
+                    None => false,
+                    Some(previous) => {
+                        if !previous.starts_with(digest.concat("\n")) {
+                            panic_raw("conflicting editor buffers for ${buffer.path}")
+                        };
+                        true
+                    },
+                };
+                if !already {
+                    snapshot_require(
+                        treefs.write_text(
+                            root.destination,
+                            relative,
+                            reject,
+                            expected,
+                            buffer.text
+                        )
+                    );
+                    let created = snapshot_identity(root.destination, relative, reject);
+                    if created == "" {
+                        panic_raw("cannot identify overlaid source ${buffer.path}")
                     };
-                    true
-                },
-            };
-            if !already {
-                snapshot_require(
-                    treefs.write_text(root.destination, relative, reject, expected, buffer.text)
-                );
-                let created = snapshot_identity(root.destination, relative, reject);
-                if created == "" { panic_raw("cannot identify overlaid source ${buffer.path}") };
-                let previous = snapshot_record(copies, created, digest, buffer.path);
-                ()
+                    let previous = snapshot_record(copies, created, digest, buffer.path);
+                    ()
+                };
             };
         };
     }
@@ -273,7 +292,11 @@ let lsp_snapshot_worker (unit: Unit): Unit = {
     let container = source_absolute(lsp.uri_to_path(lsp.json_field_str(request, "container")));
     let buffers = snapshot_buffers(Option.unwrap_or(lsp.json_field(request, "buffers"), JsonNull));
     let original = source_absolute(source_declared_root(Path.dirname(path)));
+    // Dependency resolution reads the original manifests. Later failures
+    // in cloning or overlaying the project indicate an unavailable snapshot.
+    diagnostic.use_structured_output(Some(original));
     let deps = project_deps(original);
+    diagnostic.use_terminal_output(());
     let root = Path.join(container, "project");
     let mut roots = [snapshot_clone(original, root)];
     let mut rebound: Array[pkg.Dep] = [];
@@ -281,7 +304,7 @@ let lsp_snapshot_worker (unit: Unit): Unit = {
     for i in 0..deps.len() {
         let copied = Path.join(Path.join(container, "deps"), i.to_string());
         let cloned = snapshot_clone(source_absolute(deps[i].path), copied);
-        if deps[i].git != "" { pkg.verify_cached(deps[i], copied) };
+        if deps[i].git != "" { pkg.verify_cached(deps[i], copied, "") };
         roots = roots.push(cloned);
         rebound = rebound.push(pkg.Dep {
             name: deps[i].name,
@@ -334,7 +357,8 @@ let lsp_snapshot_worker (unit: Unit): Unit = {
         relative,
         selected.manifest.symlinks == "reject"
     );
-    let target = snapshot_logical(inputs.files, requested_id);
+    let target = if relative == pkg.manifest_name(()) { Path.join(root, relative) }
+    else { snapshot_logical(inputs.files, requested_id) };
     if target == "" {
         let sample = Array.slice(
             inputs.files,

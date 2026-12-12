@@ -24,7 +24,7 @@
 // a user typed — which is every keystroke of a half-written program.
 // The same reason `test` runs each test in its own process. The child
 // is this binary re-invoked in check-worker mode. Compiler diagnostics
-// arrive with source offsets. Older producers still use terminal text.
+// arrive with source offsets from the check and snapshot workers.
 //
 // That rule is not only about the CHECKER, which is what it took a
 // crash to notice. The PARSER aborts the same way, so anything in this
@@ -300,46 +300,6 @@ pub let with_end (d: Diagnostic) (line: Int) (col: Int): Diagnostic =
         end_col: col,
         ..d
     }
-
-// The checker's own output, parsed back. It looks like
-//
-//     error: <message>
-//       --> <path>:<line>:<col>
-//
-// which this reads rather than duplicating the checker's knowledge of
-// what an error is. Coupled to that format on purpose: one renderer,
-// one parser, and `lexer.render_at` is where the format lives.
-pub let parse_diagnostic (output: String): Option[Diagnostic] = {
-    let text = String.trim_end(output);
-    if text == "" { None }
-    else {
-        let lines = String.lines(text);
-        let message = strip_prefix(lines[0], "error: ");
-        find_arrow(lines, message, 1)
-    }
-}
-
-let find_arrow (lines: Array[String]) (message: String) (i: Int): Option[Diagnostic] =
-    if i >= lines.len() { Some(diagnostic_point("", 1, 1, message)) }
-    else {
-        let t = String.trim_start(lines[i]);
-        if t.starts_with("--> ") {
-            let rest = String.slice(t, 4, t.len());
-            let parts = rest.split(":");
-            if parts.len() >= 3 {
-                // A path can contain colons, so rejoin all but the last two fields.
-                Some(diagnostic_point(
-                    Array.join(Array.slice(parts, 0, parts.len() - 2), ":"),
-                    Result.unwrap_or(String.parse_int(parts[parts.len() - 2]), 1),
-                    Result.unwrap_or(String.parse_int(parts[parts.len() - 1]), 1),
-                    message
-                ))
-            } else { Some(diagnostic_point("", 1, 1, message)) }
-        } else { find_arrow(lines, message, i + 1) }
-    }
-
-let strip_prefix (s: String) (p: String): String =
-    if s.starts_with(p) { String.slice(s, p.len(), s.len()) } else { s }
 
 // A source range, 1-based and half-open at the end, the way the
 // compiler counts everywhere else. `pos_json` does the conversion to

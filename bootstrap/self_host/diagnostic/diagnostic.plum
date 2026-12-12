@@ -18,24 +18,65 @@ pub struct Diagnostic {
     pub data: JsonValue
 }
 
-let STRUCTURED: Ref[Bool] = ref(false)
+enum Output {
+    Terminal,
+    Worker(Option[String])
+}
+
+pub struct Report {
+    pub diagnostics: Array[Diagnostic],
+    pub project: Option[String]
+}
+
+let OUTPUT: Ref[Output] = ref(Terminal)
 
 // A private worker status separates structured errors from legacy panics.
 pub let reported_error_status (): Int = 2
 
-pub let use_structured_output (): Unit = STRUCTURED.set(true)
+pub let use_structured_output (project: Option[String]): Unit = OUTPUT.set(Worker(project))
+
+pub let use_terminal_output (): Unit = OUTPUT.set(Terminal)
 
 pub let fail (diagnostic: Diagnostic) (terminal: (Unit) -> String): Unit =
-    if STRUCTURED.get() {
-        write_report([diagnostic]);
-        Os.exit_with(reported_error_status(()))
-    } else { panic_raw(terminal(())) }
+    match OUTPUT.get() {
+        Worker(_) => {
+            write_report([diagnostic]);
+            Os.exit_with(reported_error_status(()))
+        },
+        Terminal => panic_raw(terminal(())),
+    }
+
+pub let fail_load (code: String) (path: String) (message: String): Unit =
+    fail(
+        Diagnostic {
+            code: code,
+            message: message,
+            location: if path == "" { None } else {
+                Some(Location {
+                    path: path,
+                    start: 0,
+                    end: Some(0)
+                })
+            },
+            data: JsonNull,
+        },
+        |_unit| message
+    )
 
 pub let write_report (diagnostics: Array[Diagnostic]): Unit = {
-    let report = JsonObject([
+    let fields = [
         JsonEntry { key: "schema", value: JsonNumber(1.0) },
         JsonEntry { key: "diagnostics", value: JsonArray(Array.map(diagnostics, encode)) },
-    ]);
+    ];
+    let report = JsonObject(
+        match OUTPUT.get() {
+            Worker(Some(path)) => fields.push(JsonEntry {
+                key: "projectHex",
+                value: JsonString(Encoding.hex_encode(path.as_bytes())),
+            }),
+            _ => fields,
+        }
+    );
     match json_stringify(report) {
         Ok(text) => println(text),
         Err(err) => panic_raw("diagnostic serialization failed: ${err}"),
@@ -69,13 +110,42 @@ let encode (d: Diagnostic): JsonValue = JsonObject([
     JsonEntry { key: "data", value: d.data },
 ])
 
-pub let read_report (text: String): Result[Array[Diagnostic], String] = {
+let read_report (text: String): Result[Report, String] = {
     let report = Json.and_then(Json.field("schema", Json.int(())), |schema| {
-        if schema == 1 { Json.field("diagnostics", Json.list(diagnostic_decoder(()))) }
+        if schema == 1 {
+            Json.map2(
+                Json.field("diagnostics", Json.list(diagnostic_decoder(()))),
+                Json.optional_field("projectHex", path_decoder(())),
+                |diagnostics, project| Report { diagnostics: diagnostics, project: project }
+            )
+        }
         else { Json.fail("unsupported diagnostic schema") }
     });
     Json.decode_string(report, text)
 }
+
+pub let read_worker_report (status: Int) (stdout: String): Result[Report, String] =
+    if status != 0 && status != reported_error_status(()) { Err("check worker unavailable") }
+    else {
+        match read_report(stdout) {
+            Ok(report) if status == 0 && Array.is_empty(report.diagnostics) => Ok(report),
+            Ok(report) if status == reported_error_status(()) && report.diagnostics.len() == 1 => Ok(
+                report
+            ),
+            Ok(_) => Err("inconsistent check worker report"),
+            Err(err) => Err(err),
+        }
+    }
+
+let path_decoder (): Json.Decoder[String] = Json.and_then(Json.string(()), |path| {
+    if path == "" { Json.fail("missing diagnostic path") }
+    else {
+        match Encoding.hex_decode(path) {
+            Ok(bytes) => Json.succeed(treefs.native_text(bytes)),
+            Err(err) => Json.fail(err),
+        }
+    }
+})
 
 let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map4(
     Json.field("code", Json.string(())),
@@ -92,24 +162,30 @@ let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map4(
 
 let location_decoder (): Json.Decoder[Location] = {
     let raw = Json.map3(
-        Json.field("pathHex", Json.string(())),
+        Json.field("pathHex", path_decoder(())),
         Json.field("start", Json.int(())),
         Json.field("end", Json.nullable(Json.int(()))),
         |path, start, end| (path, start, end)
     );
     Json.and_then(raw, |parts| {
         let (path, start, end) = parts;
-        if path == "" || start < 0 || Option.unwrap_or(end, start) < start {
+        if start < 0 || Option.unwrap_or(end, start) < start {
             Json.fail("invalid diagnostic location")
         } else {
-            match Encoding.hex_decode(path) {
-                Ok(bytes) => Json.succeed(Location {
-                    path: treefs.native_text(bytes),
-                    start: start,
-                    end: end
-                }),
-                Err(err) => Json.fail(err),
-            }
+            Json.succeed(Location {
+                path: path,
+                start: start,
+                end: end
+            })
         }
     })
+}
+
+pub let test_check_worker_report_availability (): Unit = {
+    let empty = "{\"schema\":1,\"diagnostics\":[]}";
+    assert_eq(Result.is_ok(read_worker_report(0, empty)), true);
+    assert_eq(Result.is_err(read_worker_report(1, "worker failed")), true);
+    assert_eq(Result.is_err(read_worker_report(0, "")), true);
+    assert_eq(Result.is_err(read_worker_report(reported_error_status(()), "{")), true);
+    assert_eq(Result.is_err(read_worker_report(reported_error_status(()), empty)), true);
 }

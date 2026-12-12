@@ -1,6 +1,7 @@
 use lexer;
 use treefs;
 use parser;
+use diagnostic;
 
 // `plum.pkg` -- the package manifest.
 //
@@ -136,7 +137,7 @@ pub let read (root: String): Manifest =
     match treefs.open_root(root) {
         Ok(held) => read_held(root, held),
         Err(e) => if Result.unwrap_or(Os.is_directory(root), false) {
-            panic_raw(e);
+            diagnostic.fail_load("MANIFEST_READ_ERROR", manifest_path(root), e);
             no_manifest(())
         } else { no_manifest(()) },
     }
@@ -148,7 +149,7 @@ pub let read_held (root: String) (held: treefs.TreeRoot): Manifest = {
     let present = match treefs.child_present(held, manifest_name(())) {
         Ok(found) => found,
         Err(e) => {
-            panic_raw("failed to inspect ${path}: ${e}");
+            diagnostic.fail_load("MANIFEST_READ_ERROR", path, "failed to inspect ${path}: ${e}");
             false
         },
     };
@@ -156,12 +157,16 @@ pub let read_held (root: String) (held: treefs.TreeRoot): Manifest = {
     else {
         let entry = match treefs.open_entry(held, manifest_name(()), false) {
             Ok(e) => e,
-            Err(e) => treefs.fail_entry("failed to read ${path}: ${e}"),
+            Err(e) => {
+                let message = "failed to read ${path}: ${e}";
+                diagnostic.fail_load("MANIFEST_READ_ERROR", path, message);
+                treefs.fail_entry(message)
+            },
         };
         let src = match treefs.read_text(held, manifest_name(()), false, treefs.identity(entry)) {
             Ok(s) => s,
             Err(e) => {
-                panic_raw("failed to read ${path}: ${e}");
+                diagnostic.fail_load("MANIFEST_READ_ERROR", path, "failed to read ${path}: ${e}");
                 ""
             },
         };
@@ -169,7 +174,11 @@ pub let read_held (root: String) (held: treefs.TreeRoot): Manifest = {
         if manifest.symlinks == "reject" {
             match treefs.open_entry(held, manifest_name(()), true) {
                 Ok(_) => (),
-                Err(e) => panic_raw("failed to read ${path}: ${e}"),
+                Err(e) => diagnostic.fail_load(
+                    "MANIFEST_READ_ERROR",
+                    path,
+                    "failed to read ${path}: ${e}"
+                ),
             }
         };
         manifest
@@ -223,8 +232,9 @@ let check_fields
 =
     if i >= fields.len() { () }
     else {
-        let next = unique_name(path, src, seen, fields[i].name, fields[i].offset, "field");
-        check_value(path, src, fields[i].value);
+        let field = fields[i];
+        let next = unique_name(path, src, seen, field.name, field.offset, field.name, "field");
+        check_value(path, src, field.value);
         check_fields(path, src, fields, i + 1, next)
     }
 
@@ -236,14 +246,28 @@ let unique_name
     (seen: Map[String, Int])
     (name: String)
     (offset: Int)
+    (token: String)
     (what: String): Map[String, Int]
 = {
     match Map.get(seen, name) {
-        Some(first) => panic_raw(
-            lexer.render_at(src, path, offset, "duplicate ${what} `${name}`")
-                .concat("\n")
-                .concat(lexer.render_at(src, path, first, "first ${what} `${name}` is here"))
-        ),
+        Some(first) => {
+            let message = "duplicate ${what} `${name}`";
+            diagnostic.fail(
+                diagnostic.Diagnostic {
+                    code: "INVALID_MANIFEST",
+                    message: message,
+                    location: Some(diagnostic.Location {
+                        path: path,
+                        start: offset,
+                        end: Some(offset + String.char_len(token)),
+                    }),
+                    data: JsonNull,
+                },
+                |_unit| lexer.render_at(src, path, offset, message)
+                    .concat("\n")
+                    .concat(lexer.render_at(src, path, first, "first ${what} `${name}` is here"))
+            )
+        },
         None => (),
     };
     Map.insert(seen, name, offset)
@@ -270,8 +294,9 @@ let kind_of (e: parser.PExpr): String = match e {
 }
 
 let not_data (path: String) (what: String): Unit =
-    panic_raw(
-        "${path}: a manifest is data, not a program, and ${what} is not data.\n  Only strings, numbers, `true`/`false`, arrays and struct literals are allowed."
+    fail(
+        path,
+        "a manifest is data, not a program, and ${what} is not data.\n  Only strings, numbers, `true`/`false`, arrays and struct literals are allowed."
     )
 
 // ------------------------------------------------------------ the shape
@@ -450,7 +475,7 @@ let dep_list
             EStructLit(_, fields, _) => name_offset(fields, 0),
             _ => 0 - 1,
         };
-        let next = unique_name(path, src, seen, dep.name, offset, "dependency name");
+        let next = unique_name(path, src, seen, dep.name, offset, "name", "dependency name");
         dep_list(path, src, elems, i + 1, acc.push(dep), next)
     }
 
@@ -686,7 +711,8 @@ let is_identifier (s: String): Bool = {
     }
 }
 
-let fail (path: String) (msg: String): Unit = panic_raw("${path}: ${msg}")
+let fail (path: String) (msg: String): Unit =
+    diagnostic.fail_load("INVALID_MANIFEST", path, "${path}: ${msg}")
 
 pub let test_native_dependency_contract (): Unit = {
     let unknown = parse("plum.pkg", "Package { name: \"native\" }");
