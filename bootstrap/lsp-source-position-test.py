@@ -180,7 +180,64 @@ def check(compiler):
                 client.proc.kill()
                 client.proc.wait()
     check_syntax_diagnostics(compiler)
+    check_type_diagnostics(compiler)
     print("source positions across line endings: ok")
+
+
+def check_type_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-type-diagnostics-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        both = ('let count (): Int = "bad"\n'
+                'enum State { Ready, Done, Busy }\n'
+                'let score (state: State): Int = {\n'
+                '    match state { Ready => 1 }\n'
+                '}\n')
+        missing = both.replace('"bad"', '0')
+        clean = missing.replace('Ready => 1', 'Ready => 1, Done => 2, Busy => 3')
+        path.write_text(clean)
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize")
+            client.notify("didOpen", path, clean)
+            cases = (
+                (both, "RETURN_TYPE_MISMATCH", {"expected": "Int", "actual": "String"},
+                 "function count: declared return type Int doesn't match body type String (String != Int)",
+                 0, 0),
+                (missing, "NON_EXHAUSTIVE_MATCH", {"missingVariants": ["Done", "Busy"]},
+                 "match is not exhaustive — missing variant(s): Done, Busy", 3, 4),
+            )
+            for source, code, data, message, line, col in cases:
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert (editor.get("code"), editor.get("data"), editor["message"]) == (code, data, message), editor
+                assert editor["range"]["start"] == {"line": line, "character": col}, editor
+                assert path.read_text() == clean
+
+                path.write_bytes(source.encode())
+                [worker] = check_report(compiler, path, 2)["diagnostics"]
+                assert (worker.get("code"), worker.get("data"), worker["message"]) == (code, data, message), worker
+                start = sum(len(row) for row in source.splitlines(keepends=True)[:line]) + col
+                assert worker["location"]["start"] == start, worker
+                path.write_text(clean)
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
 
 
 def check_syntax_diagnostics(compiler):
