@@ -812,7 +812,10 @@ let lex_token_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int =
 // (harmless — `skip_ws_and_comments`/`lex_one` at `pos >= chars.len()`
 // would keep re-observing `TokEof` forever otherwise, appending it
 // repeatedly).
-pub let tokenize (source: String): Array[Token] = tokenize_spanned(source).tokens
+pub let tokenize (source: String): Array[Token] = tokenize_at(source, "<source>")
+
+pub let tokenize_at (source: String) (path: String): Array[Token] =
+    scan_fragment(source, source, path, 0, false).tokens
 
 // The tokens PLUS where each one starts, as a character offset into
 // `chars_of(source)`. Kept as a PARALLEL array rather than as a field
@@ -859,6 +862,14 @@ pub let tokenize_fragment_at
     (source: String)
     (path: String)
     (base: Int): LexedSource
+= scan_fragment(fragment, source, path, base, true)
+
+let scan_fragment
+    (fragment: String)
+    (source: String)
+    (path: String)
+    (base: Int)
+    (record_spans: Bool): LexedSource
 = {
     let prepared = prepare_fragment(fragment);
     tokenize_chars(
@@ -868,7 +879,8 @@ pub let tokenize_fragment_at
             path: path,
             base: base + prepared.offset
         },
-        prepared.offset
+        prepared.offset,
+        record_spans
     )
 }
 
@@ -906,40 +918,34 @@ pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String])
             path: path,
             base: 0
         },
-        0
+        0,
+        true
     )
 
 let tokenize_chars
     (chars: Array[String])
     (ctx: LexContext)
-    (source_offset: Int): LexedSource
+    (source_offset: Int)
+    (record_spans: Bool): LexedSource
 = {
+    let size = chars.len();
     let mut pos = 0;
     let mut acc = [];
     let mut starts = [];
     let mut ends = [];
     let mut done = false;
-    for tok_step in 0..(chars.len() + 1) {
+    for tok_step in 0..(size + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
             let r = lex_one(ctx, chars, start);
-            match r.token {
-                // EOF is empty and sits at the very end, so the final
-                // gap -- a trailing comment, a trailing newline -- is
-                // the span before it like any other.
-                TokEof => {
-                    acc = acc.push(TokEof);
-                    starts = starts.push(source_offset + start);
-                    ends = ends.push(source_offset + start);
-                    done = true;
-                },
-                _ => {
-                    acc = acc.push(r.token);
-                    starts = starts.push(source_offset + start);
-                    ends = ends.push(source_offset + r.next_pos);
-                    pos = r.next_pos;
-                },
-            }
+            pos = r.next_pos;
+            acc = acc.push(r.token);
+            if record_spans {
+                // EOF is empty at the end of the final trivia gap.
+                starts = starts.push(source_offset + start);
+                ends = ends.push(source_offset + pos);
+            };
+            done = start >= size;
         };
     };
     LexedSource {
@@ -1986,6 +1992,7 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     let dense_body = String.repeat("x ", 7000).concat("last");
     let dense_source = prefix.concat(dense_body);
     let dense = tokenize_spanned(dense_source);
+    assert_eq(tokenize_at(dense_source, "dense.plum"), dense.tokens);
     assert_eq(dense.starts[0], start);
     assert_eq(dense.starts[7000], start + 14000);
     assert_eq(dense.ends[7000], start + 14004);

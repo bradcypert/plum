@@ -6031,14 +6031,14 @@ let main (): Unit = {
     } else {
         match source_read_path(argv[1]) {
             Err(e) => println("failed to read file: ".concat(e)),
+            Ok(src) if argv[0] == "tokens" || argv[0] == "dump-tokens" =>
+                println(lexer.render_tokens(lexer.tokenize_at(src, argv[1]))),
             Ok(src) => {
                 // Same source context the project path sets, so a parse
                 // error in a single file reports its location too.
                 let lexed0 = lexer.tokenize_spanned_at(src, argv[1]);
                 parser.set_source_context(argv[1], src, lexed0.starts, lexed0.ends);
-                if argv[0] == "tokens" || argv[0] == "dump-tokens" {
-                    println(lexer.render_tokens(lexed0.tokens));
-                } else if argv[0] == "ast" || argv[0] == "dump-ast" {
+                if argv[0] == "ast" || argv[0] == "dump-ast" {
                     println(parser.render_program(parser.parse_program(lexed0.tokens)));
                 } else if argv[0] == "emit-llvm" {
                     // Stage 5. NO separate `check_program` call: the
