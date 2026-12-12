@@ -1484,8 +1484,21 @@ let check_fn_body
             match unify(body_ty, ret_ty) {
                 Ok(s) => subst_compose(s, r.subst),
                 Err(e) => {
-                    fail_tc(
-                        "function ${def.name}: declared return type ${render_ty(ret_ty)} doesn't match body type ${render_ty(body_ty)} (${e})"
+                    let expected = render_ty(ret_ty);
+                    let actual = render_ty(body_ty);
+                    fail_type_at_current(
+                        "RETURN_TYPE_MISMATCH",
+                        "function ${def.name}: declared return type ${expected} doesn't match body type ${actual} (${e})",
+                        JsonObject([
+                            JsonEntry {
+                                key: "expected",
+                                value: JsonString(diagnostic_type_name(expected))
+                            },
+                            JsonEntry {
+                                key: "actual",
+                                value: JsonString(diagnostic_type_name(actual))
+                            },
+                        ])
                     );
                     r.subst
                 },
@@ -4810,10 +4823,10 @@ let fail_callback_return
     (index: Int)
     (returns: CallbackReturnTypes): Unit
 = {
-    let actual = callback_type_name(render_ty(returns.actual));
-    let expected = callback_type_name(render_ty(returns.expected));
+    let actual = diagnostic_type_name(render_ty(returns.actual));
+    let expected = diagnostic_type_name(render_ty(returns.expected));
     let want = match returns.expected {
-        ITEnum(name, _) if !same_enum_type(returns.actual, name) => "a `${callback_type_name(name)}`",
+        ITEnum(name, _) if !same_enum_type(returns.actual, name) => "a `${diagnostic_type_name(name)}`",
         _ => "`${expected}`",
     };
     let requirement = if callee == "" { "Expected" } else { "`${callee}` expects" };
@@ -4829,7 +4842,7 @@ let fail_callback_return
     })
 }
 
-let callback_type_name (name: String): String =
+let diagnostic_type_name (name: String): String =
     String.replace(name, "${parser.PRELUDE_MODULE()}.", "")
 
 let same_enum_type (ty: ITy) (name: String): Bool = match ty {
@@ -6615,10 +6628,17 @@ let check_exhaustive (p2: Program2) (scrutinee_ty: ITy) (arms: Array[TArm]): Uni
                     let missing = missing_tags(all_tags, covered_tags(arms, 0, []), 0, []);
                     if Array.is_empty(missing) { () }
                     else {
-                        fail_tc(
+                        fail_type_at_current(
+                            "NON_EXHAUSTIVE_MATCH",
                             "match is not exhaustive — missing variant(s): ".concat(
                                 join_tags(missing, 0, "")
-                            )
+                            ),
+                            JsonObject([
+                                JsonEntry {
+                                    key: "missingVariants",
+                                    value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
+                                },
+                            ])
                         )
                     }
                 },
