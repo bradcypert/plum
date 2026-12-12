@@ -194,7 +194,9 @@ def check_type_diagnostics(compiler):
         both = ('let count (): Int = "bad"\n'
                 'enum State { Ready, Done, Busy }\n'
                 'let score (state: State): Int = {\n'
-                '    match state { Ready => 1 }\n'
+                '    let label = "é😀"; match state {\n'
+                '        Ready => 1\n'
+                '    }\n'
                 '}\n')
         missing = both.replace('"bad"', '0')
         clean = missing.replace('Ready => 1', 'Ready => 1, Done => 2, Busy => 3')
@@ -206,27 +208,50 @@ def check_type_diagnostics(compiler):
             cases = (
                 (both, "RETURN_TYPE_MISMATCH", {"expected": "Int", "actual": "String"},
                  "function count: declared return type Int doesn't match body type String (String != Int)",
-                 0, 0),
+                 '"bad"'),
                 (missing, "NON_EXHAUSTIVE_MATCH", {"missingVariants": ["Done", "Busy"]},
-                 "match is not exhaustive — missing variant(s): Done, Busy", 3, 4),
+                 "match is not exhaustive — missing variant(s): Done, Busy",
+                 'match state {\n        Ready => 1\n    }'),
             )
-            for source, code, data, message, line, col in cases:
+            for source, code, data, message, expression in cases:
+                start = source.index(expression)
+                end = start + len(expression)
+                def position(offset):
+                    prefix = source[:offset]
+                    line = prefix.count("\n")
+                    col = len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
+                    return {"line": line, "character": col}
+
                 client.notify("didChange", path, source)
                 client.request("textDocument/formatting")
                 report = client.notifications[-1]["params"]
                 assert report["uri"] == uri(path), report
                 [editor] = report["diagnostics"]
                 assert (editor.get("code"), editor.get("data"), editor["message"]) == (code, data, message), editor
-                assert editor["range"]["start"] == {"line": line, "character": col}, editor
+                assert editor["range"] == {"start": position(start), "end": position(end)}, editor
                 assert path.read_text() == clean
 
                 path.write_bytes(source.encode())
-                [worker] = check_report(compiler, path, 2)["diagnostics"]
+                expected = check_report(compiler, path, 2)
+                [worker] = expected["diagnostics"]
                 assert (worker.get("code"), worker.get("data"), worker["message"]) == (code, data, message), worker
-                start = sum(len(row) for row in source.splitlines(keepends=True)[:line]) + col
-                assert worker["location"]["start"] == start, worker
+                location = worker["location"]
+                assert (location["start"], location["end"]) == (start, end), worker
+                assert cli_json_report(compiler, 1, native_path(path), "--diagnostics=json") == expected
+                [project_error] = cli_json_report(
+                    compiler, 1, "--diagnostics=json", native_path(project)
+                )["diagnostics"]
+                for field in ("code", "data", "message"):
+                    assert project_error[field] == worker[field], project_error
+                project_location = project_error["location"]
+                assert (project_location["start"], project_location["end"]) == (start, end), project_error
+                project_path = bytes.fromhex(project_location["pathHex"]).replace(b"\\", b"/")
+                assert project_path.endswith(b"/project/main.plum"), project_error
                 path.write_text(clean)
 
+            empty = {"schema": 1, "diagnostics": []}
+            assert cli_json_report(compiler, 0, native_path(path), "--diagnostics=json") == empty
+            assert cli_json_report(compiler, 0, "--diagnostics=json", cwd=project) == empty
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == []
@@ -305,6 +330,13 @@ def check_report(compiler, path, exit_code):
     frame = b"Content-Length: %d\r\n\r\n" % len(body) + body
     result = subprocess.run([compiler, "__lsp_command"], input=frame, capture_output=True, timeout=60)
     assert result.returncode == exit_code, result
+    return json.loads(result.stdout)
+
+
+def cli_json_report(compiler, exit_code, *args, cwd=None):
+    compiler = native_path(Path(compiler).absolute())
+    result = subprocess.run([compiler, "check", *args], cwd=cwd, capture_output=True, timeout=60)
+    assert result.returncode == exit_code and result.stderr == b"", result
     return json.loads(result.stdout)
 
 

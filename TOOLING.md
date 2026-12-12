@@ -13,6 +13,30 @@ plum fmt --write .
 a project directory or a single source file. See [Running programs](RUNNING.md)
 for how to compile and run your code.
 
+### JSON diagnostics
+
+```sh
+plum check main.plum --diagnostics=json
+plum check . --diagnostics=json
+```
+
+`plum check --diagnostics=json` checks the current directory. JSON mode
+writes one object to standard output with `schema: 1` and a `diagnostics`
+array. The array contains the first error found or is empty on success.
+Each diagnostic contains a string `code`, a human-readable `message`, a
+nullable `location`, and nullable `data` specific to its code.
+
+A location contains `pathHex`, the hex-encoded native path bytes, plus
+`start` and `end` in zero-based Unicode scalar offsets into the source.
+The end is exclusive or `null` when the compiler only knows the start.
+Return-type mismatches include `data.expected` and `data.actual`.
+Non-exhaustive matches include `data.missingVariants` in declaration order.
+
+Exit status `0` means the check passed and `1` means it reported an
+error. If the check cannot produce a report or the invocation is
+invalid, it exits `2` with an explanation on standard error and leaves
+standard output empty.
+
 ## Testing
 
 A test is a top-level function named `test_*` that takes no arguments and

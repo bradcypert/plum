@@ -121,7 +121,7 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
                 None => ()
             }
         },
-        EMatch(sc, arms, close) => {
+        EMatch(sc, arms, close, _) => {
             expand_expr(x, sc, false);
             let before = x.generation.get();
             for arm in arms {

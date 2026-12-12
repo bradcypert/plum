@@ -164,10 +164,38 @@ let type_error_location (start: Int) (end: Option[Int]): Option[diagnostic.Locat
     }
 }
 
+let fail_type_in_range
+    (code: String)
+    (msg: String)
+    (data: JsonValue)
+    (start: Int)
+    (end: Int): Unit
+= {
+    let terminal = type_error_location(current_err_offset(()), None);
+    let location = if start >= 0 && end > start { type_error_location(start, Some(end)) } else {
+        terminal
+    };
+    fail_type_diagnostic_at(
+        diagnostic.Diagnostic {
+            code: code,
+            message: msg,
+            location: location,
+            data: data
+        },
+        terminal
+    )
+}
+
 let fail_type_diagnostic (d: diagnostic.Diagnostic): Unit =
+    fail_type_diagnostic_at(d, d.location)
+
+let fail_type_diagnostic_at
+    (d: diagnostic.Diagnostic)
+    (terminal: Option[diagnostic.Location]): Unit
+=
     diagnostic.fail(
         d,
-        |_unit| match d.location {
+        |_unit| match terminal {
             None => {
                 let name = ERR.get().fn_name;
                 "self-hosted type checker: ".concat(d.message)

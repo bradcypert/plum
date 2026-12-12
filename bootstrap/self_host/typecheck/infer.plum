@@ -1486,7 +1486,7 @@ let check_fn_body
                 Err(e) => {
                     let expected = render_ty(ret_ty);
                     let actual = render_ty(body_ty);
-                    fail_type_at_current(
+                    fail_type_in_range(
                         "RETURN_TYPE_MISMATCH",
                         "function ${def.name}: declared return type ${expected} doesn't match body type ${actual} (${e})",
                         JsonObject([
@@ -1498,7 +1498,9 @@ let check_fn_body
                                 key: "actual",
                                 value: JsonString(diagnostic_type_name(actual))
                             },
-                        ])
+                        ]),
+                        def.body_start,
+                        def.body_end
                     );
                     r.subst
                 },
@@ -1773,7 +1775,16 @@ let infer_expr_inner
             then_branch,
             else_branch
         ),
-        EMatch(scrutinee, arms, _) => infer_match(p2, state, env, acc, scrutinee, arms),
+        EMatch(scrutinee, arms, close, start) => infer_match(
+            p2,
+            state,
+            env,
+            acc,
+            scrutinee,
+            arms,
+            start,
+            close
+        ),
         EFor(pattern, iter, body) => infer_for(p2, state, env, acc, pattern, iter, body),
         EStructLit(path, fields, spread) => infer_struct_lit(
             p2,
@@ -6324,9 +6335,11 @@ let infer_match
     (env: TyEnv)
     (acc: Subst)
     (scrutinee: parser.PExpr)
-    (arms: Array[parser.MatchArmNode]): InferResult
+    (arms: Array[parser.MatchArmNode])
+    (start: Int)
+    (close: Int): InferResult
 =
-    infer_match_expected(p2, state, env, acc, scrutinee, arms, None)
+    infer_match_expected(p2, state, env, acc, scrutinee, arms, start, close, None)
 
 let infer_match_expected
     (p2: Program2)
@@ -6335,6 +6348,8 @@ let infer_match_expected
     (acc: Subst)
     (scrutinee: parser.PExpr)
     (arms: Array[parser.MatchArmNode])
+    (start: Int)
+    (close: Int)
     (expected: Option[ITy]): InferResult
 =
     if Array.is_empty(arms) {
@@ -6362,7 +6377,7 @@ let infer_match_expected
             []
         );
         set_stmt_pos(here);
-        check_exhaustive(p2, subst_apply(ar.subst, sr.ty), ar.tarms);
+        check_exhaustive(p2, subst_apply(ar.subst, sr.ty), ar.tarms, start, close + 1);
         ir_leaf(ar.ty, ar.subst, ar.state, TMatch(sr.texpr, ar.tarms))
     }
 
@@ -6618,7 +6633,13 @@ let infer_select_arm
 // guard that fails hits the existing runtime error unchanged, and this
 // check exists to catch the far more common case of a variant with no
 // arm at all, without reasoning about guard truth at compile time.
-let check_exhaustive (p2: Program2) (scrutinee_ty: ITy) (arms: Array[TArm]): Unit =
+let check_exhaustive
+    (p2: Program2)
+    (scrutinee_ty: ITy)
+    (arms: Array[TArm])
+    (start: Int)
+    (end: Int): Unit
+=
     match scrutinee_ty {
         ITEnum(enum_name, _) => match ctx_enum_tags(p2.ctx, enum_name) {
             None => (),
@@ -6628,7 +6649,7 @@ let check_exhaustive (p2: Program2) (scrutinee_ty: ITy) (arms: Array[TArm]): Uni
                     let missing = missing_tags(all_tags, covered_tags(arms, 0, []), 0, []);
                     if Array.is_empty(missing) { () }
                     else {
-                        fail_type_at_current(
+                        fail_type_in_range(
                             "NON_EXHAUSTIVE_MATCH",
                             "match is not exhaustive — missing variant(s): ".concat(
                                 join_tags(missing, 0, "")
@@ -6638,7 +6659,9 @@ let check_exhaustive (p2: Program2) (scrutinee_ty: ITy) (arms: Array[TArm]): Uni
                                     key: "missingVariants",
                                     value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
                                 },
-                            ])
+                            ]),
+                            start,
+                            end
                         )
                     }
                 },
