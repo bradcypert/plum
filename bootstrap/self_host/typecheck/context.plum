@@ -143,15 +143,15 @@ pub let set_stmt_pos (offset: Int): Unit =
 // internal-invariant checks below ("unknown struct: X (asked for its
 // field names)"). Those are compiler bugs rather than user errors, and
 // a compiler bug has no user source to point at.
-pub let fail_at_err (msg: String): Unit = {
-    let e = ERR.get();
+pub let fail_at_err (msg: String): Unit = fail_type_at_current("TYPE_ERROR", msg, JsonNull)
+
+let fail_type_at_current (code: String) (msg: String) (data: JsonValue): Unit =
     fail_type_diagnostic(diagnostic.Diagnostic {
-        code: "TYPE_ERROR",
+        code: code,
         message: msg,
-        location: type_error_location(e.offset, None),
-        data: JsonNull,
+        location: type_error_location(current_err_offset(()), None),
+        data: data,
     })
-}
 
 let type_error_location (start: Int) (end: Option[Int]): Option[diagnostic.Location] = {
     let path = err_path(());
