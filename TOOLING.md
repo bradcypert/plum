@@ -110,6 +110,11 @@ and expand selection. Type-aware navigation requires a project that
 type-checks successfully. If the editor reports a type error, fix it and
 try the navigation again. Diagnostics report the first error found at a time.
 
+For a non-exhaustive match, choose **Add missing match arms** from your
+editor's quick fixes. Plum inserts each missing variant with wildcards
+for its payload and a typed `todo` body. A stub terminates the program
+with its message if reached.
+
 ## Debug and release builds
 
 ```sh

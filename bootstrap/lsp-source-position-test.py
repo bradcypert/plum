@@ -181,6 +181,7 @@ def check(compiler):
                 client.proc.wait()
     check_syntax_diagnostics(compiler)
     check_type_diagnostics(compiler)
+    check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
 
@@ -234,7 +235,8 @@ def check_type_diagnostics(compiler):
                 path.write_bytes(source.encode())
                 expected = check_report(compiler, path, 2)
                 [worker] = expected["diagnostics"]
-                assert (worker.get("code"), worker.get("data"), worker["message"]) == (code, data, message), worker
+                details = {key: value for key, value in worker["data"].items() if key != "fix"}
+                assert (worker.get("code"), details, worker["message"]) == (code, data, message), worker
                 location = worker["location"]
                 assert (location["start"], location["end"]) == (start, end), worker
                 assert cli_json_report(compiler, 1, native_path(path), "--diagnostics=json") == expected
@@ -259,6 +261,117 @@ def check_type_diagnostics(compiler):
             client.send("exit")
             client.proc.wait(timeout=10)
             assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_match_quick_fixes(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-match-quick-fixes-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        disk = "let main (): Unit = ()\n"
+        path.write_bytes(disk.encode())
+        manifest = project / "plum.pkg"
+        manifest.write_text('Package { name: "quickfix" }')
+        states = "enum State { Ready, Busy(Int, String), paused }\r\n"
+        cases = (
+            states + 'let f (s: State): Int = { let label = "😀"; match s { Ready => 1} }\r\n',
+            states + "let f (s: State): Int = match s {\r\n"
+                     "    Ready => 1 // existing arm\r\n"
+                     "}\r\n",
+            states + "let f (s: State): Int = match s {\r\n"
+                     "    Ready => 1, // existing comma\r\n"
+                     "}\r\n",
+        )
+        client = Client(compiler, scratch)
+        document = {"uri": uri(path)}
+
+        def check_source(text, version, open_document=False):
+            if open_document:
+                client.send("textDocument/didOpen", {
+                    "textDocument": {**document, "text": text, "version": version}
+                })
+            else:
+                client.send("textDocument/didChange", {
+                    "textDocument": {**document, "version": version},
+                    "contentChanges": [{"text": text}],
+                })
+            client.request("textDocument/formatting")
+            return client.notifications[-1]["params"]["diagnostics"]
+
+        def actions(diagnostic, only="quickfix", range_override=None):
+            return client.request("textDocument/codeAction", {
+                "textDocument": document,
+                "range": range_override or diagnostic["range"],
+                "context": {"only": [only], "diagnostics": [diagnostic]},
+            })
+
+        def offset(text, position):
+            lines = text.splitlines(keepends=True)
+            index = position["line"]
+            prefix = lines[index].encode("utf-16-le")[:2 * position["character"]]
+            return sum(len(line) for line in lines[:index]) + len(prefix.decode("utf-16-le"))
+
+        try:
+            caps = client.request("initialize", {
+                "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
+            })["capabilities"]
+            assert caps.get("codeActionProvider"), caps
+            for index, source in enumerate(cases):
+                version = 2 * index + 1
+                [diagnostic] = check_source(source, version, open_document=index == 0)
+                assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
+                assert actions(diagnostic, "refactor") == []
+                outside = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+                assert actions(diagnostic, range_override=outside) == []
+                [action] = actions(diagnostic)
+                assert action["title"] == "Add missing match arms" and action["kind"] == "quickfix", action
+                [change] = action["edit"]["documentChanges"]
+                assert change["textDocument"] == {**document, "version": version}, change
+                insertions = []
+                for edit in change["edits"]:
+                    start = offset(source, edit["range"]["start"])
+                    assert start == offset(source, edit["range"]["end"]), edit
+                    insertions.append((start, edit["newText"]))
+                fixed = source
+                for start, new_text in sorted(insertions, reverse=True):
+                    fixed = fixed[:start] + new_text + fixed[start:]
+                assert 'Busy(_, _) => todo("implement Busy"),' in fixed, fixed
+                assert 'State.paused => todo("implement paused"),' in fixed, fixed
+                assert fixed.count("\n") == fixed.count("\r\n"), fixed
+                if index == 1:
+                    assert "Ready => 1, // existing arm" in fixed, fixed
+                if index == 2:
+                    assert "Ready => 1, // existing comma" in fixed, fixed
+                assert check_source(fixed, version + 1) == []
+                assert actions(diagnostic) == []
+                assert path.read_bytes() == disk.encode(), path
+
+            [old_diagnostic] = check_source(cases[0], 8)
+            assert len(actions(old_diagnostic)) == 1
+            # An unsaved manifest makes the check unavailable and leaves
+            # the old diagnostic published. Its edit must still expire.
+            client.notify("didOpen", manifest, 'Package { name: "other" }')
+            client.notifications.clear()
+            client.send("textDocument/didChange", {
+                "textDocument": {**document, "version": 9},
+                "contentChanges": [{"text": "// conflict\r\n" + cases[0]}],
+            })
+            assert actions(old_diagnostic) == []
+            assert client.notifications == []
+            client.notify("didClose", manifest)
+
+            shadowed = cases[0].replace('let label = "😀";', 'let todo = 1;')
+            [diagnostic] = check_source(shadowed, 10)
+            assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH" and actions(diagnostic) == [], diagnostic
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
         finally:
             if client.proc.poll() is None:
                 client.proc.kill()

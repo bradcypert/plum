@@ -6377,7 +6377,7 @@ let infer_match_expected
             []
         );
         set_stmt_pos(here);
-        check_exhaustive(p2, subst_apply(ar.subst, sr.ty), ar.tarms, start, close + 1);
+        check_exhaustive(p2, env, subst_apply(ar.subst, sr.ty), ar.tarms, arms, start, close);
         ir_leaf(ar.ty, ar.subst, ar.state, TMatch(sr.texpr, ar.tarms))
     }
 
@@ -6635,10 +6635,12 @@ let infer_select_arm
 // arm at all, without reasoning about guard truth at compile time.
 let check_exhaustive
     (p2: Program2)
+    (env: TyEnv)
     (scrutinee_ty: ITy)
     (arms: Array[TArm])
+    (source_arms: Array[parser.MatchArmNode])
     (start: Int)
-    (end: Int): Unit
+    (close: Int): Unit
 =
     match scrutinee_ty {
         ITEnum(enum_name, _) => match ctx_enum_tags(p2.ctx, enum_name) {
@@ -6654,14 +6656,16 @@ let check_exhaustive
                             "match is not exhaustive — missing variant(s): ".concat(
                                 join_tags(missing, 0, "")
                             ),
-                            JsonObject([
-                                JsonEntry {
-                                    key: "missingVariants",
-                                    value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
-                                },
-                            ]),
+                            missing_match_details(
+                                p2,
+                                env,
+                                enum_name,
+                                missing,
+                                source_arms[source_arms.len() - 1],
+                                close
+                            ),
                             start,
-                            end
+                            close + 1
                         )
                     }
                 },

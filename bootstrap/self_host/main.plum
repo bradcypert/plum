@@ -2278,12 +2278,11 @@ let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): 
         None => point,
         Some(loc) => match snapshot_read(snapshot, loc.path) {
             Err(_) => point,
-            Ok(src) => lsp_position_diagnostic(
-                point,
-                loc,
-                src,
-                snapshot_restore(snapshot, loc.path)
-            ),
+            Ok(src) => {
+                let original = snapshot_restore(snapshot, loc.path);
+                let positioned = lsp_position_diagnostic(point, loc, src, original);
+                lsp_bind_fix(positioned, src, lsp.path_to_uri(original))
+            },
         },
     }
 }
@@ -2327,7 +2326,10 @@ let lsp_prepare_snapshot (path: String): SnapshotOutcome =
                                 JsonEntry { key: "uri", value: JsonString(uri) },
                                 JsonEntry {
                                     key: "text",
-                                    value: JsonString(Option.unwrap_or(Map.get(buffers, uri), ""))
+                                    value: JsonString(Option.unwrap_or(
+                                        Option.map(Map.get(buffers, uri), |buffer| buffer.text),
+                                        ""
+                                    ))
                                 },
                             ])
                         ))
@@ -2510,7 +2512,7 @@ let lsp_publish_load_error (uri: String) (project: String) (d: diagnostic.Diagno
             match disk {
                 Err(_) => lsp_publish_project(uri, project, roots, Some(point)),
                 Ok(src) => match Map.get(BUFFERS.get(), lsp.path_to_uri(loc.path)) {
-                    Some(text) if text != src => (),
+                    Some(buffer) if buffer.text != src => (),
                     _ => lsp_publish_project(
                         uri,
                         project,
@@ -2568,7 +2570,8 @@ let lsp_handle (body: String) (state: LspState): LspState =
                 state
             } else if state == LspNew {
                 if req.method == "initialize" && req.id != None {
-                    lsp_reply(req.id, lsp.capabilities(()));
+                    lsp_configure_quick_fixes(req.params);
+                    lsp_reply(req.id, lsp.capabilities(LSP_VERSIONED_EDITS.get()));
                     LspReady
                 } else {
                     lsp_error(req.id, 0 - 32002, "Server not initialized");
@@ -2594,7 +2597,9 @@ let lsp_handle (body: String) (state: LspState): LspState =
     }
 
 let lsp_dispatch (req: lsp.Request): Unit =
-    if req.method == "textDocument/references" {
+    if req.method == "textDocument/codeAction" {
+        lsp_reply(req.id, lsp_code_actions(req.params))
+    } else if req.method == "textDocument/references" {
         match lsp.params_position(req.params) {
             None => lsp_error(req.id, 0 - 32602, "Invalid reference position"),
             Some(position) => match lsp.json_field(req.params, "context") {
@@ -2699,7 +2704,15 @@ let lsp_dispatch (req: lsp.Request): Unit =
                     }
                 } else { lsp.open_text(req.params) };
                 match text {
-                    Some(t) => remember_buffer(uri, t),
+                    Some(t) => {
+                        let version = if req.method == "textDocument/didSave" {
+                            match Map.get(BUFFERS.get(), uri) {
+                                Some(buffer) if buffer.text == t => buffer.version,
+                                _ => None,
+                            }
+                        } else { lsp.document_version(req.params) };
+                        remember_buffer(uri, t, version)
+                    },
                     None => ()
                 };
                 lsp_diagnose_document(uri)
@@ -2721,7 +2734,7 @@ let lsp_dispatch (req: lsp.Request): Unit =
                     // than reporting nothing.
                     None => (),
                     Some(text) => {
-                        remember_buffer(uri, text);
+                        remember_buffer(uri, text, lsp.document_version(req.params));
                         lsp_diagnose_document(uri)
                     },
                 }
@@ -2739,12 +2752,14 @@ let lsp_dispatch (req: lsp.Request): Unit =
 // One current text per open URI. Replacing or closing a buffer drops
 // the old map and its text through ordinary reference counting; no edit
 // history is retained. This store is also used by selection ranges.
-let BUFFERS: Ref[Map[String, String]] = ref(empty_buffers(()))
+struct LspBuffer { text: String, version: Option[Int] }
 
-let empty_buffers (): Map[String, String] = Map.new(())
+let BUFFERS: Ref[Map[String, LspBuffer]] = ref(empty_buffers(()))
 
-let remember_buffer (uri: String) (text: String): Unit =
-    BUFFERS.set(Map.insert(BUFFERS.get(), uri, text))
+let empty_buffers (): Map[String, LspBuffer] = Map.new(())
+
+let remember_buffer (uri: String) (text: String) (version: Option[Int]): Unit =
+    BUFFERS.set(Map.insert(BUFFERS.get(), uri, LspBuffer { text: text, version: version }))
 
 let forget_buffer (uri: String): Unit = {
     let remaining = Map.remove(BUFFERS.get(), uri);
@@ -2756,7 +2771,7 @@ let forget_buffer (uri: String): Unit = {
 // Disk fallback is only for documents for which no text was supplied.
 let buffer_text (uri: String) (path: String): Option[String] =
     match Map.get(BUFFERS.get(), uri) {
-        Some(text) => Some(text),
+        Some(buffer) => Some(buffer.text),
         None => snapshot_disk_text(path),
     }
 
