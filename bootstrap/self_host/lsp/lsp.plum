@@ -208,7 +208,7 @@ pub let notification (method: String) (params: JsonValue): String =
 // `textDocumentSync: 1` is FULL sync. Nothing here uses the document
 // text the client sends, but announcing incremental sync would be a
 // promise this server does not keep.
-pub let capabilities (): JsonValue =
+pub let capabilities (quick_fixes: Bool): JsonValue =
     JsonObject([
         JsonEntry {
             key: "capabilities",
@@ -235,6 +235,7 @@ pub let capabilities (): JsonValue =
                 // of expressions, and nothing else in the server needs the
                 // whole of it.
                 JsonEntry { key: "selectionRangeProvider", value: JsonBool(true) },
+                JsonEntry { key: "codeActionProvider", value: JsonBool(quick_fixes) },
                 // No `triggerCharacters`: this server offers NAMES, so
                 // completion is invoked the ordinary way -- as an
                 // identifier is typed, or explicitly. A trigger character
@@ -696,6 +697,16 @@ pub let params_position (params: JsonValue): Option[Position] =
     match json_field(params, "position") {
         Some(p) => parse_position(p),
         None => None
+    }
+
+pub let document_version (params: JsonValue): Option[Int] =
+    match json_field(params, "textDocument") {
+        Some(document) => match json_field(document, "version") {
+            Some(JsonNumber(n)) if n >= -2147483648.0 && n <= 2147483647.0 && n == Float.floor(n) =>
+                Some(n.to_int()),
+            _ => None,
+        },
+        None => None,
     }
 
 // Reject the entire batch if any entry is invalid: selectionRange requires

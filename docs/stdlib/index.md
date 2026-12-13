@@ -283,6 +283,7 @@ Every declaration, linked to the page that documents it.
 - [`let print (s: String): Unit`](prelude.md#print)
 - [`struct Zipped`](prelude.md#Zipped)
 - [`let assert (cond: Bool): Unit`](prelude.md#assert)
+- [`let todo (message: String): T`](prelude.md#todo)
 - [`let assert_eq (a: T) (b: T): Unit`](prelude.md#assert_eq)
 - [`let assert_ne (a: T) (b: T): Unit`](prelude.md#assert_ne)
 - [`struct MapEntry`](prelude.md#MapEntry)

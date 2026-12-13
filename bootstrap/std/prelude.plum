@@ -1832,6 +1832,14 @@ pub let Array.sort_string (arr: Array[String]): Array[String] =
 pub let assert (cond: Bool): Unit =
     if cond { () } else { panic_raw("assertion failed") }
 
+/// Marks unfinished code. If reached, terminates the program with `message`.
+/// Its result type is inferred from the surrounding expression.
+pub let todo[T] (message: String): T = {
+    panic_raw(message);
+    let unreachable: Array[T] = [];
+    unreachable[0]
+}
+
 /// Stops the program unless the two are equal, printing BOTH — which
 /// is the difference from `assert(a == b)` and the reason to prefer
 /// it in a test.

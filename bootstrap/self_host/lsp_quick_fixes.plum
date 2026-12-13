@@ -1,0 +1,201 @@
+use lsp;
+use Json;
+
+let LSP_VERSIONED_EDITS: Ref[Bool] = ref(false)
+
+let lsp_configure_quick_fixes (params: JsonValue): Unit =
+    LSP_VERSIONED_EDITS.set(Result.unwrap_or(
+        Json.decode(
+            Json.at(
+                ["capabilities", "workspace", "workspaceEdit", "documentChanges"],
+                Json.bool(())
+            ),
+            params
+        ),
+        false
+    ))
+
+// The worker's offsets refer to the checked snapshot. An editor edit
+// needs both positions in that text and the version it may be applied to.
+let lsp_bind_fix (d: lsp.Diagnostic) (src: String) (uri: String): lsp.Diagnostic =
+    match lsp.json_field(d.data, "fix") {
+        Some(JsonArray(insertions)) => {
+            let fields = match d.data {
+                JsonObject(entries) => Array.filter(entries, |entry| entry.key != "fix"),
+                _ => [],
+            };
+            let bound = match Map.get(BUFFERS.get(), uri) {
+                Some(buffer) if LSP_VERSIONED_EDITS.get() && buffer.text == src => match buffer.version {
+                    Some(version) => fields.push(JsonEntry {
+                        key: "fix",
+                        value: JsonObject([
+                            JsonEntry { key: "version", value: JsonNumber(version.to_float()) },
+                            JsonEntry {
+                                key: "sourceHash",
+                                value: JsonString(snapshot_digest(src))
+                            },
+                            JsonEntry {
+                                key: "edits",
+                                value: JsonArray(Array.map(insertions, |edit| {
+                                    let at = lsp_source_position(
+                                        src,
+                                        lsp.json_field_int(edit, "offset")
+                                    );
+                                    JsonObject([
+                                        JsonEntry {
+                                            key: "range",
+                                            value: lsp.range_json(lsp.Rng {
+                                                sl: at.line,
+                                                sc: at.col,
+                                                el: at.line,
+                                                ec: at.col
+                                            })
+                                        },
+                                        JsonEntry {
+                                            key: "newText",
+                                            value: JsonString(lsp.json_field_str(edit, "text"))
+                                        },
+                                    ])
+                                }))
+                            },
+                        ])
+                    }),
+                    None => fields,
+                },
+                _ => fields,
+            };
+            lsp.Diagnostic { data: JsonObject(bound), ..d }
+        },
+        _ => d,
+    }
+
+let lsp_code_actions (params: JsonValue): JsonValue = {
+    let uri = lsp.document_uri(params);
+    let range = Option.unwrap_or(lsp.json_field(params, "range"), JsonNull);
+    let context = Option.unwrap_or(lsp.json_field(params, "context"), JsonNull);
+    let requested = LSP_VERSIONED_EDITS.get()
+        && (
+            match lsp.json_field(context, "only") {
+                Some(JsonArray(kinds)) => Array.contains(kinds, JsonString("quickfix")),
+                None => true,
+                _ => false,
+            }
+        );
+    let reported = match lsp.json_field(context, "diagnostics") {
+        Some(JsonArray(items)) => items,
+        _ => [],
+    };
+    match Map.get(BUFFERS.get(), uri) {
+        Some(buffer) if requested => match buffer.version {
+            Some(version) => JsonArray(lsp_actions_for(uri, buffer.text, version, range, reported)),
+            None => JsonArray([]),
+        },
+        _ => JsonArray([]),
+    }
+}
+
+let lsp_actions_for
+    (uri: String)
+    (text: String)
+    (version: Int)
+    (range: JsonValue)
+    (reported: Array[JsonValue]): Array[JsonValue]
+= {
+    let reports = LSP_DIAGNOSTICS.get();
+    let mut actions = [];
+    for project in Array.sort_string(Map.keys(reports)) {
+        match Map.get(reports, project) {
+            Some(report) if report.target == uri => for item in report.items {
+                if lsp.json_field_str(item, "code") == "NON_EXHAUSTIVE_MATCH"
+                    && action_range_overlaps(
+                        range,
+                        Option.unwrap_or(lsp.json_field(item, "range"), JsonNull)
+                    )
+                    && (
+                        Array.is_empty(reported)
+                            || Array.any(reported, |diag| same_action_diagnostic(diag, item))
+                    ) {
+                        match bound_match_action(uri, text, version, item) {
+                            Some(action) if !Array.contains(actions, action) => {
+                                actions = actions.push(action);
+                                ()
+                            },
+                            _ => (),
+                        }
+                    };
+            },
+            _ => (),
+        };
+    };
+    actions
+}
+
+let same_action_diagnostic (a: JsonValue) (b: JsonValue): Bool = {
+    let a_range = Option.unwrap_or(lsp.json_field(a, "range"), JsonNull);
+    let b_range = Option.unwrap_or(lsp.json_field(b, "range"), JsonNull);
+    lsp.json_field(a, "code") == lsp.json_field(b, "code")
+        && range_position(a_range, "start") == range_position(b_range, "start")
+        && range_position(a_range, "end") == range_position(b_range, "end")
+        && lsp.json_field(a, "message") == lsp.json_field(b, "message")
+}
+
+let range_position (range: JsonValue) (key: String): Option[lsp.Position] =
+    Option.and_then(lsp.json_field(range, key), lsp.parse_position)
+
+let action_range_overlaps (a: JsonValue) (b: JsonValue): Bool =
+    match (
+        range_position(a, "start"),
+        range_position(a, "end"),
+        range_position(b, "start"),
+        range_position(b, "end")
+    ) {
+        (Some(start_a), Some(end_a), Some(start_b), Some(end_b)) =>
+            !position_before(end_a, start_b) && !position_before(end_b, start_a),
+        _ => false,
+    }
+
+let position_before (a: lsp.Position) (b: lsp.Position): Bool =
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+
+let bound_match_action
+    (uri: String)
+    (text: String)
+    (version: Int)
+    (item: JsonValue): Option[JsonValue]
+= {
+    let data = Option.unwrap_or(lsp.json_field(item, "data"), JsonNull);
+    let fix = Option.unwrap_or(lsp.json_field(data, "fix"), JsonNull);
+    let revision = JsonNumber(version.to_float());
+    if lsp.json_field(fix, "version") != Some(revision)
+        || lsp.json_field_str(fix, "sourceHash") != snapshot_digest(text) { None }
+    else {
+        match lsp.json_field(fix, "edits") {
+            Some(JsonArray(edits)) => Some(JsonObject([
+                JsonEntry { key: "title", value: JsonString("Add missing match arms") },
+                JsonEntry { key: "kind", value: JsonString("quickfix") },
+                JsonEntry { key: "diagnostics", value: JsonArray([item]) },
+                JsonEntry {
+                    key: "edit",
+                    value: JsonObject([
+                        JsonEntry {
+                            key: "documentChanges",
+                            value: JsonArray([
+                                JsonObject([
+                                    JsonEntry {
+                                        key: "textDocument",
+                                        value: JsonObject([
+                                            JsonEntry { key: "uri", value: JsonString(uri) },
+                                            JsonEntry { key: "version", value: revision },
+                                        ])
+                                    },
+                                    JsonEntry { key: "edits", value: JsonArray(edits) },
+                                ]),
+                            ])
+                        },
+                    ])
+                },
+            ])),
+            _ => None,
+        }
+    }
+}

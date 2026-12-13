@@ -66,6 +66,13 @@ Stops the program unless `cond` holds.
 For a condition the code depends on, not for input validation:
 there is no way to catch this.
 
+<a id="todo"></a>
+
+## `let todo (message: String): T`
+
+Marks unfinished code. If reached, terminates the program with `message`.
+Its result type is inferred from the surrounding expression.
+
 <a id="assert_eq"></a>
 
 ## `let assert_eq (a: T) (b: T): Unit`
