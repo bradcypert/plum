@@ -642,13 +642,23 @@ let scan_builtin_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int = 
 
 // --- Operators and punctuation ---
 
-// `c` is one Unicode scalar from `chars_of`, encoded as UTF-8.
-let char_code (c: String): Int = {
-    let bs = c.as_bytes().to_array();
-    if bs.len() == 1 { bs[0] }
-    else if bs.len() == 2 { (bs[0] - 192) * 64 + bs[1] - 128 }
-    else if bs.len() == 3 { (bs[0] - 224) * 4096 + (bs[1] - 128) * 64 + bs[2] - 128 }
-    else { (bs[0] - 240) * 262144 + (bs[1] - 128) * 4096 + (bs[2] - 128) * 64 + bs[3] - 128 }
+// Decode the same source units as chars_of, including raw byte groups.
+let source_unit_code (bytes: Bytes) (at: Int) (next: Int): Int = {
+    let width = next - at;
+    let first = bytes_at_raw(bytes, at);
+    if width == 1 { first }
+    else {
+        let second = bytes_at_raw(bytes, at + 1) - 128;
+        if width == 2 { (first - 192) * 64 + second }
+        else {
+            let third = bytes_at_raw(bytes, at + 2) - 128;
+            if width == 3 { (first - 224) * 4096 + second * 64 + third }
+            else {
+                (first - 240) * 262144 + second * 4096 + third * 64 + bytes_at_raw(bytes, at + 3)
+                    - 128
+            }
+        }
+    }
 }
 
 let code_hex (n: Int) (width: Int): String =
@@ -656,7 +666,8 @@ let code_hex (n: Int) (width: Int): String =
     else { code_hex(n / 16, width - 1).concat("0123456789ABCDEF".slice(n % 16, n % 16 + 1)) }
 
 let unexpected_char (ctx: LexContext) (pos: Int) (c: String): Token = {
-    let n = char_code(c);
+    let bytes = c.as_bytes();
+    let n = source_unit_code(bytes, 0, bytes.len());
     // Codes also make invisible Unicode characters unambiguous without
     // requiring a Unicode printability table in the compiler.
     let shown = if n >= 32 && n <= 126 { "`${c}`" } else { "U+".concat(code_hex(n, 4)) };
@@ -1465,6 +1476,28 @@ let line_end_at (bytes: Bytes) (size: Int) (at: Int): Int =
         else { line_end_at(bytes, size, next) }
     }
 
+let diagnostic_run_end (bytes: Bytes) (limit: Int) (at: Int): Int =
+    if at >= limit { at }
+    else {
+        let next = unit_end(bytes, limit, at + 1);
+        let code = source_unit_code(bytes, at, next);
+        let tab = code == 9 && next == at + 1;
+        if (code < 32 && !tab) || (code >= 127 && code <= 159) { at }
+        else { diagnostic_run_end(bytes, limit, next) }
+    }
+
+// Replace a control unit with one visible scalar so an embedded NUL
+// cannot truncate the diagnostic and the caret keeps its column.
+let append_diagnostic_line (out: String) (bytes: Bytes) (from: Int) (limit: Int): String = {
+    let end = diagnostic_run_end(bytes, limit, from);
+    let line = append_byte_range(out, bytes, from, end);
+    if end == limit { line }
+    else {
+        let next = unit_end(bytes, limit, end + 1);
+        append_diagnostic_line(line.concat("�"), bytes, next, limit)
+    }
+}
+
 pub let fail_source
     (source: String)
     (loc: diagnostic.Location)
@@ -1489,26 +1522,21 @@ pub let fail_source
 pub let render_at (source: String) (path: String) (offset: Int) (msg: String): String = {
     let bytes = source.as_bytes();
     let lc = position_at(bytes, offset);
-    // Replace control characters with a single visible scalar so a NUL
-    // cannot truncate the diagnostic and the caret keeps its column.
-    let text = Array.concat_all(Array.map(chars_of(source_line_text(bytes, lc)), |c| {
-        let n = char_code(c);
-        if (n < 32 && c != "\t") || (n >= 127 && n <= 159) { "�" } else { c }
-    }));
     let gutter = lc.line.to_string();
     // The bar lines align under the line NUMBER, so their width follows
     // it -- byte-identical to `plum_syntax::error::CompileError`'s own
     // layout, so output from the two compilers can be diffed directly.
-    let pad = spaces(gutter.len());
-    "error: ${msg}\n"
+    let pad = String.repeat(" ", gutter.len());
+    let heading = "error: ${msg}\n"
         .concat("  --> ").concat(path).concat(":").concat(gutter).concat(":")
         .concat(lc.col.to_string()).concat("\n")
         .concat(pad).concat(" |\n")
-        .concat(gutter).concat(" | ").concat(text).concat("\n")
-        .concat(pad).concat(" | ").concat(spaces(lc.col - 1)).concat("^\n")
+        .concat(gutter).concat(" | ");
+    let end = line_end_at(bytes, bytes.len(), lc.byte);
+    let line = append_diagnostic_line(heading, bytes, lc.line_start, end);
+    line.concat("\n").concat(pad).concat(" | ")
+        .concat(String.repeat(" ", lc.col - 1)).concat("^\n")
 }
-
-let spaces (n: Int): String = if n <= 0 { "" } else { spaces(n - 1).concat(" ") }
 
 // --- Rendering (must match `plum_syntax::render::render_tokens`) ---
 
@@ -1768,6 +1796,14 @@ pub let test_source_positions_newlines (): Unit = {
     assert_eq(line_text("", 0), "");
     assert_eq(line_col("a", 0 - 1).col, 1);
     assert_eq(line_text("a", 0 - 1), "a")
+}
+
+pub let test_diagnostic_line_preserves_control_units_and_caret (): Unit = {
+    let raw = str_of_bytes_raw(Bytes.from_array([65, 9, 0, 194, 133, 66, 13, 10, 67]));
+    assert_eq(
+        render_at(raw, "raw.plum", 4, "example"),
+        "error: example\n  --> raw.plum:1:5\n  |\n1 | A\t��B\n  |     ^\n"
+    );
 }
 
 pub let test_source_newlines_comments_and_diagnostics (): Unit = {
