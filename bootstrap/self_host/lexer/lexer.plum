@@ -384,15 +384,13 @@ let escape_error (ctx: LexContext) (slash: Int) (msg: String): Int = {
     1
 }
 
+// scan_escape validates the scalar. This encoding always yields valid UTF-8.
 let scalar_string (n: Int): String = {
     let bs = if n <= 127 { [n] }
     else if n <= 2047 { [192 + n / 64, 128 + n % 64] }
     else if n <= 65535 { [224 + n / 4096, 128 + (n / 64) % 64, 128 + n % 64] }
     else { [240 + n / 262144, 128 + (n / 4096) % 64, 128 + (n / 64) % 64, 128 + n % 64] };
-    match Bytes.as_string(Bytes.from_array(bs)) {
-        Ok(s) => s,
-        Err(_) => "",
-    }
+    str_of_bytes_raw(Bytes.from_array(bs))
 }
 
 let scan_hex (chars: Array[String]) (pos: Int) (end: Int) (value: Int): Int =
