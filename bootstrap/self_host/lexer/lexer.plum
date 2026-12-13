@@ -126,6 +126,8 @@ let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
 
 let str_of_bytes_raw (bytes: Bytes): String = ""
 
+let parse_float_raw (text: String): Float = 0.0
+
 let ascii_upper (byte: Int): Bool = byte >= 65 && byte <= 90
 
 // chars_of groups continuation bytes with the first byte. A malformed
@@ -277,15 +279,15 @@ let scan_number_suffix (chars: Array[String]) (int_end: Int): Int = {
     scan_exponent(chars, mantissa_end)
 }
 
-let fail_float_range (ctx: LexContext) (pos: Int) (text: String): Unit =
-    fail_lex(ctx, pos, "float literal out of range: ".concat(text))
-
-let validate_float_span (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): Unit = {
+// The lexer has already checked the decimal grammar. Convert the normalized
+// text once and use the same range check for tokens and span-only scans.
+let read_float_literal (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): Float = {
     let text = number_text(chars, pos, end);
-    match String.parse_float(text) {
-        Ok(_) => (),
-        Err(_) => fail_float_range(ctx, pos, text),
-    }
+    let value = parse_float_raw(text);
+    if !Float.is_finite(value) {
+        fail_lex(ctx, pos, "float literal out of range: ".concat(text));
+    };
+    value
 }
 
 let fail_integer_range (ctx: LexContext) (pos: Int) (text: String): Unit =
@@ -325,14 +327,8 @@ let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult = 
     if end == int_end {
         LexResult { token: TokInt(read_integer_literal(ctx, chars, pos, end)), next_pos: end }
     } else {
-        let text = number_text(chars, pos, end);
-        match String.parse_float(text) {
-            Ok(f) => LexResult { token: TokFloat(f), next_pos: end },
-            Err(_) => {
-                fail_float_range(ctx, pos, text);
-                LexResult { token: TokFloat(0.0), next_pos: end }
-            },
-        }
+        let value = read_float_literal(ctx, chars, pos, end);
+        LexResult { token: TokFloat(value), next_pos: end }
     }
 }
 
@@ -340,7 +336,10 @@ let scan_number_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int = {
     let int_end = scan_digit_run(chars, pos);
     let end = scan_number_suffix(chars, int_end);
     if end == int_end { validate_integer_span(ctx, chars, pos, end) }
-    else { validate_float_span(ctx, chars, pos, end) };
+    else {
+        let _ = read_float_literal(ctx, chars, pos, end);
+        ()
+    };
     end
 }
 
@@ -1890,6 +1889,23 @@ pub let test_lossless_token_span_checks (): Unit = {
     for i in 0..expected.len() {
         assert_eq(token_text_at(chars, lexed, i), expected[i]);
     };
+}
+
+pub let test_float_tokens_use_decimal_rounding (): Unit = {
+    for pair in [
+        ["0_09.212_58e-0_8", "009.21258e-08"],
+        ["1.7976931348623157e308", "1.7976931348623157e308"],
+        ["4.9406564584124654e-324", "4.9406564584124654e-324"],
+        ["1e-9999", "1e-9999"],
+    ] {
+        let literal = pair[0];
+        let lexed = tokenize_spanned(literal);
+        match lexed.tokens[0] {
+            TokFloat(value) => assert_eq(Ok(value), String.parse_float(pair[1])),
+            _ => assert(false),
+        };
+        assert_eq(relex(literal), literal);
+    }
 }
 
 pub let test_matching_token_texts_preserves_spellings (): Unit = {
