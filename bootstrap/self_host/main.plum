@@ -2258,16 +2258,19 @@ let run_process (program: String) (args: Array[String]): Result[Process.ProcessR
 // error a user typed. Re-invoking THIS executable is the same trick
 // `cmd_test` uses -- no path to look up, and no chance of running a
 // different build than this one.
-let lsp_check (snapshot: LspSnapshot): Result[Option[lsp.Diagnostic], String] =
-    match lsp_run(["__check_diagnostics", snapshot.root]) {
+let check_worker_report (path: String): Result[diagnostic.Report, String] =
+    match lsp_run(["__check_diagnostics", path]) {
         Err(err) => Err(err),
-        Ok(r) => Result.map(
-            diagnostic.read_worker_report(r.exit_code, r.stdout),
-            |report|
-                if Array.is_empty(report.diagnostics) { None }
-                else { Some(lsp_compiler_diagnostic(report.diagnostics[0], snapshot)) }
-        ),
+        Ok(r) => diagnostic.read_worker_report(r.exit_code, r.stdout),
     }
+
+let lsp_check (snapshot: LspSnapshot): Result[Option[lsp.Diagnostic], String] =
+    Result.map(
+        check_worker_report(snapshot.root),
+        |report|
+            if Array.is_empty(report.diagnostics) { None }
+            else { Some(lsp_compiler_diagnostic(report.diagnostics[0], snapshot)) }
+    )
 
 let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): lsp.Diagnostic = {
     let point = lsp_compiler_point(d);
@@ -3135,7 +3138,7 @@ pub let plum_version (): String = compiler_metadata.version()
 let usage (): Unit = {
     println("plum ".concat(plum_version()));
     println(
-        "usage: plum (tokens|dump-tokens|ast|dump-ast|run|emit-llvm) <file> | check <file-or-project-dir> | build <project-dir> [-o <out>] [--release] [--trace] [--target <triple>] | test <project-dir> [--release] | highlight <file> | check-manifest <file> | fetch [<project-dir>] | vendor [<project-dir>] | cache (list|clean) | doc (<project-dir>|--stdlib) [-o <out>] [--html] [--with-deps] [--home \"Label=url\"] | new <name> | version | help | lsp | complete <project-dir>"
+        "usage: plum (tokens|dump-tokens|ast|dump-ast|run|emit-llvm) <file> | check <file-or-project-dir> [--diagnostics=json] | build <project-dir> [-o <out>] [--release] [--trace] [--target <triple>] | test <project-dir> [--release] | highlight <file> | check-manifest <file> | fetch [<project-dir>] | vendor [<project-dir>] | cache (list|clean) | doc (<project-dir>|--stdlib) [-o <out>] [--html] [--with-deps] [--home \"Label=url\"] | new <name> | version | help | lsp | complete <project-dir>"
     );
     println("");
     println("  --trace             a stack trace on stderr when the program dies.");
@@ -5822,6 +5825,18 @@ let check_project (path: String): Unit =
         codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(path) })
     )
 
+let check_project_json (path: String): Unit =
+    match check_worker_report(path) {
+        Ok(report) => {
+            diagnostic.write_report(report.diagnostics);
+            if !Array.is_empty(report.diagnostics) { Os.exit_with(1) }
+        },
+        Err(err) => {
+            Os.write_stderr("plum check: ${err}\n");
+            Os.exit_with(2)
+        },
+    }
+
 let main (): Unit = {
     buildcache.configure_profile(());
     let native_args = args();
@@ -5977,8 +5992,20 @@ let main (): Unit = {
         //
         // Reading the real thing costs ~20ms. The table cost four
         // wrong answers.
-        check_project(argv[1]);
-        println("ok");
+        let json_option = "--diagnostics=json";
+        let json_first = argv[1] == json_option;
+        if json_first || (argv.len() >= 3 && argv[2] == json_option) {
+            let path = if json_first { if argv.len() == 2 { "." } else { argv[2] } }
+            else { argv[1] };
+            if argv.len() > 3 || path == json_option {
+                Os.write_stderr("usage: plum check [<file-or-project-dir>] --diagnostics=json\n");
+                Os.exit_with(2)
+            };
+            check_project_json(path);
+        } else {
+            check_project(argv[1]);
+            println("ok");
+        };
     } else if argv[0] == "test" && Result.unwrap_or(Os.is_directory(argv[1]), false) {
         cmd_test(argv[1], build_options(argv, native_target()));
     } else if argv[0] == "build" && Result.unwrap_or(Os.is_directory(argv[1]), false) {

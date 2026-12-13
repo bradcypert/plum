@@ -109,10 +109,8 @@ pub enum PExpr {
     EIndex(PExpr, PExpr),
     EBlock(PBlock),
     EIf(PExpr, PBlock, Option[PExpr]),
-    // The `Int` is where the match's CLOSING BRACE is. A match's braces
-    // are not a `PBlock`, so without this nothing records them and a
-    // formatter can place the arms but not the `}` that ends them.
-    EMatch(PExpr, Array[MatchArmNode], Int),
+    // Closing brace and match keyword offsets, for formatting and diagnostics.
+    EMatch(PExpr, Array[MatchArmNode], Int, Int),
     EFor(PPattern, PExpr, PBlock),
     EClosure(Array[String], PExpr),
     EUnsafe(PBlock),
@@ -220,7 +218,10 @@ pub struct LetDefNode {
     pub generics: Array[GenericParamNode],
     pub params: Array[ParamNode],
     pub ret_ty: Option[Ty],
-    pub body: PExpr
+    pub body: PExpr,
+    // The source expression before contract lowering inserts synthetic nodes.
+    pub body_start: Int,
+    pub body_end: Int
 }
 
 pub struct StructFieldNode {
@@ -962,7 +963,9 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
             generics: generics_r.value,
             params: params_r.value,
             ret_ty: ret_r.value,
-            body: final_body
+            body: final_body,
+            body_start: offset_at(eq_pos),
+            body_end: end_offset_at(body_r.next_pos - 1)
         },
         next_pos: body_r.next_pos,
     }
@@ -2660,12 +2663,20 @@ let parse_match_expr (tokens: Array[lexer.Token]) (pos: Int): ExprResult = {
     let scrutinee_r = parse_expr_no_struct(tokens, pos + 1);
     let open = expect(tokens, scrutinee_r.next_pos, TokLBrace, "'{'");
     if check(tokens, open, TokRBrace) {
-        ExprResult { value: EMatch(scrutinee_r.value, [], offset_at(open)), next_pos: open + 1 }
+        ExprResult {
+            value: EMatch(scrutinee_r.value, [], offset_at(open), offset_at(pos)),
+            next_pos: open + 1
+        }
     }
     else {
         let arms_r = parse_match_arms_acc(tokens, open, []);
         ExprResult {
-            value: EMatch(scrutinee_r.value, arms_r.value, offset_at(arms_r.next_pos)),
+            value: EMatch(
+                scrutinee_r.value,
+                arms_r.value,
+                offset_at(arms_r.next_pos),
+                offset_at(pos)
+            ),
             next_pos: expect(tokens, arms_r.next_pos, TokRBrace, "'}'")
         }
     }
@@ -3129,7 +3140,7 @@ let render_expr (e: PExpr): String = match e {
         };
         sexpr(parts)
     },
-    EMatch(scrutinee, arms, _) => sexpr(
+    EMatch(scrutinee, arms, _, _) => sexpr(
         Array.concat(["match", render_expr(scrutinee)], Array.map(arms, |a| render_arm(a)))
     ),
     EFor(pattern, iter, body) => "(for ${render_pattern(pattern)} ${render_expr(iter)} ${render_block(body)})",

@@ -79,13 +79,15 @@ let infer_expected
                 no,
                 Some(expected)
             ),
-            EMatch(value, arms, _) => infer_match_expected(
+            EMatch(value, arms, close, start) => infer_match_expected(
                 p2,
                 state,
                 env,
                 acc,
                 value,
                 arms,
+                start,
+                close,
                 Some(expected)
             ),
             EArray(elems) => match expected {

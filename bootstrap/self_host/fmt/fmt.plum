@@ -77,7 +77,7 @@ let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit]
                 None => a2
             }
         },
-        EMatch(sc, arms, close) => arm_edits(
+        EMatch(sc, arms, close, _) => arm_edits(
             chars,
             arms,
             0,
