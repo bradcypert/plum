@@ -124,7 +124,13 @@ let pad_zeros (n: Int): Int = {
     if rem <= 56 { 56 - rem } else { 120 - rem }
 }
 
-/// Produces a sha256 encoded series of Bytes for a given input of Bytes.
+/// Returns the SHA-256 digest of `input` as 32 raw bytes.
+///
+/// Use `Crypto.sha256(input).to_hex()` for the 64-character lowercase
+/// hexadecimal digest. For text, pass `Bytes.from_string(text)` as the input.
+///
+/// Use SHA-256 to check integrity against a trusted digest. It is unsuitable
+/// for storing passwords.
 pub let sha256 (input: Bytes): Bytes = {
     let msg = padded(input.to_array());
     let mut h = H_INIT;
