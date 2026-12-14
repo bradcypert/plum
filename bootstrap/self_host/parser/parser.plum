@@ -161,7 +161,9 @@ pub struct MatchArmNode {
     pub pattern: PPattern,
     pub guard: Option[PExpr],
     pub body: PExpr,
-    pub start: Int
+    pub start: Int,
+    // Where a separator is needed, or -1 when the arm already has one.
+    pub comma_at: Int
 }
 
 // What a `select` arm waits for.
@@ -2699,14 +2701,16 @@ let parse_match_arms_acc
         } else { GuardResult { value: None, next_pos: if_b.next_pos } };
         let arrow_pos = expect(tokens, guard_r.next_pos, TokFatArrow, "'=>'");
         let body_r = parse_expr(tokens, arrow_pos);
-        note_offsets(offset_at(pos), end_offset_at(body_r.next_pos - 1));
+        let end = end_offset_at(body_r.next_pos - 1);
+        note_offsets(offset_at(pos), end);
+        let comma_b = bump_if(tokens, body_r.next_pos, TokComma);
         let new_acc = acc.push(MatchArmNode {
             pattern: pat_r.value,
             guard: guard_r.value,
             body: body_r.value,
-            start: offset_at(pos)
+            start: offset_at(pos),
+            comma_at: if comma_b.matched { 0 - 1 } else { end }
         });
-        let comma_b = bump_if(tokens, body_r.next_pos, TokComma);
         if !comma_b.matched { MatchArmsResult { value: new_acc, next_pos: comma_b.next_pos } }
         else { parse_match_arms_acc(tokens, comma_b.next_pos, new_acc) }
     }

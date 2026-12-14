@@ -1,0 +1,102 @@
+use lexer;
+use parser;
+use treefs;
+
+let missing_match_details
+    (p2: Program2)
+    (env: TyEnv)
+    (enum_name: String)
+    (missing: Array[String])
+    (last: parser.MatchArmNode)
+    (close: Int): JsonValue
+= {
+    let fields = [
+        JsonEntry {
+            key: "missingVariants",
+            value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
+        }
+    ];
+    let fix = if close < 0 || last.start < 0 || Option.is_some(tyenv_lookup(env, "todo")) { None }
+    else {
+        match find_sig(p2, "todo") {
+            Some(sig) if sig.module == parser.PRELUDE_MODULE() =>
+                match_arm_fix(p2, enum_name, missing, last, close),
+            _ => None,
+        }
+    };
+    JsonObject(
+        match fix {
+            Some(edits) => fields.push(JsonEntry { key: "fix", value: JsonArray(edits) }),
+            None => fields,
+        }
+    )
+}
+
+let match_arm_fix
+    (p2: Program2)
+    (enum_name: String)
+    (missing: Array[String])
+    (last: parser.MatchArmNode)
+    (close: Int): Option[Array[JsonValue]]
+= {
+    let qualifier = parser.display_type_name(enum_name);
+    // A bare lowercase tag would be parsed as a binding.
+    let can_qualify = match best_enum(p2.ctx, p2.current, qualifier) {
+        Some(info) => info.name == enum_name,
+        None => false,
+    };
+    if !can_qualify && Array.any(missing, |tag| !lexer.is_capitalized(tag)) { None }
+    else {
+        match treefs.read_source(err_path(())) {
+            Err(_) => None,
+            Ok(src) => {
+                let arms = Array.map(missing, |tag| {
+                    let bare = if lexer.is_capitalized(tag) { tag } else { "${qualifier}.${tag}" };
+                    let arity = ctx_variant_payload(p2.ctx, enum_name, tag).len();
+                    let pattern = if arity == 0 { bare }
+                    else { bare.concat("(").concat(String.repeat("_, ", arity - 1)).concat("_)") };
+                    "${pattern} => todo(\"implement ${tag}\"),"
+                });
+                Some(insert_match_arms(src, last, close, arms))
+            },
+        }
+    }
+}
+
+let insert_match_arms
+    (src: String)
+    (last: parser.MatchArmNode)
+    (close: Int)
+    (arms: Array[String]): Array[JsonValue]
+= {
+    let close_line = lexer.offset_of(src, lexer.line_col(src, close).line, 1);
+    let close_prefix = String.slice(src, close_line, close);
+    let own_line = String.trim(close_prefix) == "";
+    let at = if own_line { close_line } else { close };
+    let addition = if own_line {
+        let arm_line = lexer.offset_of(src, lexer.line_col(src, last.start).line, 1);
+        let arm_prefix = String.slice(src, arm_line, last.start);
+        let indent = if String.trim(arm_prefix) == "" { arm_prefix } else {
+            close_prefix.concat("    ")
+        };
+        let newline = match String.slice(src, close_line - 1, close_line) {
+            "\r" => "\r",
+            _ => if close_line >= 2 && String.slice(src, close_line - 2, close_line) == "\r\n" {
+                "\r\n"
+            } else { "\n" },
+        };
+        Array.concat_all(Array.map(arms, |arm| indent.concat(arm).concat(newline)))
+    } else {
+        let before = String.slice(src, close - 1, close);
+        let space = if before == " " || before == "\t" { "" } else { " " };
+        space.concat(Array.join(arms, " ")).concat(" ")
+    };
+    if last.comma_at < 0 { [match_insertion(at, addition)] }
+    else if last.comma_at == at { [match_insertion(at, ",".concat(addition))] }
+    else { [match_insertion(last.comma_at, ","), match_insertion(at, addition)] }
+}
+
+let match_insertion (offset: Int) (text: String): JsonValue = JsonObject([
+    JsonEntry { key: "offset", value: JsonNumber(offset.to_float()) },
+    JsonEntry { key: "text", value: JsonString(text) },
+])
