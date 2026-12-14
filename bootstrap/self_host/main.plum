@@ -2281,7 +2281,7 @@ let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): 
             Ok(src) => {
                 let original = snapshot_restore(snapshot, loc.path);
                 let positioned = lsp_position_diagnostic(point, loc, src, original);
-                lsp_bind_fix(positioned, src, lsp.path_to_uri(original))
+                lsp_bind_fix(positioned, d.fix, src, lsp.path_to_uri(original))
             },
         },
     }

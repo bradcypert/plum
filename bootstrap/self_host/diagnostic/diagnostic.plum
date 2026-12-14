@@ -15,7 +15,26 @@ pub struct Diagnostic {
     pub code: String,
     pub message: String,
     pub location: Option[Location],
-    pub data: JsonValue
+    pub data: JsonValue,
+    pub fix: Option[Fix]
+}
+
+// Edits use the diagnostic's source file and the same offsets as Location.
+pub struct SourceEdit {
+    pub start: Int,
+    pub end: Int,
+    pub text: String
+}
+
+pub struct Fix {
+    pub title: String,
+    pub edits: Array[SourceEdit]
+}
+
+pub let insertion (at: Int) (text: String): SourceEdit = SourceEdit {
+    start: at,
+    end: at,
+    text: text
 }
 
 enum Output {
@@ -59,6 +78,7 @@ pub let fail_load (code: String) (path: String) (message: String): Unit =
                 })
             },
             data: JsonNull,
+            fix: None,
         },
         |_unit| message
     )
@@ -83,31 +103,52 @@ pub let write_report (diagnostics: Array[Diagnostic]): Unit = {
     }
 }
 
-let encode (d: Diagnostic): JsonValue = JsonObject([
-    JsonEntry { key: "code", value: JsonString(d.code) },
-    JsonEntry { key: "message", value: JsonString(d.message) },
-    JsonEntry {
-        key: "location",
-        value: match d.location {
-            None => JsonNull,
-            Some(loc) => JsonObject([
-                // Paths may contain native filename bytes that cannot be encoded as JSON text.
-                JsonEntry {
-                    key: "pathHex",
-                    value: JsonString(Encoding.hex_encode(loc.path.as_bytes()))
-                },
-                JsonEntry { key: "start", value: JsonNumber(loc.start.to_float()) },
-                JsonEntry {
-                    key: "end",
-                    value: match loc.end {
-                        None => JsonNull,
-                        Some(end) => JsonNumber(end.to_float()),
-                    }
-                },
-            ]),
+let encode (d: Diagnostic): JsonValue = {
+    let fields = [
+        JsonEntry { key: "code", value: JsonString(d.code) },
+        JsonEntry { key: "message", value: JsonString(d.message) },
+        JsonEntry {
+            key: "location",
+            value: match d.location {
+                None => JsonNull,
+                Some(loc) => JsonObject([
+                    // Paths may contain native filename bytes that cannot be encoded as JSON text.
+                    JsonEntry {
+                        key: "pathHex",
+                        value: JsonString(Encoding.hex_encode(loc.path.as_bytes()))
+                    },
+                    JsonEntry { key: "start", value: JsonNumber(loc.start.to_float()) },
+                    JsonEntry {
+                        key: "end",
+                        value: match loc.end {
+                            None => JsonNull,
+                            Some(end) => JsonNumber(end.to_float()),
+                        }
+                    },
+                ]),
+            }
+        },
+        JsonEntry { key: "data", value: d.data },
+    ];
+    JsonObject(
+        match d.fix {
+            None => fields,
+            Some(fix) => fields.push(JsonEntry { key: "fix", value: encode_fix(fix) }),
         }
+    )
+}
+
+let encode_fix (fix: Fix): JsonValue = JsonObject([
+    JsonEntry { key: "title", value: JsonString(fix.title) },
+    JsonEntry {
+        key: "edits",
+        value: JsonArray(Array.map(fix.edits, |edit|
+            JsonObject([
+                JsonEntry { key: "start", value: JsonNumber(edit.start.to_float()) },
+                JsonEntry { key: "end", value: JsonNumber(edit.end.to_float()) },
+                JsonEntry { key: "text", value: JsonString(edit.text) },
+            ])))
     },
-    JsonEntry { key: "data", value: d.data },
 ])
 
 let read_report (text: String): Result[Report, String] = {
@@ -147,17 +188,37 @@ let path_decoder (): Json.Decoder[String] = Json.and_then(Json.string(()), |path
     }
 })
 
-let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map4(
-    Json.field("code", Json.string(())),
-    Json.field("message", Json.string(())),
-    Json.field("location", Json.nullable(location_decoder(()))),
-    Json.field("data", Json.value(())),
-    |code, message, location, data| Diagnostic {
-        code: code,
-        message: message,
-        location: location,
-        data: data
-    }
+let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map2(
+    Json.map4(
+        Json.field("code", Json.string(())),
+        Json.field("message", Json.string(())),
+        Json.field("location", Json.nullable(location_decoder(()))),
+        Json.field("data", Json.value(())),
+        |code, message, location, data| Diagnostic {
+            code: code,
+            message: message,
+            location: location,
+            data: data,
+            fix: None
+        }
+    ),
+    Json.optional_field("fix", fix_decoder(())),
+    |d, fix| Diagnostic { fix: fix, ..d }
+)
+
+let fix_decoder (): Json.Decoder[Fix] = Json.map2(
+    Json.field("title", Json.string(())),
+    Json.field("edits", Json.list(Json.map3(
+        Json.field("start", Json.int(())),
+        Json.field("end", Json.int(())),
+        Json.field("text", Json.string(())),
+        |start, end, text| SourceEdit {
+            start: start,
+            end: end,
+            text: text
+        }
+    ))),
+    |title, edits| Fix { title: title, edits: edits }
 )
 
 let location_decoder (): Json.Decoder[Location] = {

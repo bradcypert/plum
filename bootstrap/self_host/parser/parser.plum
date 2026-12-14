@@ -404,6 +404,7 @@ let fail (msg: String): Unit =
             message: msg,
             location: None,
             data: JsonNull,
+            fix: None,
         },
         |_unit| msg
     )
@@ -580,21 +581,29 @@ pub let end_offset_at (pos: Int): Int = {
 
 pub let current_path (unit: Unit): String = CTX.get().path
 
-let fail_at (pos: Int) (msg: String): Unit = {
+let fail_at (pos: Int) (msg: String): Unit = fail_parse_at(pos, "PARSE_ERROR", msg, None)
+
+let fail_parse_at
+    (pos: Int)
+    (code: String)
+    (msg: String)
+    (fix: Option[diagnostic.Fix]): Unit
+= {
     let ctx = CTX.get();
     if ctx.source == "" || pos < 0 || pos >= ctx.starts.len() { fail(msg) }
     else {
         let start = ctx.starts[pos];
         let end = end_offset_at(pos);
-        lexer.fail_source(
+        lexer.fail_source_with_fix(
             ctx.source,
             diagnostic.Location {
                 path: ctx.path,
                 start: start,
                 end: if end >= start { Some(end) } else { None },
             },
-            "PARSE_ERROR",
-            msg
+            code,
+            msg,
+            fix
         )
     }
 }
@@ -2699,7 +2708,7 @@ let parse_match_arms_acc
             let g = parse_expr(tokens, if_b.next_pos);
             GuardResult { value: Some(g.value), next_pos: g.next_pos }
         } else { GuardResult { value: None, next_pos: if_b.next_pos } };
-        let arrow_pos = expect(tokens, guard_r.next_pos, TokFatArrow, "'=>'");
+        let arrow_pos = expect_match_arrow(tokens, guard_r.next_pos);
         let body_r = parse_expr(tokens, arrow_pos);
         let end = end_offset_at(body_r.next_pos - 1);
         note_offsets(offset_at(pos), end);
@@ -2716,6 +2725,43 @@ let parse_match_arms_acc
     }
 
 struct GuardResult { value: Option[PExpr], next_pos: Int }
+
+let expect_match_arrow (tokens: Array[lexer.Token]) (pos: Int): Int =
+    if check(tokens, pos, TokFatArrow) { pos + 1 }
+    else {
+        let msg = "expected '=>', found ${lexer.render_token(tokens[pos])}";
+        let at = end_offset_at(pos - 1);
+        let body = offset_at(pos);
+        if at >= 0 && body >= at && can_start_match_body(tokens[pos])
+            && !match_body_has_arrow(tokens, pos, 0) {
+                let text = if body == at { " => " } else { " =>" };
+                fail_parse_at(pos, "MISSING_MATCH_ARM_ARROW", msg, Some(diagnostic.Fix {
+                    title: "Insert `=>`",
+                    edits: [diagnostic.insertion(at, text)]
+                }))
+            } else { fail_at(pos, msg) };
+        pos
+    }
+
+let can_start_match_body (token: lexer.Token): Bool = match token {
+    TokInt(_) | TokFloat(_) | TokStr(_) | TokInterpStr(_) | TokBuiltin(_) | TokTrue | TokFalse
+        | TokIdent(_) | TokLParen | TokLBracket | TokLBrace | TokIf | TokMatch | TokSelect | TokFor
+        | TokPipe | TokOrOr | TokUnsafe | TokSpawn | TokMinus | TokBang | TokTilde => true,
+    _ => false,
+}
+
+// A top-level arrow before the end of the arm suggests the token belongs
+// to a following arm. A nested match or select can have its own arrows.
+let match_body_has_arrow (tokens: Array[lexer.Token]) (pos: Int) (depth: Int): Bool =
+    match tokens[pos] {
+        TokEof => false,
+        TokComma if depth == 0 => false,
+        TokFatArrow if depth == 0 => true,
+        TokLParen | TokLBracket | TokLBrace => match_body_has_arrow(tokens, pos + 1, depth + 1),
+        TokRParen | TokRBracket | TokRBrace =>
+            if depth == 0 { false } else { match_body_has_arrow(tokens, pos + 1, depth - 1) },
+        _ => match_body_has_arrow(tokens, pos + 1, depth),
+    }
 
 let parse_select_expr (tokens: Array[lexer.Token]) (pos: Int): ExprResult = {
     let open = expect(tokens, pos + 1, TokLBrace, "'{'");

@@ -262,6 +262,7 @@ let unique_name
                         end: Some(offset + String.char_len(token)),
                     }),
                     data: JsonNull,
+                    fix: None,
                 },
                 |_unit| lexer.render_at(src, path, offset, message)
                     .concat("\n")

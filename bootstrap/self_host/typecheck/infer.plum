@@ -1500,7 +1500,8 @@ let check_fn_body
                             },
                         ]),
                         def.body_start,
-                        def.body_end
+                        def.body_end,
+                        None
                     );
                     r.subst
                 },
@@ -4850,6 +4851,7 @@ let fail_callback_return
             JsonEntry { key: "expected", value: JsonString(expected) },
             JsonEntry { key: "actual", value: JsonString(actual) },
         ]),
+        fix: None,
     })
 }
 
@@ -6656,16 +6658,22 @@ let check_exhaustive
                             "match is not exhaustive — missing variant(s): ".concat(
                                 join_tags(missing, 0, "")
                             ),
-                            missing_match_details(
+                            JsonObject([
+                                JsonEntry {
+                                    key: "missingVariants",
+                                    value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
+                                }
+                            ]),
+                            start,
+                            close + 1,
+                            missing_match_fix(
                                 p2,
                                 env,
                                 enum_name,
                                 missing,
                                 source_arms[source_arms.len() - 1],
                                 close
-                            ),
-                            start,
-                            close + 1
+                            )
                         )
                     }
                 },

@@ -1,43 +1,31 @@
+use diagnostic;
 use lexer;
 use parser;
 use treefs;
 
-let missing_match_details
+let missing_match_fix
     (p2: Program2)
     (env: TyEnv)
     (enum_name: String)
     (missing: Array[String])
     (last: parser.MatchArmNode)
-    (close: Int): JsonValue
-= {
-    let fields = [
-        JsonEntry {
-            key: "missingVariants",
-            value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
-        }
-    ];
-    let fix = if close < 0 || last.start < 0 || Option.is_some(tyenv_lookup(env, "todo")) { None }
+    (close: Int): Option[diagnostic.Fix]
+=
+    if close < 0 || last.start < 0 || Option.is_some(tyenv_lookup(env, "todo")) { None }
     else {
         match find_sig(p2, "todo") {
             Some(sig) if sig.module == parser.PRELUDE_MODULE() =>
                 match_arm_fix(p2, enum_name, missing, last, close),
             _ => None,
         }
-    };
-    JsonObject(
-        match fix {
-            Some(edits) => fields.push(JsonEntry { key: "fix", value: JsonArray(edits) }),
-            None => fields,
-        }
-    )
-}
+    }
 
 let match_arm_fix
     (p2: Program2)
     (enum_name: String)
     (missing: Array[String])
     (last: parser.MatchArmNode)
-    (close: Int): Option[Array[JsonValue]]
+    (close: Int): Option[diagnostic.Fix]
 = {
     let qualifier = parser.display_type_name(enum_name);
     // A bare lowercase tag would be parsed as a binding.
@@ -57,7 +45,10 @@ let match_arm_fix
                     else { bare.concat("(").concat(String.repeat("_, ", arity - 1)).concat("_)") };
                     "${pattern} => todo(\"implement ${tag}\"),"
                 });
-                Some(insert_match_arms(src, last, close, arms))
+                Some(diagnostic.Fix {
+                    title: "Add missing match arms",
+                    edits: insert_match_arms(src, last, close, arms)
+                })
             },
         }
     }
@@ -67,7 +58,7 @@ let insert_match_arms
     (src: String)
     (last: parser.MatchArmNode)
     (close: Int)
-    (arms: Array[String]): Array[JsonValue]
+    (arms: Array[String]): Array[diagnostic.SourceEdit]
 = {
     let close_line = lexer.offset_of(src, lexer.line_col(src, close).line, 1);
     let close_prefix = String.slice(src, close_line, close);
@@ -91,12 +82,7 @@ let insert_match_arms
         let space = if before == " " || before == "\t" { "" } else { " " };
         space.concat(Array.join(arms, " ")).concat(" ")
     };
-    if last.comma_at < 0 { [match_insertion(at, addition)] }
-    else if last.comma_at == at { [match_insertion(at, ",".concat(addition))] }
-    else { [match_insertion(last.comma_at, ","), match_insertion(at, addition)] }
+    if last.comma_at < 0 { [diagnostic.insertion(at, addition)] }
+    else if last.comma_at == at { [diagnostic.insertion(at, ",".concat(addition))] }
+    else { [diagnostic.insertion(last.comma_at, ","), diagnostic.insertion(at, addition)] }
 }
-
-let match_insertion (offset: Int) (text: String): JsonValue = JsonObject([
-    JsonEntry { key: "offset", value: JsonNumber(offset.to_float()) },
-    JsonEntry { key: "text", value: JsonString(text) },
-])

@@ -235,8 +235,17 @@ def check_type_diagnostics(compiler):
                 path.write_bytes(source.encode())
                 expected = check_report(compiler, path, 2)
                 [worker] = expected["diagnostics"]
-                details = {key: value for key, value in worker["data"].items() if key != "fix"}
-                assert (worker.get("code"), details, worker["message"]) == (code, data, message), worker
+                assert (worker.get("code"), worker.get("data"), worker["message"]) == (code, data, message), worker
+                if code == "NON_EXHAUSTIVE_MATCH":
+                    fix = worker["fix"]
+                    assert fix["title"] == "Add missing match arms", fix
+                    assert [edit["text"] for edit in fix["edits"]] == [
+                        ",", '        Done => todo("implement Done"),\n'
+                             '        Busy => todo("implement Busy"),\n',
+                    ], fix
+                    assert all(edit["start"] == edit["end"] for edit in fix["edits"]), fix
+                else:
+                    assert "fix" not in worker, worker
                 location = worker["location"]
                 assert (location["start"], location["end"]) == (start, end), worker
                 assert cli_json_report(compiler, 1, native_path(path), "--diagnostics=json") == expected
@@ -317,6 +326,20 @@ def check_match_quick_fixes(compiler):
             prefix = lines[index].encode("utf-16-le")[:2 * position["character"]]
             return sum(len(line) for line in lines[:index]) + len(prefix.decode("utf-16-le"))
 
+        def apply_action(source, version, action, title):
+            assert action["title"] == title and action["kind"] == "quickfix", action
+            [change] = action["edit"]["documentChanges"]
+            assert change["textDocument"] == {**document, "version": version}, change
+            insertions = []
+            for edit in change["edits"]:
+                start = offset(source, edit["range"]["start"])
+                assert start == offset(source, edit["range"]["end"]), edit
+                insertions.append((start, edit["newText"]))
+            fixed = source
+            for start, new_text in sorted(insertions, reverse=True):
+                fixed = fixed[:start] + new_text + fixed[start:]
+            return fixed
+
         try:
             caps = client.request("initialize", {
                 "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
@@ -330,17 +353,7 @@ def check_match_quick_fixes(compiler):
                 outside = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
                 assert actions(diagnostic, range_override=outside) == []
                 [action] = actions(diagnostic)
-                assert action["title"] == "Add missing match arms" and action["kind"] == "quickfix", action
-                [change] = action["edit"]["documentChanges"]
-                assert change["textDocument"] == {**document, "version": version}, change
-                insertions = []
-                for edit in change["edits"]:
-                    start = offset(source, edit["range"]["start"])
-                    assert start == offset(source, edit["range"]["end"]), edit
-                    insertions.append((start, edit["newText"]))
-                fixed = source
-                for start, new_text in sorted(insertions, reverse=True):
-                    fixed = fixed[:start] + new_text + fixed[start:]
+                fixed = apply_action(source, version, action, "Add missing match arms")
                 assert 'Busy(_, _) => todo("implement Busy"),' in fixed, fixed
                 assert 'State.paused => todo("implement paused"),' in fixed, fixed
                 assert fixed.count("\n") == fixed.count("\r\n"), fixed
@@ -369,6 +382,51 @@ def check_match_quick_fixes(compiler):
             shadowed = cases[0].replace('let label = "😀";', 'let todo = 1;')
             [diagnostic] = check_source(shadowed, 10)
             assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH" and actions(diagnostic) == [], diagnostic
+
+            arrow_cases = (
+                ('let f (x: Bool): Int = { let label = "😀"; match x { true 1, false => 0 } }\r\n',
+                 "true 1", "true => 1"),
+                ("let f (x: Bool): Int = match x {\r\n"
+                 "    true if x // keep this comment\r\n"
+                 "        match x { true => 1, false => 0 },\r\n"
+                 "    _ => 0,\r\n}\r\n",
+                 "true if x //", "true if x => //"),
+                ('let f (x: Bool): String = match x { true"yes", false => "no" }\n',
+                 'true"yes"', 'true => "yes"'),
+            )
+            worker_source = root / "arrow.plum"
+            for index, (source, before, after) in enumerate(arrow_cases):
+                version = 11 + 2 * index
+                [diagnostic] = check_source(source, version)
+                assert diagnostic["code"] == "MISSING_MATCH_ARM_ARROW", diagnostic
+                assert "expected '=>'" in diagnostic["message"], diagnostic
+                assert actions(diagnostic, "refactor") == []
+                [action] = actions(diagnostic)
+                fixed = apply_action(source, version, action, "Insert `=>`")
+                assert fixed == source.replace(before, after, 1), fixed
+
+                worker_source.write_bytes(source.encode())
+                [worker] = check_report(compiler, worker_source, 2)["diagnostics"]
+                assert worker["code"] == diagnostic["code"] and worker["data"] is None, worker
+                [edit] = worker["fix"]["edits"]
+                assert worker["fix"]["title"] == action["title"], worker
+                assert edit["start"] == edit["end"], edit
+                at = edit["start"]
+                assert source[:at] + edit["text"] + source[at:] == fixed, edit
+
+                assert check_source(fixed, version + 1) == []
+                assert actions(diagnostic) == []
+                assert path.read_bytes() == disk.encode(), path
+
+            no_body = (
+                "let f (x: Bool): Int = match x { true }\n",
+                "let f (x: Bool): Int = match x { true",
+                "let f (x: Bool): Int = match x { true\n false => 0 }\n",
+            )
+            for version, source in enumerate(no_body, start=17):
+                [diagnostic] = check_source(source, version)
+                assert diagnostic["code"] == "PARSE_ERROR" and actions(diagnostic) == [], diagnostic
+
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)
