@@ -1,17 +1,9 @@
-/// SHA-256, the digest a package manifest pins.
-///
-/// CRYPTOGRAPHIC, unlike `String.hash`, which is FNV-1a for bucketing
-/// and says so. Use this one when the answer has to mean something to
-/// somebody else.
-///
-/// Pure Plum: no shim, no C, no platform branch. It is writable at all
-/// because `Int.wrapping_add` and the bitwise operators exist, and
-/// `wrapping_add` was added in 0.0.29 precisely because hashing needs
-/// it. `Int` is 64 bits, so the 32-bit lanes are masked explicitly.
-///
-/// Checked against all four of NIST's published vectors, which is
-/// firmer ground than most things here get: the expected answer is what
-/// the standard says rather than what this compiler produced last time.
+use NativeBuffer;
+
+// SHA-256 stays in Plum. Read complete blocks directly from Bytes, so
+// hashing large inputs never materializes a full Array[Int] of bytes.
+let bytes_at_raw (b: Bytes) (i: Int): Int = 0
+
 let MASK: Int = 4294967295
 
 // Generated from the spec, not transcribed: the first 32 bits of the
@@ -107,8 +99,9 @@ let ssig1 (x: Int): Int = rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
 
 // The padded message: the bytes, a 0x80, zeros until the length is 56
 // mod 64, then the ORIGINAL bit length as 8 big-endian bytes.
-let padded (data: Array[Int]): Array[Int] = {
-    let bitlen = data.len() * 8;
+let padded (tail: Bytes) (length: Int): Bytes = {
+    let data = tail.to_array();
+    let bitlen = Int.wrapping_mul(length, 8);
     let mut out = data.push(128);
     for i in 0..pad_zeros(data.len()) {
         out = out.push(0);
@@ -116,12 +109,69 @@ let padded (data: Array[Int]): Array[Int] = {
     for i in 0..8 {
         out = out.push((bitlen >> ((7 - i) * 8)) & 255);
     };
-    out
+    Bytes.from_array(out)
 }
 
 let pad_zeros (n: Int): Int = {
     let rem = (n + 1) % 64;
     if rem <= 56 { 56 - rem } else { 120 - rem }
+}
+
+/// An immutable SHA-256 computation. Keeps only the chaining words, the
+/// byte count and up to 63 unprocessed bytes. Start with `sha256_init()`.
+pub struct Sha256 {
+    words: Array[Int],
+    tail: Bytes,
+    length: Int
+}
+
+/// Start a SHA-256 digest of an empty message.
+pub let sha256_init (): Sha256 = Sha256 {
+    words: H_INIT,
+    tail: Bytes.empty(),
+    length: 0
+}
+
+/// Return the state after appending `chunk`. Keep the return value for
+/// the next call. Empty chunks are allowed. Panics if the total reaches
+/// 2^61 bytes, the SHA-256 message length limit.
+pub let sha256_update (state: Sha256) (chunk: Bytes): Sha256 = {
+    let n = chunk.len();
+    assert(n <= 2305843009213693951 - state.length);
+    let length = state.length + n;
+    let need = 64 - state.tail.len();
+    if n == 0 { state }
+    else if n < need {
+        Sha256 {
+            words: state.words,
+            tail: state.tail.concat(chunk),
+            length: length
+        }
+    }
+    else {
+        let mut words = state.words;
+        let mut offset = 0;
+        if need < 64 {
+            words = block(state.tail.concat(chunk.slice(0, need)), 0, words);
+            offset = need;
+        };
+        let blocks = (n - offset) / 64;
+        for i in 0..blocks {
+            words = block(chunk, offset + i * 64, words);
+        };
+        Sha256 {
+            words: words,
+            tail: chunk.slice(offset + blocks * 64, n),
+            length: length
+        }
+    }
+}
+
+/// Return the 32-byte digest so far. The state can still be reused.
+pub let sha256_finish (state: Sha256): Bytes = {
+    let last = padded(state.tail, state.length);
+    let words = block(last, 0, state.words);
+    digest(if last.len() == 64 { words } else { block(last, 64, words) })
 }
 
 /// Returns the SHA-256 digest of `input` as 32 raw bytes.
@@ -131,16 +181,10 @@ let pad_zeros (n: Int): Int = {
 ///
 /// Use SHA-256 to check integrity against a trusted digest. It is unsuitable
 /// for storing passwords.
-pub let sha256 (input: Bytes): Bytes = {
-    let msg = padded(input.to_array());
-    let mut h = H_INIT;
-    for b in 0..(msg.len() / 64) {
-        h = block(msg, b * 64, h);
-    };
-    digest(h)
-}
+pub let sha256 (input: Bytes): Bytes =
+    sha256_finish(sha256_update(sha256_init(), input))
 
-let block (msg: Array[Int]) (at: Int) (h: Array[Int]): Array[Int] = {
+let block (msg: Bytes) (at: Int) (h: Array[Int]): Array[Int] = {
     let w = schedule(msg, at);
     let mut s = h;
     for t in 0..64 {
@@ -155,14 +199,13 @@ let block (msg: Array[Int]) (at: Int) (h: Array[Int]): Array[Int] = {
 
 // The 64-entry message schedule: sixteen big-endian words from the
 // block, then forty-eight derived from them.
-let schedule (msg: Array[Int]) (at: Int): Array[Int] = {
+let schedule (msg: Bytes) (at: Int): Array[Int] = {
     let mut w = [];
     for i in 0..16 {
+        let p = at + i * 4;
         w = w.push(
-            (
-                (msg[at + i * 4] << 24) | (msg[at + i * 4 + 1] << 16)
-                    | (msg[at + i * 4 + 2] << 8) | msg[at + i * 4 + 3]
-            ) & MASK
+            (bytes_at_raw(msg, p) << 24) | (bytes_at_raw(msg, p + 1) << 16)
+                | (bytes_at_raw(msg, p + 2) << 8) | bytes_at_raw(msg, p + 3)
         );
     };
     for i in 16..64 {
@@ -187,3 +230,103 @@ let digest (h: Array[Int]): Bytes = {
     Bytes.from_array(out)
 }
 
+extern "C" {
+    fn plum_random_bytes(out: RawCStr, capacity: Int) -> Int;
+    fn tls_secure_equal(a: CStr, b: CStr, length: Int) -> Int;
+    fn tls_sha512(input: CStr, length: Int, out: RawCStr, capacity: Int) -> Int;
+    fn tls_hmac_sha256(
+        key: CStr,
+        key_len: Int,
+        message: CStr,
+        message_len: Int,
+        out: RawCStr,
+        capacity: Int
+    ) -> Int;
+    fn tls_hkdf_sha256(
+        ikm: CStr,
+        ikm_len: Int,
+        salt: CStr,
+        salt_len: Int,
+        info: CStr,
+        info_len: Int,
+        out: RawCStr,
+        capacity: Int
+    ) -> Int;
+}
+
+// Each native operation fills exactly the requested length on success.
+// A failed call never commits or returns a partially written buffer.
+let output
+    (size: Int)
+    (operation: String)
+    (fill: (RawCStr, Int) -> Int): Result[Bytes, String] =
+    if size == 0 { Ok(Bytes.empty()) }
+    else {
+        match NativeBuffer.create(size) {
+            Err(e) => Err(e),
+            Ok(buffer) => match unsafe {
+                NativeBuffer.with_mut(buffer, |pointer, capacity| {
+                    if fill(pointer, capacity) == 0 { Ok(capacity) }
+                    else { Err(operation.concat(": native operation failed")) }
+                })
+            } {
+                Err(e) => Err(e),
+                Ok(_) => NativeBuffer.copy_out(buffer),
+            },
+        }
+    }
+
+/// Return `n` cryptographically secure random bytes from the operating
+/// system. Use for tokens, keys and salts. Zero returns empty bytes.
+/// Negative lengths, allocation failure and OS errors return Err.
+pub let random_bytes (n: Int): Result[Bytes, String] =
+    if n < 0 { Err("Crypto.random_bytes: negative length") }
+    else {
+        output(n, "Crypto.random_bytes", |p, cap| unsafe { plum_random_bytes(p, cap) })
+    }
+
+/// Compare authentication tags or other fixed-length secrets. For equal
+/// lengths Mbed TLS compares in constant time with respect to byte values.
+/// Different lengths return false immediately, so lengths must be public.
+pub let secure_equal (a: Bytes) (b: Bytes): Bool =
+    a.len() == b.len() && unsafe { tls_secure_equal(a.as_cstr(), b.as_cstr(), a.len()) == 1 }
+
+/// Return the 64 raw bytes of the SHA-512 digest. Returns Err if the
+/// output buffer cannot be allocated or the native hash fails.
+pub let sha512 (input: Bytes): Result[Bytes, String] =
+    output(64, "Crypto.sha512", |p, cap| unsafe {
+        tls_sha512(input.as_cstr(), input.len(), p, cap)
+    })
+
+/// Authenticate the exact bytes of `message` with a secret `key` (RFC 2104).
+/// Returns a 32-byte tag or Err on allocation or native failure. Compare
+/// the tag to a received value with `Crypto.secure_equal`.
+pub let hmac_sha256 (key: Bytes) (message: Bytes): Result[Bytes, String] =
+    output(32, "Crypto.hmac_sha256", |p, cap| unsafe {
+        tls_hmac_sha256(key.as_cstr(), key.len(), message.as_cstr(), message.len(), p, cap)
+    })
+
+/// Derive `length` bytes from high-entropy input key material using HKDF
+/// extract and expand (RFC 5869). Use a distinct `info` for each purpose.
+/// Pass `Bytes.empty()` for omitted salt or info. Unsuitable for passwords.
+/// Returns Err for lengths outside 0..8160 (inclusive) or native failure.
+pub let hkdf_sha256
+    (ikm: Bytes)
+    (salt: Bytes)
+    (info: Bytes)
+    (length: Int): Result[Bytes, String] =
+    if length < 0 || length > 255 * 32 { Err("Crypto.hkdf_sha256: invalid output length") }
+    else {
+        output(length, "Crypto.hkdf_sha256", |p, cap| unsafe {
+            tls_hkdf_sha256(
+                ikm.as_cstr(),
+                ikm.len(),
+                salt.as_cstr(),
+                salt.len(),
+                info.as_cstr(),
+                info.len(),
+                p,
+                cap
+            )
+        })
+    }

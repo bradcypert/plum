@@ -50,7 +50,7 @@ let cg_std_needs (name: String): Array[String] =
     // in turn needs `Encoding` -- which `cg_close_needs` closes over,
     // so this does not have to name it.
     if name == "Http" { ["Net", "Url"] }
-    else if name == "Net" { ["NativeBuffer"] }
+    else if name == "Net" || name == "Crypto" { ["NativeBuffer"] }
     // `Url` percent-encodes and percent-decodes query values, and does
     // it by CALLING `Encoding` rather than carrying a second encoder --
     // the thing #26 was split out to avoid.

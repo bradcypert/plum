@@ -159,6 +159,16 @@ with tempfile.TemporaryDirectory(prefix='plum-native-deps-') as tmp:
         'let main (): Unit = { unsafe { tls_close(0) }; println(7) }\n')
     built(direct, 'tls', '--native-deps', 'none')
 
+    # Crypto's SHA-256 stays independent of the optional Mbed TLS archive.
+    crypto = work / 'crypto_app'
+    crypto.mkdir()
+    manifest(crypto, '[]')
+    source = crypto / 'main.plum'
+    source.write_text('use Crypto;\nlet main (): Unit = println(Crypto.sha256(Bytes.empty()).len())\n')
+    invoke('run', crypto, selection='none', output='32\n')
+    source.write_text('use Crypto;\nlet main (): Unit = println(Crypto.secure_equal(Bytes.empty(), Bytes.empty()))\n')
+    invoke('run', crypto, selection='tls', output='true\n')
+
     for declaration in ('false', '[1]', '["openssl"]', '["tls", "tls"]'):
         manifest(plain, declaration)
         invoke('check-manifest', plain / 'plum.pkg', ok=False)

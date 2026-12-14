@@ -6,7 +6,16 @@ Every declaration, linked to the page that documents it.
 
 ## [Crypto](Crypto.md)
 
+- [`struct Sha256`](Crypto.md#Sha256)
+- [`let sha256_init (): Sha256`](Crypto.md#sha256_init)
+- [`let sha256_update (state: Sha256) (chunk: Bytes): Sha256`](Crypto.md#sha256_update)
+- [`let sha256_finish (state: Sha256): Bytes`](Crypto.md#sha256_finish)
 - [`let sha256 (input: Bytes): Bytes`](Crypto.md#sha256)
+- [`let random_bytes (n: Int): Result[Bytes, String]`](Crypto.md#random_bytes)
+- [`let secure_equal (a: Bytes) (b: Bytes): Bool`](Crypto.md#secure_equal)
+- [`let sha512 (input: Bytes): Result[Bytes, String]`](Crypto.md#sha512)
+- [`let hmac_sha256 (key: Bytes) (message: Bytes): Result[Bytes, String]`](Crypto.md#hmac_sha256)
+- [`let hkdf_sha256 (ikm: Bytes) (salt: Bytes) (info: Bytes) (length: Int): Result[Bytes, String]`](Crypto.md#hkdf_sha256)
 
 ## [Encoding](Encoding.md)
 
