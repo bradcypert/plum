@@ -31,6 +31,10 @@ A location contains `pathHex`, the hex-encoded native path bytes, plus
 The end is exclusive or `null` when the compiler only knows the start.
 Return-type mismatches include `data.expected` and `data.actual`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
+When the compiler can offer a quick fix, the diagnostic also has a `fix`
+object with a `title` and a list of `edits`. Each edit has `start`, `end`,
+and replacement `text` for the diagnostic's source file. An insertion has
+equal `start` and `end` offsets.
 
 Exit status `0` means the check passed and `1` means it reported an
 error. If the check cannot produce a report or the invocation is
@@ -114,6 +118,9 @@ For a non-exhaustive match, choose **Add missing match arms** from your
 editor's quick fixes. Plum inserts each missing variant with wildcards
 for its payload and a typed `todo` body. A stub terminates the program
 with its message if reached.
+
+If a match arm has a missing `=>` and the parser can identify the arm body,
+choose **Insert `=>`** to add the arrow after the pattern or guard.
 
 ## Debug and release builds
 

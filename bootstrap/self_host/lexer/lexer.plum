@@ -1501,7 +1501,14 @@ pub let fail_source
     (source: String)
     (loc: diagnostic.Location)
     (code: String)
-    (message: String): Unit
+    (message: String): Unit = fail_source_with_fix(source, loc, code, message, None)
+
+pub let fail_source_with_fix
+    (source: String)
+    (loc: diagnostic.Location)
+    (code: String)
+    (message: String)
+    (fix: Option[diagnostic.Fix]): Unit
 =
     diagnostic.fail(
         diagnostic.Diagnostic {
@@ -1509,6 +1516,7 @@ pub let fail_source
             message: message,
             location: if loc.path == "" { None } else { Some(loc) },
             data: JsonNull,
+            fix: fix,
         },
         |_unit| render_at(source, loc.path, loc.start, message)
     )
