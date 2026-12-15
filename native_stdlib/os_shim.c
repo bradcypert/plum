@@ -42,6 +42,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <bcrypt.h>
 #include <winternl.h>
 #include <winioctl.h>
 #include <direct.h>
@@ -58,6 +59,11 @@
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <sys/random.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/syscall.h>
 #endif
 
 #if defined(__linux__) && defined(__has_include)
@@ -317,7 +323,6 @@ const char *plum_cache_temp(const char *root) {
 // selects instead of approximating DLL search rules with SearchPath. Support
 // the MSYS2 MINGW64 layout only; unknown layouts/modules/delay imports bypass.
 #if defined(_WIN64)
-#include <bcrypt.h>
 
 #define PLUM_WIN_MODULES 256
 #ifndef PLUM_WIN_IMAGE_TRACE
@@ -2472,5 +2477,58 @@ long long os_chdir(const char *path) {
     return rc == 0 ? 0 : -1;
 #else
     return chdir(path) == 0 ? 0 : -1;
+#endif
+}
+
+// Volatile stores must survive optimization even immediately before free.
+// The caller holds the exclusive lease for the full capacity.
+void plum_crypto_wipe(unsigned char *out, long long length) {
+    volatile unsigned char *p = out;
+    for (long long i = 0; i < length; ++i) p[i] = 0;
+}
+
+// Crypto.random_bytes. Only report success after filling the whole buffer.
+long long plum_random_bytes(unsigned char *out, long long length) {
+    if (length < 0) return -1;
+#if defined(_WIN32)
+    HMODULE dll = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return -1;
+    FARPROC symbol = GetProcAddress(dll, "BCryptGenRandom");
+    LONG (WINAPI *generate)(void *, unsigned char *, ULONG, ULONG);
+    memcpy(&generate, &symbol, sizeof(generate));
+    while (generate && length > 0) {
+        ULONG n = length > 65536 ? 65536 : (ULONG)length;
+        if (generate(NULL, out, n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) break;
+        out += n;
+        length -= n;
+    }
+    FreeLibrary(dll);
+    return length == 0 ? 0 : -1;
+#elif defined(__linux__)
+    // Avoid a glibc 2.25 dependency in every executable linking os_shim.
+    // Flags zero waits for the kernel RNG to initialize. Fail closed when
+    // the syscall is unavailable, including on kernels older than 3.17.
+#if defined(SYS_getrandom)
+    while (length > 0) {
+        size_t n = length > 65536 ? 65536 : (size_t)length;
+        long got = syscall(SYS_getrandom, out, n, 0U);
+        if (got == -1 && errno == EINTR) continue;
+        if (got <= 0 || (size_t)got > n) return -1;
+        out += got;
+        length -= got;
+    }
+    return 0;
+#else
+    return -1;
+#endif
+#else
+    // macOS getentropy accepts at most 256 bytes per call.
+    while (length > 0) {
+        size_t n = length > 256 ? 256 : (size_t)length;
+        if (getentropy(out, n) != 0) return -1;
+        out += n;
+        length -= n;
+    }
+    return 0;
 #endif
 }

@@ -14,6 +14,9 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/error.h>
 #include <mbedtls/x509_crt.h>
+#include <mbedtls/constant_time.h>
+#include <mbedtls/hkdf.h>
+#include <mbedtls/sha512.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -130,4 +133,36 @@ void tls_close(long long handle) {
     mbedtls_ssl_free(&t->ssl);
     mbedtls_net_free(&t->net);
     free(t);
+}
+
+// Crypto uses the same optional Mbed TLS archive as Http. The tls_ prefix
+// selects it only when one of these functions survives dead code removal.
+// Inputs borrow Bytes cells for the call. Output is a scoped NativeBuffer.
+long long tls_secure_equal(const unsigned char *a, const unsigned char *b,
+                           long long length) {
+    return mbedtls_ct_memcmp(a, b, (size_t)length) == 0;
+}
+
+long long tls_sha512(const unsigned char *input, long long length,
+                     unsigned char *out, long long capacity) {
+    if (capacity != 64) return -1;
+    return mbedtls_sha512(input, (size_t)length, out, 0);
+}
+
+long long tls_hmac_sha256(const unsigned char *key, long long key_len,
+                          const unsigned char *message, long long message_len,
+                          unsigned char *out, long long capacity) {
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md || capacity != 32) return -1;
+    return mbedtls_md_hmac(md, key, (size_t)key_len, message, (size_t)message_len, out);
+}
+
+long long tls_hkdf_sha256(const unsigned char *ikm, long long ikm_len,
+                          const unsigned char *salt, long long salt_len,
+                          const unsigned char *info, long long info_len,
+                          unsigned char *out, long long capacity) {
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md || capacity < 0 || capacity > 255 * 32) return -1;
+    return mbedtls_hkdf(md, salt, (size_t)salt_len, ikm, (size_t)ikm_len,
+                        info, (size_t)info_len, out, (size_t)capacity);
 }

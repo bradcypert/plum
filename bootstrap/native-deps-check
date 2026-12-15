@@ -159,6 +159,44 @@ with tempfile.TemporaryDirectory(prefix='plum-native-deps-') as tmp:
         'let main (): Unit = { unsafe { tls_close(0) }; println(7) }\n')
     built(direct, 'tls', '--native-deps', 'none')
 
+    # Crypto's SHA-256 stays independent of the optional Mbed TLS archive.
+    crypto = work / 'crypto_app'
+    crypto.mkdir()
+    manifest(crypto, '[]')
+    source = crypto / 'main.plum'
+    source.write_text('use Crypto;\nlet main (): Unit = println(Crypto.sha256(Bytes.empty()).len())\n')
+    invoke('run', crypto, selection='none', output='32\n')
+    source.write_text('use Crypto;\nlet main (): Unit = println(Crypto.secure_equal(Bytes.empty(), Bytes.empty()))\n')
+    invoke('run', crypto, selection='tls', output='true\n')
+
+    # Run the real OS shim against deterministic getrandom responses.
+    # Linker wrapping keeps test hooks out of production executables.
+    if sys.platform.startswith('linux'):
+        source.write_text("""use Crypto;
+extern "C" {
+    fn crypto_test_begin(scenario: Int);
+    fn crypto_test_end();
+}
+let main (): Unit = {
+    for scenario in 0..4 {
+        unsafe { crypto_test_begin(scenario) };
+        let result = Crypto.random_bytes(513);
+        unsafe { crypto_test_end() };
+        if scenario == 0 {
+            let bytes = result.unwrap_or(Bytes.empty()).to_array();
+            assert_eq(bytes.len(), 513);
+            for i in 0..513 { assert_eq(bytes[i], i % 256); };
+        }
+        else { assert(Result.is_err(result)) };
+    };
+    println("ok")
+}
+""")
+        shim = Path(__file__).resolve().with_name('crypto-output-test.c')
+        wrapped = 'clang -Wl,--wrap=syscall,--wrap=malloc,--wrap=plum_crypto_wipe'
+        invoke('run', crypto, '--link-c', shim, '--native-deps', 'none',
+               selection='none', output='ok\n', overlay={'PLUM_CC': wrapped})
+
     for declaration in ('false', '[1]', '["openssl"]', '["tls", "tls"]'):
         manifest(plain, declaration)
         invoke('check-manifest', plain / 'plum.pkg', ok=False)

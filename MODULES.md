@@ -414,7 +414,18 @@ functions available in every file.
 | Decode JSON | [Json](docs/stdlib/Json.md), [json_parse](docs/stdlib/prelude.md#json_parse) |
 | Make network requests | [Http](docs/stdlib/Http.md), [Net](docs/stdlib/Net.md), [Url](docs/stdlib/Url.md) |
 | Run commands or handle time | [Process](docs/stdlib/Process.md), [Time](docs/stdlib/Time.md) |
-| Encode data or hash it | [Encoding](docs/stdlib/Encoding.md), [Crypto](docs/stdlib/Crypto.md) |
+| Encode or decode data | [Encoding](docs/stdlib/Encoding.md) |
+| Hash data, authenticate messages, derive keys or generate secure random bytes | [Crypto](docs/stdlib/Crypto.md) |
 
 In the HTML reference, search by function or type name. To generate a
 reference for your own package, see [Tooling](TOOLING.md#generated-reference-documentation).
+
+For a large input, start with `Crypto.sha256_init()` and keep the state
+returned by each `Crypto.sha256_update(state, chunk)`. Call
+`Crypto.sha256_finish(state).to_hex()` for the same digest as hashing all
+the chunks together.
+
+To verify a message from a sender who shares a secret key, compute
+`Crypto.hmac_sha256(key, message)` over the original bytes. On `Ok(tag)`,
+compare the decoded tag from the sender with `Crypto.secure_equal(tag, received)`.
+Reject the message if decoding or authentication fails.

@@ -4859,6 +4859,9 @@ let cg_runtime_fn (module_name: String) (name: String): Option[String] =
     else if name == "bytes_at_raw" { Some("@plum_bytes_at") }
     else if name == "plum__bytes_to_array_raw" { Some("@plum_bytes_to_array") }
     else if name == "bytes_from_array_raw" { Some("@plum_bytes_from_array") }
+    else if module_name == "Crypto" && name == "plum__crypto_copy_raw" {
+        Some("@plum_crypto_copy")
+    }
     else if name == "bytes_from_cstr_raw" { Some("@plum_bytes_from_cstr") }
     // `read`/`write` reuse the whole-file symbols unchanged. Those
     // already read with `fread` and the file's real size, and write with
@@ -6120,6 +6123,10 @@ let cg_array_remove
     }
 }
 
+// Even an unused tls_ declaration selects the Mbed TLS build. Record
+// calls during global and function emission, before emitting declarations.
+let TLS_CALLS: Ref[Array[String]] = ref([])
+
 // A call into an `extern "C"` function. No mangling, no specialization,
 // no ownership transfer: C does not participate in reference counting,
 // so every argument is BORROWED and released here exactly as it would
@@ -6136,6 +6143,9 @@ let cg_extern_call
     (args: Array[typecheck.TExpr])
     (ret: CgTy): Emit
 = {
+    if name.starts_with("tls_") && !Array.contains(TLS_CALLS.get(), name) {
+        TLS_CALLS.set(TLS_CALLS.get().push(name));
+    };
     let a = cg_args(p, env, n, args);
     // Marshal integer widths, C's int Bool, and borrowed CStr data pointers.
     let m = cg_marshal_args(p, args, a.vals, 0, a.n, "", []);
@@ -12338,11 +12348,9 @@ let cg_emit_array_rel (t: typecheck.ITy) (elem: typecheck.ITy): String =
 // Prepending (rather than appending) is what makes a user definition of
 // the same name WIN — `find_sig` scans in order, so a later declaration
 // shadows the prelude's, which is the real compiler's behaviour too.
-// One `declare` per `extern "C"` function in the program, emitted
-// whether or not it is reached: a declaration costs nothing in the
-// output, and filtering by reachability would mean threading extern
-// names through the same worklist that exists to decide which BODIES to
-// emit -- externs have no bodies.
+// Keep application externs, including declarations used for native
+// dependency selection. Crypto also serves pure Plum callers like the
+// package manager, so omit its unused optional TLS declarations.
 //
 // A name the RUNTIME already declares is skipped, and so is a name a
 // second `extern` block repeats. LLVM rejects a redefinition, so
@@ -12367,7 +12375,12 @@ let cg_emit_extern_decls_acc
     else {
         match items[i].kind {
             IKExtern(block) => {
-                let out = cg_extern_decl_list(block.fns, 0, "", seen);
+                let fns = if items[i].module == "Crypto" {
+                    Array.filter(block.fns, |f| {
+                        !f.name.starts_with("tls_") || Array.contains(TLS_CALLS.get(), f.name)
+                    })
+                } else { block.fns };
+                let out = cg_extern_decl_list(fns, 0, "", seen);
                 cg_emit_extern_decls_acc(items, i + 1, acc.concat(out.text), out.seen)
             },
             _ => cg_emit_extern_decls_acc(items, i + 1, acc, seen),
@@ -12542,6 +12555,7 @@ pub let cg_emit_program_entry
     EQ_TYPES.set(cg_empty_type_set(()));
     HASH_SEEN.set(cg_empty_type_set(()));
     HASH_TYPES.set([]);
+    TLS_CALLS.set([]);
     REL_TYPES.set(cg_empty_type_set(()));
     let prelude_time = buildcache.start(());
     let program = cg_with_prelude(program0);

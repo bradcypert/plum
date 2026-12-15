@@ -2030,6 +2030,102 @@ pub let test_sha256_long_vector (): Unit =
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
     )
 
+// Exercise both sides of each padding and block boundary, including
+// empty updates and a reusable partial state.
+pub let test_sha256_chunk_boundaries (): Unit = {
+    for n in [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 257] {
+        let input = rand_bytes(67, n);
+        let expected = Crypto.sha256(input).to_hex();
+        let mut state = Crypto.sha256_init();
+        for i in 0..n {
+            state = Crypto.sha256_update(state, input.slice(i, i + 1));
+        };
+        assert_eq(Crypto.sha256_finish(state).to_hex(), expected);
+        for split in [0, 1, 55, 56, 63, 64, 65, n] {
+            if split <= n {
+                let prefix = input.slice(0, split);
+                let first = Crypto.sha256_update(Crypto.sha256_init(), prefix);
+                let last = Crypto.sha256_update(first, input.slice(split, n));
+                assert_eq(Crypto.sha256_finish(last).to_hex(), expected);
+                assert_eq(Crypto.sha256_finish(first).to_hex(), Crypto.sha256(prefix).to_hex());
+            };
+        };
+    };
+}
+
+let crypto_bytes (result: Result[Bytes, String]): Bytes = match result {
+    Ok(bytes) => bytes,
+    Err(e) => {
+        panic_raw(e);
+        Bytes.empty()
+    },
+}
+
+pub let test_sha512_vectors (): Unit = {
+    assert_eq(
+        crypto_bytes(Crypto.sha512(Bytes.empty())).to_hex(),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+            .concat("47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+    );
+    assert_eq(
+        crypto_bytes(Crypto.sha512("abc".as_bytes())).to_hex(),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+            .concat("2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    )
+}
+
+// RFC 4231, cases 1 and 6 (a key larger than the hash block).
+pub let test_hmac_sha256_vectors (): Unit = {
+    let key = crypto_bytes(Encoding.hex_decode("0b".repeat(20)));
+    let tag = crypto_bytes(Crypto.hmac_sha256(key, "Hi There".as_bytes()));
+    assert_eq(tag.to_hex(), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    let long_key = crypto_bytes(Encoding.hex_decode("aa".repeat(131)));
+    let message = "Test Using Larger Than Block-Size Key - Hash Key First".as_bytes();
+    assert_eq(
+        crypto_bytes(Crypto.hmac_sha256(long_key, message)).to_hex(),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    )
+}
+
+// RFC 5869 Appendix A.1 and A.3, including binary salt and optional inputs.
+pub let test_hkdf_sha256_vectors (): Unit = {
+    let ikm = crypto_bytes(Encoding.hex_decode("0b".repeat(22)));
+    let salt = crypto_bytes(Encoding.hex_decode("000102030405060708090a0b0c"));
+    let info = crypto_bytes(Encoding.hex_decode("f0f1f2f3f4f5f6f7f8f9"));
+    let empty = Bytes.empty();
+    assert_eq(
+        crypto_bytes(Crypto.hkdf_sha256(ikm, salt, info, 42)).to_hex(),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+            .concat("34007208d5b887185865")
+    );
+    assert_eq(
+        crypto_bytes(Crypto.hkdf_sha256(ikm, empty, empty, 42)).to_hex(),
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d"
+            .concat("9d201395faa4b61a96c8")
+    );
+    assert_eq(crypto_bytes(Crypto.hkdf_sha256(ikm, salt, info, 0)).len(), 0);
+    assert_eq(crypto_bytes(Crypto.hkdf_sha256(ikm, salt, info, 8160)).len(), 8160);
+    assert(Result.is_err(Crypto.hkdf_sha256(ikm, salt, info, -1)));
+    assert(Result.is_err(Crypto.hkdf_sha256(ikm, salt, info, 8161)))
+}
+
+pub let test_secure_equal_binary (): Unit = {
+    let tag = Bytes.from_array([255, 0, 12, 1]);
+    assert(Crypto.secure_equal(Bytes.empty(), Bytes.empty()));
+    assert(Crypto.secure_equal(tag, Bytes.from_array([255, 0, 12, 1])));
+    assert(!Crypto.secure_equal(tag, Bytes.from_array([254, 0, 12, 1])));
+    assert(!Crypto.secure_equal(tag, Bytes.from_array([255, 0, 12, 2])));
+    assert(!Crypto.secure_equal(tag, tag.slice(0, 3)));
+    assert(!Crypto.secure_equal(Bytes.empty(), tag))
+}
+
+pub let test_random_bytes_lengths (): Unit = {
+    assert(Result.is_err(Crypto.random_bytes(-1)));
+    for n in [0, 1, 32, 256, 257, 1025] {
+        assert_eq(crypto_bytes(Crypto.random_bytes(n)).len(), n);
+    };
+}
+
 // Raw whitespace/control rejection must cover every URL component, including
 // fragments (which HTTP omits) and authority text used by DNS/TLS and Host.
 pub let test_url_rejects_raw_controls (): Unit = {
