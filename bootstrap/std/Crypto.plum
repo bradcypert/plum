@@ -402,11 +402,14 @@ let OVERHEAD: Int = 28
 /// in that order. Each key reserves a nonce from a shared counter before
 /// encryption. Sealing fails on counter exhaustion or in a forked child.
 ///
-/// After restoring or cloning a process snapshot, call `Crypto.generate_key()`
-/// before sealing again. A snapshot can restore both the key and its nonce
-/// counter. The fork check cannot detect this if the process ID stays the
-/// same. Reusing a nonce with the same key breaks confidentiality and
-/// authentication.
+/// After restoring or cloning a process snapshot, use the fresh key returned
+/// by `Crypto.generate_key()` for all subsequent calls to `Crypto.seal`.
+/// If key generation fails, stop sealing. Use restored keys only with
+/// `Crypto.open` to read existing messages.
+///
+/// A snapshot can roll back the nonce counter while preserving the key
+/// and process ID. The fork check cannot detect this. Reusing a nonce
+/// with the same key breaks confidentiality and authentication.
 ///
 /// Associated data is authenticated but omitted from the result. Supply
 /// the same bytes to open, or use `Bytes.empty()` for no associated data.
