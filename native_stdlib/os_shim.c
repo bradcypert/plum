@@ -62,6 +62,10 @@
 #include <sys/random.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/if_alg.h>)
 #define PLUM_CACHE_AF_ALG 1
@@ -2476,8 +2480,14 @@ long long os_chdir(const char *path) {
 #endif
 }
 
+// Volatile stores must survive optimization even immediately before free.
+// The caller holds the exclusive lease for the full capacity.
+void plum_crypto_wipe(unsigned char *out, long long length) {
+    volatile unsigned char *p = out;
+    for (long long i = 0; i < length; ++i) p[i] = 0;
+}
+
 // Crypto.random_bytes. Only report success after filling the whole buffer.
-// getentropy accepts at most 256 bytes per call on Linux and macOS.
 long long plum_random_bytes(unsigned char *out, long long length) {
     if (length < 0) return -1;
 #if defined(_WIN32)
@@ -2494,7 +2504,25 @@ long long plum_random_bytes(unsigned char *out, long long length) {
     }
     FreeLibrary(dll);
     return length == 0 ? 0 : -1;
+#elif defined(__linux__)
+    // Avoid a glibc 2.25 dependency in every executable linking os_shim.
+    // Flags zero waits for the kernel RNG to initialize. Fail closed when
+    // the syscall is unavailable, including on kernels older than 3.17.
+#if defined(SYS_getrandom)
+    while (length > 0) {
+        size_t n = length > 65536 ? 65536 : (size_t)length;
+        long got = syscall(SYS_getrandom, out, n, 0U);
+        if (got == -1 && errno == EINTR) continue;
+        if (got <= 0 || (size_t)got > n) return -1;
+        out += got;
+        length -= got;
+    }
+    return 0;
 #else
+    return -1;
+#endif
+#else
+    // macOS getentropy accepts at most 256 bytes per call.
     while (length > 0) {
         size_t n = length > 256 ? 256 : (size_t)length;
         if (getentropy(out, n) != 0) return -1;

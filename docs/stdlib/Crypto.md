@@ -47,7 +47,9 @@ for storing passwords.
 
 Return `n` cryptographically secure random bytes from the operating
 system. Use for tokens, keys and salts. Zero returns empty bytes.
-Negative lengths, allocation failure and OS errors return Err.
+Negative lengths, output allocation failure and OS errors return Err.
+Linux requires kernel support for getrandom. Temporary storage is wiped.
+Returned Bytes are ordinary immutable values without guaranteed erasure.
 
 <a id="secure_equal"></a>
 
@@ -80,3 +82,5 @@ Derive `length` bytes from high-entropy input key material using HKDF
 extract and expand (RFC 5869). Use a distinct `info` for each purpose.
 Pass `Bytes.empty()` for omitted salt or info. Unsuitable for passwords.
 Returns Err for lengths outside 0..8160 (inclusive) or native failure.
+Temporary output storage is wiped. Input and returned Bytes have no
+guaranteed erasure.

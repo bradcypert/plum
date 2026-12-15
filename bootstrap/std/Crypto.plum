@@ -231,6 +231,7 @@ let digest (h: Array[Int]): Bytes = {
 }
 
 extern "C" {
+    fn plum_crypto_wipe(out: RawCStr, length: Int);
     fn plum_random_bytes(out: RawCStr, capacity: Int) -> Int;
     fn tls_secure_equal(a: CStr, b: CStr, length: Int) -> Int;
     fn tls_sha512(input: CStr, length: Int, out: RawCStr, capacity: Int) -> Int;
@@ -254,8 +255,12 @@ extern "C" {
     ) -> Int;
 }
 
-// Each native operation fills exactly the requested length on success.
-// A failed call never commits or returns a partially written buffer.
+// Private runtime copy from a live lease. Empty signals allocation failure
+// because output handles zero-length requests before acquiring the buffer.
+let plum__crypto_copy_raw (pointer: RawCStr) (length: Int): Bytes = Bytes.empty()
+
+// Never commit secret bytes to the temporary buffer. Copy only a complete
+// result, then wipe the whole lease before returning success or an error.
 let output
     (size: Int)
     (operation: String)
@@ -264,21 +269,34 @@ let output
     else {
         match NativeBuffer.create(size) {
             Err(e) => Err(e),
-            Ok(buffer) => match unsafe {
-                NativeBuffer.with_mut(buffer, |pointer, capacity| {
-                    if fill(pointer, capacity) == 0 { Ok(capacity) }
-                    else { Err(operation.concat(": native operation failed")) }
-                })
-            } {
-                Err(e) => Err(e),
-                Ok(_) => NativeBuffer.copy_out(buffer),
+            Ok(buffer) => {
+                let result = ref(Bytes.empty());
+                match unsafe {
+                    NativeBuffer.with_mut(buffer, |pointer, capacity| {
+                        let status = fill(pointer, capacity);
+                        let bytes = if status == 0 { plum__crypto_copy_raw(pointer, capacity) }
+                        else { Bytes.empty() };
+                        unsafe { plum_crypto_wipe(pointer, capacity) };
+                        if status != 0 { Err(operation.concat(": native operation failed")) }
+                        else if bytes.is_empty() { Err(operation.concat(": allocation failed")) }
+                        else {
+                            result.set(bytes);
+                            Ok(0)
+                        }
+                    })
+                } {
+                    Err(e) => Err(e),
+                    Ok(_) => Ok(result.get()),
+                }
             },
         }
     }
 
 /// Return `n` cryptographically secure random bytes from the operating
 /// system. Use for tokens, keys and salts. Zero returns empty bytes.
-/// Negative lengths, allocation failure and OS errors return Err.
+/// Negative lengths, output allocation failure and OS errors return Err.
+/// Linux requires kernel support for getrandom. Temporary storage is wiped.
+/// Returned Bytes are ordinary immutable values without guaranteed erasure.
 pub let random_bytes (n: Int): Result[Bytes, String] =
     if n < 0 { Err("Crypto.random_bytes: negative length") }
     else {
@@ -310,6 +328,8 @@ pub let hmac_sha256 (key: Bytes) (message: Bytes): Result[Bytes, String] =
 /// extract and expand (RFC 5869). Use a distinct `info` for each purpose.
 /// Pass `Bytes.empty()` for omitted salt or info. Unsuitable for passwords.
 /// Returns Err for lengths outside 0..8160 (inclusive) or native failure.
+/// Temporary output storage is wiped. Input and returned Bytes have no
+/// guaranteed erasure.
 pub let hkdf_sha256
     (ikm: Bytes)
     (salt: Bytes)
