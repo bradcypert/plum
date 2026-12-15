@@ -231,6 +231,26 @@ let digest (h: Array[Int]): Bytes = {
 }
 
 extern "C" {
+    fn plum_crypto_key_create() -> Int;
+    fn plum_crypto_key_drop(token: Int);
+    fn tls_crypto_seal(
+        token: Int,
+        input: CStr,
+        length: Int,
+        aad: CStr,
+        aad_len: Int,
+        out: RawCStr,
+        capacity: Int
+    ) -> Int;
+    fn tls_crypto_open(
+        token: Int,
+        frame: CStr,
+        length: Int,
+        aad: CStr,
+        aad_len: Int,
+        out: RawCStr,
+        capacity: Int
+    ) -> Int;
     fn plum_crypto_wipe(out: RawCStr, length: Int);
     fn plum_random_bytes(out: RawCStr, capacity: Int) -> Int;
     fn tls_secure_equal(a: CStr, b: CStr, length: Int) -> Int;
@@ -256,40 +276,42 @@ extern "C" {
 }
 
 // Private runtime copy from a live lease. Empty signals allocation failure
-// because output handles zero-length requests before acquiring the buffer.
+// for a positive capacity. Zero-length results need no copy.
 let plum__crypto_copy_raw (pointer: RawCStr) (length: Int): Bytes = Bytes.empty()
 
 // Never commit secret bytes to the temporary buffer. Copy only a complete
 // result, then wipe the whole lease before returning success or an error.
+// Even an empty plaintext MUST go through authentication.
 let output
     (size: Int)
     (operation: String)
     (fill: (RawCStr, Int) -> Int): Result[Bytes, String] =
-    if size == 0 { Ok(Bytes.empty()) }
-    else {
-        match NativeBuffer.create(size) {
-            Err(e) => Err(e),
-            Ok(buffer) => {
-                let result = ref(Bytes.empty());
-                match unsafe {
-                    NativeBuffer.with_mut(buffer, |pointer, capacity| {
-                        let status = fill(pointer, capacity);
-                        let bytes = if status == 0 { plum__crypto_copy_raw(pointer, capacity) }
-                        else { Bytes.empty() };
-                        unsafe { plum_crypto_wipe(pointer, capacity) };
-                        if status != 0 { Err(operation.concat(": native operation failed")) }
-                        else if bytes.is_empty() { Err(operation.concat(": allocation failed")) }
-                        else {
-                            result.set(bytes);
-                            Ok(0)
-                        }
-                    })
-                } {
-                    Err(e) => Err(e),
-                    Ok(_) => Ok(result.get()),
-                }
-            },
-        }
+    match NativeBuffer.create(size) {
+        Err(e) => Err(e),
+        Ok(buffer) => {
+            let result = ref(Bytes.empty());
+            match unsafe {
+                NativeBuffer.with_mut(buffer, |pointer, capacity| {
+                    let status = fill(pointer, capacity);
+                    let bytes = if status == 0 && capacity > 0 {
+                        plum__crypto_copy_raw(pointer, capacity)
+                    }
+                    else { Bytes.empty() };
+                    unsafe { plum_crypto_wipe(pointer, capacity) };
+                    if status != 0 { Err(operation.concat(": native operation failed")) }
+                    else if capacity > 0 && bytes.is_empty() {
+                        Err(operation.concat(": allocation failed"))
+                    }
+                    else {
+                        result.set(bytes);
+                        Ok(0)
+                    }
+                })
+            } {
+                Err(e) => Err(e),
+                Ok(_) => Ok(result.get()),
+            }
+        },
     }
 
 /// Return `n` cryptographically secure random bytes from the operating
@@ -299,6 +321,7 @@ let output
 /// Returned Bytes are ordinary immutable values without guaranteed erasure.
 pub let random_bytes (n: Int): Result[Bytes, String] =
     if n < 0 { Err("Crypto.random_bytes: negative length") }
+    else if n == 0 { Ok(Bytes.empty()) }
     else {
         output(n, "Crypto.random_bytes", |p, cap| unsafe { plum_random_bytes(p, cap) })
     }
@@ -336,6 +359,7 @@ pub let hkdf_sha256
     (info: Bytes)
     (length: Int): Result[Bytes, String] =
     if length < 0 || length > 255 * 32 { Err("Crypto.hkdf_sha256: invalid output length") }
+    else if length == 0 { Ok(Bytes.empty()) }
     else {
         output(length, "Crypto.hkdf_sha256", |p, cap| unsafe {
             tls_hkdf_sha256(
@@ -345,6 +369,74 @@ pub let hkdf_sha256
                 salt.len(),
                 info.as_cstr(),
                 info.len(),
+                p,
+                cap
+            )
+        })
+    }
+
+// Keep the handle private so callers cannot extract or manufacture its token.
+handle KeyOwner { on_drop: plum_crypto_key_drop }
+
+/// An opaque 256-bit ChaCha20-Poly1305 key. Copies share one native key
+/// and nonce counter. The final owner wipes and releases the native key.
+/// Keys cannot be exported or reconstructed. Keep the key for as long as
+/// you need to open its messages. Process termination loses access to them.
+pub struct SecretKey { owner: KeyOwner }
+
+/// Generate a fresh SecretKey using operating system randomness.
+/// Returns Err if key storage or secure randomness is unavailable.
+pub let generate_key (): Result[SecretKey, String] = unsafe {
+    let token = plum_crypto_key_create();
+    if token == 0 { Err("Crypto.generate_key: key generation failed") }
+    else { Ok(SecretKey { owner: KeyOwner.from_raw(token) }) }
+}
+
+// RFC 8439 section 2.8. Block zero is reserved for the authenticator.
+let MAX_PLAINTEXT: Int = 274877906880
+
+let OVERHEAD: Int = 28
+
+/// Encrypt and authenticate plaintext with ChaCha20-Poly1305 (RFC 8439).
+/// Returns a 12-byte nonce, the ciphertext and a 16-byte tag concatenated
+/// in that order. Each key reserves a unique nonce before encryption.
+/// Sealing fails on counter exhaustion or in a forked child process.
+///
+/// Associated data is authenticated but omitted from the result. Supply
+/// the same bytes to open, or use `Bytes.empty()` for no associated data.
+/// Messages are limited to 274877906880 plaintext bytes.
+pub let seal (key: SecretKey) (plaintext: Bytes) (associated_data: Bytes): Result[Bytes, String] =
+    if plaintext.len() > MAX_PLAINTEXT { Err("Crypto.seal: plaintext too long") }
+    else {
+        output(plaintext.len() + OVERHEAD, "Crypto.seal", |p, cap| unsafe {
+            tls_crypto_seal(
+                KeyOwner.raw(key.owner),
+                plaintext.as_cstr(),
+                plaintext.len(),
+                associated_data.as_cstr(),
+                associated_data.len(),
+                p,
+                cap
+            )
+        })
+    }
+
+/// Authenticate and decrypt the complete output of `Crypto.seal`.
+/// A malformed message, wrong key or different associated data returns
+/// Err without releasing plaintext. Successful output is ordinary Bytes
+/// without guaranteed erasure. Applications must handle replay separately.
+pub let open (key: SecretKey) (sealed: Bytes) (associated_data: Bytes): Result[Bytes, String] =
+    if sealed.len() < OVERHEAD || sealed.len() > MAX_PLAINTEXT + OVERHEAD {
+        Err("Crypto.open: invalid message length")
+    }
+    else {
+        output(sealed.len() - OVERHEAD, "Crypto.open", |p, cap| unsafe {
+            tls_crypto_open(
+                KeyOwner.raw(key.owner),
+                sealed.as_cstr(),
+                sealed.len(),
+                associated_data.as_cstr(),
+                associated_data.len(),
                 p,
                 cap
             )

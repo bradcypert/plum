@@ -169,6 +169,13 @@ with tempfile.TemporaryDirectory(prefix='plum-native-deps-') as tmp:
     source.write_text('use Crypto;\nlet main (): Unit = println(Crypto.secure_equal(Bytes.empty(), Bytes.empty()))\n')
     invoke('run', crypto, selection='tls', output='true\n')
 
+    # SecretKey keeps the native token private, including in debug output.
+    for access, message in [('k.owner', 'is private'), ('k.to_string()', 'opaque')]:
+        source.write_text('use Crypto;\nlet main (): Unit = match Crypto.generate_key() { '
+                          'Err(e) => panic_raw(e), Ok(k) => { let v = ' + access + '; () }, }\n')
+        rejected = invoke('check', crypto, ok=False)
+        require(message in rejected.stdout + rejected.stderr, repr(rejected))
+
     # Run the real OS shim against deterministic getrandom responses.
     # Linker wrapping keeps test hooks out of production executables.
     if sys.platform.startswith('linux'):
@@ -196,6 +203,13 @@ let main (): Unit = {
         wrapped = 'clang -Wl,--wrap=syscall,--wrap=malloc,--wrap=plum_crypto_wipe'
         invoke('run', crypto, '--link-c', shim, '--native-deps', 'none',
                selection='none', output='ok\n', overlay={'PLUM_CC': wrapped})
+
+        # Only the test binary gets the known RFC key and wipe observer.
+        fixture = Path(__file__).resolve().with_name('crypto-aead-test.plum')
+        source.write_text(fixture.read_text())
+        wrapped = 'clang -Wl,--wrap=plum_random_bytes,--wrap=plum_crypto_wipe'
+        invoke('run', crypto, '--link-c', fixture.with_suffix('.c'), '--native-deps', 'none',
+               selection='tls', output='ok\n', overlay={'PLUM_CC': wrapped})
 
     for declaration in ('false', '[1]', '["openssl"]', '["tls", "tls"]'):
         manifest(plain, declaration)

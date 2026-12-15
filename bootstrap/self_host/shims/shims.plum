@@ -38,6 +38,16 @@ pub let shim_files (): Array[ShimFile] = [
         compile: true,
     },
     ShimFile {
+        name: "crypto_key.c",
+        source: @embed_file("../../../native_stdlib/crypto_key.c"),
+        compile: true,
+    },
+    ShimFile {
+        name: "crypto_key.h",
+        source: @embed_file("../../../native_stdlib/crypto_key.h"),
+        compile: false,
+    },
+    ShimFile {
         name: "dir_shim.c",
         source: @embed_file("../../../native_stdlib/dir_shim.c"),
         compile: true,

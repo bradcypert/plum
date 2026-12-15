@@ -34,6 +34,13 @@ def main():
                 if result.stdout != expected:
                     raise RuntimeError(f'{name}: unexpected output: {result.stdout!r}')
 
+        keys = work / 'keys'
+        run(['clang', '-O1', '-g', '-Wall', '-Wextra', '-pthread',
+             '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+             root / 'bootstrap/crypto-key-test.c', root / 'native_stdlib/os_shim.c',
+             '-o', keys])
+        run([keys], contains='key nonce lifecycle: ok')
+
         # File identity/close races use caller-owned stack storage. No test
         # teardown frees hidden shim buffers: the production adapter owns none.
         files = work / 'files'
@@ -54,6 +61,7 @@ def main():
         run(['clang', '-g', '-O1', '-fsanitize=address', '-DPLUM_HEAP_STATS',
              '-I' + str(root / 'vendor/mbedtls/include'), root / 'bootstrap/native-buffer-test.c',
              root / 'native_stdlib/native_buffer_shim.c', root / 'native_stdlib/net_shim.c',
+             root / 'native_stdlib/crypto_key.c', root / 'native_stdlib/os_shim.c',
              archive, '-lpthread', '-lm', '-o', unit])
         run([unit], contains='64 TCP/TLS workers release every buffer and lease')
 

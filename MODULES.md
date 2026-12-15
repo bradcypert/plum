@@ -415,7 +415,7 @@ functions available in every file.
 | Make network requests | [Http](docs/stdlib/Http.md), [Net](docs/stdlib/Net.md), [Url](docs/stdlib/Url.md) |
 | Run commands or handle time | [Process](docs/stdlib/Process.md), [Time](docs/stdlib/Time.md) |
 | Encode or decode data | [Encoding](docs/stdlib/Encoding.md) |
-| Hash data, authenticate messages, derive keys or generate secure random bytes | [Crypto](docs/stdlib/Crypto.md) |
+| Hash data, encrypt and authenticate messages, derive keys or generate secure random bytes | [Crypto](docs/stdlib/Crypto.md) |
 
 In the HTML reference, search by function or type name. To generate a
 reference for your own package, see [Tooling](TOOLING.md#generated-reference-documentation).
@@ -429,3 +429,11 @@ To verify a message from a sender who shares a secret key, compute
 `Crypto.hmac_sha256(key, message)` over the original bytes. On `Ok(tag)`,
 compare the decoded tag from the sender with `Crypto.secure_equal(tag, received)`.
 Reject the message if decoding or authentication fails.
+
+For encryption within a running process, call `Crypto.generate_key()` and
+keep the resulting `SecretKey`. Use `Crypto.seal(key, message, context)`
+to encrypt and authenticate a message with ChaCha20-Poly1305. Pass the
+entire result to `Crypto.open(key, sealed, context)`. The context can be
+public metadata such as a record ID. Keep it separately and supply the
+same bytes when opening the message. Use `Bytes.empty()` for no context.
+Keys cannot be exported, so messages cannot be recovered after a restart.

@@ -1,0 +1,53 @@
+use Crypto;
+use Encoding;
+
+extern "C" { fn crypto_test_key_released(); }
+
+let checked (result: Result[Bytes, String]): Bytes = match result {
+    Ok(b) => b,
+    Err(e) => {
+        panic_raw(e);
+        Bytes.empty()
+    },
+}
+
+let exercise (key: Crypto.SecretKey): Unit = {
+    // RFC 8439 section 2.8.2, including the published 96-bit nonce.
+    let message = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".as_bytes();
+    let aad = checked(Encoding.hex_decode("50515253c0c1c2c3c4c5c6c7"));
+    let frame = checked(Encoding.hex_decode(
+        "070000004041424344454647"
+            .concat("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6")
+            .concat("3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36")
+            .concat("92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc")
+            .concat("3ff4def08e4b7a9de576d26586cec64b6116")
+            .concat("1ae10b594f09e26a7e902ecbd0600691")
+    ));
+    assert_eq(checked(Crypto.open(key, frame, aad)).to_hex(), message.to_hex());
+    assert(Crypto.open(key, frame, Bytes.empty()).is_err());
+
+    // Independent ChaCha20Poly1305 result for the same inputs with Plum's
+    // first nonce. Opening a frame above must not consume a sealing nonce.
+    let first = checked(Crypto.seal(key, message, aad));
+    assert_eq(
+        first.to_hex(),
+        "000000000000000000000000"
+            .concat("663d7ec45b29ceaaa35505b8c1b3d94613a50fd7e315a748d35a378670746af8")
+            .concat("67ab3404fe7b7655b904162b408190f3f8c781815bb8724e4ac22ea6351d3846")
+            .concat("8cd370aa8ffb19e96edc915893cc6e1861c2af01ab0fb02df97ea145499bb87d")
+            .concat("44ec7d738272327290570a03658b27b11666")
+            .concat("5c21ea189f9450ff121509fd8142befc")
+    );
+    let second = checked(Crypto.seal(key, message, aad));
+    assert_eq(second.slice(0, 12).to_hex(), "000000000000000000000001")
+}
+
+let main (): Unit = {
+    assert(Crypto.generate_key().is_err());
+    match Crypto.generate_key() {
+        Err(e) => panic_raw(e),
+        Ok(key) => exercise(key),
+    };
+    unsafe { crypto_test_key_released() };
+    println("ok")
+}

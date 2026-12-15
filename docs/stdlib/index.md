@@ -16,6 +16,10 @@ Every declaration, linked to the page that documents it.
 - [`let sha512 (input: Bytes): Result[Bytes, String]`](Crypto.md#sha512)
 - [`let hmac_sha256 (key: Bytes) (message: Bytes): Result[Bytes, String]`](Crypto.md#hmac_sha256)
 - [`let hkdf_sha256 (ikm: Bytes) (salt: Bytes) (info: Bytes) (length: Int): Result[Bytes, String]`](Crypto.md#hkdf_sha256)
+- [`struct SecretKey`](Crypto.md#SecretKey)
+- [`let generate_key (): Result[SecretKey, String]`](Crypto.md#generate_key)
+- [`let seal (key: SecretKey) (plaintext: Bytes) (associated_data: Bytes): Result[Bytes, String]`](Crypto.md#seal)
+- [`let open (key: SecretKey) (sealed: Bytes) (associated_data: Bytes): Result[Bytes, String]`](Crypto.md#open)
 
 ## [Encoding](Encoding.md)
 

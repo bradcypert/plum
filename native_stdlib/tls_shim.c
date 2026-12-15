@@ -14,6 +14,8 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/error.h>
 #include <mbedtls/x509_crt.h>
+#include "crypto_key.h"
+#include <mbedtls/chachapoly.h>
 #include <mbedtls/constant_time.h>
 #include <mbedtls/hkdf.h>
 #include <mbedtls/sha512.h>
@@ -165,4 +167,48 @@ long long tls_hkdf_sha256(const unsigned char *ikm, long long ikm_len,
     if (!md || capacity < 0 || capacity > 255 * 32) return -1;
     return mbedtls_hkdf(md, salt, (size_t)salt_len, ikm, (size_t)ikm_len,
                         info, (size_t)info_len, out, (size_t)capacity);
+}
+
+// RFC 8439 reserves block zero for Poly1305. At most 2^32 - 1 blocks
+// of 64 plaintext bytes remain. The frame is nonce || ciphertext || tag.
+#define PLUM_AEAD_MAX (UINT32_MAX * 64LL)
+#define PLUM_NONCE 12
+#define PLUM_TAG 16
+
+long long tls_crypto_seal(long long token, const unsigned char *input, long long len,
+                          const unsigned char *aad, long long aad_len,
+                          unsigned char *out, long long capacity) {
+    if (len < 0 || len > PLUM_AEAD_MAX || aad_len < 0 ||
+        capacity != PLUM_NONCE + len + PLUM_TAG) return -1;
+    const unsigned char *key = plum_crypto_key_borrow(token, out);
+    if (!key) return -1;
+
+    mbedtls_chachapoly_context ctx;
+    mbedtls_chachapoly_init(&ctx);
+    int rc = mbedtls_chachapoly_setkey(&ctx, key);
+    if (rc == 0) {
+        rc = mbedtls_chachapoly_encrypt_and_tag(&ctx, (size_t)len, out, aad,
+                (size_t)aad_len, input, out + PLUM_NONCE, out + PLUM_NONCE + len);
+    }
+    mbedtls_chachapoly_free(&ctx);
+    return rc;
+}
+
+long long tls_crypto_open(long long token, const unsigned char *frame, long long len,
+                          const unsigned char *aad, long long aad_len,
+                          unsigned char *out, long long capacity) {
+    if (capacity < 0 || capacity > PLUM_AEAD_MAX || aad_len < 0 ||
+        len != PLUM_NONCE + capacity + PLUM_TAG) return -1;
+    const unsigned char *key = plum_crypto_key_borrow(token, NULL);
+    if (!key) return -1;
+
+    mbedtls_chachapoly_context ctx;
+    mbedtls_chachapoly_init(&ctx);
+    int rc = mbedtls_chachapoly_setkey(&ctx, key);
+    if (rc == 0) {
+        rc = mbedtls_chachapoly_auth_decrypt(&ctx, (size_t)capacity, frame, aad,
+                (size_t)aad_len, frame + len - PLUM_TAG, frame + PLUM_NONCE, out);
+    }
+    mbedtls_chachapoly_free(&ctx);
+    return rc;
 }
