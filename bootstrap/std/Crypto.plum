@@ -399,8 +399,14 @@ let OVERHEAD: Int = 28
 
 /// Encrypt and authenticate plaintext with ChaCha20-Poly1305 (RFC 8439).
 /// Returns a 12-byte nonce, the ciphertext and a 16-byte tag concatenated
-/// in that order. Each key reserves a unique nonce before encryption.
-/// Sealing fails on counter exhaustion or in a forked child process.
+/// in that order. Each key reserves a nonce from a shared counter before
+/// encryption. Sealing fails on counter exhaustion or in a forked child.
+///
+/// After restoring or cloning a process snapshot, call `Crypto.generate_key()`
+/// before sealing again. A snapshot can restore both the key and its nonce
+/// counter. The fork check cannot detect this if the process ID stays the
+/// same. Reusing a nonce with the same key breaks confidentiality and
+/// authentication.
 ///
 /// Associated data is authenticated but omitted from the result. Supply
 /// the same bytes to open, or use `Bytes.empty()` for no associated data.
