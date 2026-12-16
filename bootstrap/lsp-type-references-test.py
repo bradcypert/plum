@@ -75,7 +75,7 @@ def check_scopes(compiler):
                 "let pair (b: (Bullet, Int)): Bullet = make()\n"
                 "let callable (f: (Bullet) -> Bullet) (b: Bullet): Bullet = f(b)\n"
                 "let boxed (b: Bullet): Box[Bullet] = Box { value: b }\n"
-                "let shaped (b: shapes.Bullet): shapes.Bullet = { let local: s.Bullet = b; shapes.Bullet { x: local.x } }\n"
+                "let shaped (b: s.Bullet): shapes.Bullet = { let local: s.Bullet = b; s.Bullet { x: local.x } }\n"
                 "let another (b: other.Bullet): other.Bullet = b\n"
                 "let state (e: Event): Event = match e { Event.Hit(b) => Event.Hit(b), Event.Miss => Event.Miss }\n"
                 "let Bullet.launch (b: Bullet): Bullet = b\n"

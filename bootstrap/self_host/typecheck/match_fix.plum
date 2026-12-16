@@ -20,6 +20,28 @@ let missing_match_fix
         }
     }
 
+// Generated patterns are parsed in the edited file. Its imports can redirect
+// even a fully qualified name, so check the enum identity just as patterns do.
+let match_qualifier (p2: Program2) (enum_name: String): Option[String] = {
+    let display = parser.display_type_name(enum_name);
+    let resolves = |written| match best_enum(p2.ctx, p2.current, rewrite_type_path(written)) {
+        Some(info) => info.name == enum_name && (info.is_pub || info.module == p2.current),
+        None => false,
+    };
+    if resolves(display) { Some(display) }
+    else {
+        let owner = module_of_qualified(enum_name);
+        let file = err_path(());
+        match Array.find(USES.get(), |u| u.path == file && u.module == owner) {
+            Some(binding) => {
+                let alias = parser.qualify_type(binding.local, parser.bare_type_name(enum_name));
+                if resolves(alias) { Some(alias) } else { None }
+            },
+            None => None,
+        }
+    }
+}
+
 let match_arm_fix
     (p2: Program2)
     (enum_name: String)
@@ -27,13 +49,9 @@ let match_arm_fix
     (last: parser.MatchArmNode)
     (close: Int): Option[diagnostic.Fix]
 = {
-    let qualifier = parser.display_type_name(enum_name);
     // A bare lowercase tag would be parsed as a binding.
-    let can_qualify = match best_enum(p2.ctx, p2.current, qualifier) {
-        Some(info) => info.name == enum_name,
-        None => false,
-    };
-    if !can_qualify && Array.any(missing, |tag| !lexer.is_capitalized(tag)) { None }
+    let qualifier = Option.unwrap_or(match_qualifier(p2, enum_name), "");
+    if qualifier == "" && Array.any(missing, |tag| !lexer.is_capitalized(tag)) { None }
     else {
         match treefs.read_source(err_path(())) {
             Err(_) => None,

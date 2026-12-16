@@ -97,10 +97,18 @@ let best_native_record
     (viewer: String)
     (written: String): Option[NativeRecordDecl]
 =
+    best_native_record_named(ctx, viewer, rewrite_type_path(written))
+
+// Match best_struct and best_enum: the caller has already handled imports.
+let best_native_record_named
+    (ctx: TyContext)
+    (viewer: String)
+    (name: String): Option[NativeRecordDecl]
+=
     if !has_native_records(ctx) { None }
     else {
-        match best_type_name(ctx, viewer, rewrite_type_path(written)) {
-            Some(name) => find_native_record(ctx.native_records, name),
+        match best_type_name(ctx, viewer, name) {
+            Some(identity) => find_native_record(ctx.native_records, identity),
             None => None,
         }
     }

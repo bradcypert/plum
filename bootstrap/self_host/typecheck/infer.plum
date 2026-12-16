@@ -253,10 +253,8 @@ pub struct GlobalDef {
     pub offset: Int
 }
 
-pub let build_sigs (ctx: TyContext) (program: parser.ProgramNode): Program2 = {
-    set_uses(collect_uses(program.items, 0, []));
+pub let build_sigs (ctx: TyContext) (program: parser.ProgramNode): Program2 =
     collect_sigs_acc(ctx, program.items, 0, [], [])
-}
 
 // An extern function has no generics and no body; `Unit` stands in for
 // a declaration with no return type, matching how the real compiler
@@ -460,7 +458,7 @@ let collect_sigs_acc
                 else {
                     check_integer_alias_collision(sigs, items[i], def.name);
                     let saved = ERR.get();
-                    if def.c_export || has_native_records(ctx) {
+                    if def.c_export || needs_decl_path(ctx) {
                         set_err_pos(items[i].path, items[i].start, def.name);
                     };
                     let generic_names = Array.map(def.generics, |g| g.name);
@@ -507,11 +505,12 @@ let collect_sigs_acc
             // and the backend key off.
             IKExtern(block) => {
                 let saved = ERR.get();
-                let viewer = if has_native_records(ctx) {
+                if needs_decl_path(ctx) {
                     set_err_pos(items[i].path, items[i].start, "");
-                    items[i].module
-                } else { ANY_MODULE() };
-                let externs = extern_sigs(ctx, viewer, block.fns, 0, []);
+                };
+                // An import elsewhere in the program must never change which
+                // types this declaration can name.
+                let externs = extern_sigs(ctx, items[i].module, block.fns, 0, []);
                 ERR.set(saved);
                 collect_sigs_acc(ctx, items, i + 1, Array.concat(sigs, externs), globals)
             },
@@ -3006,6 +3005,13 @@ let enum_path_name (base: parser.PExpr): Option[String] =
 let has_bare_variant (p2: Program2) (name: String): Bool =
     lexer.is_capitalized(name) && !Array.is_empty(variant_candidates(p2.ctx, name))
 
+// Resolve the enum portion of a constructor or pattern, leaving its tag intact.
+let variant_in_type (p2: Program2) (written: String) (tag: String): Option[VariantLookup] =
+    match best_enum(p2.ctx, p2.current, rewrite_type_path(written)) {
+        Some(info) => find_variant_in(p2.ctx, info.name, tag),
+        None => None,
+    }
+
 // `Shade.Light` -- a variant said with its enum, which is the way to
 // say which `Light` you mean when two enums declare one. The enum name
 // resolves the way a TYPE annotation does (the viewer's module, then
@@ -3020,9 +3026,8 @@ let qualified_variant
     (base: parser.PExpr)
     (tag: String): Option[VariantLookup]
 =
-    match enum_path_name(base) {
-        None => None,
-        Some(ns) =>
+    match base {
+        EIdent(ns, _) =>
             if Option.is_some(tyenv_lookup(env, ns)) { None }
             // A bare variant can be a receiver. Only resolve its spelling as
             // a type if an enum of that name actually declares the member.
@@ -3031,12 +3036,11 @@ let qualified_variant
                     variant_candidates(p2.ctx, tag),
                     |v| parser.bare_type_name(v.enum_name) == ns
                 ) { None }
-            else {
-                match best_enum(p2.ctx, p2.current, ns) {
-                    None => None,
-                    Some(info) => find_variant_in(p2.ctx, info.name, tag),
-                }
-            },
+            else { variant_in_type(p2, ns, tag) },
+        _ => match module_path_of(p2, env, base) {
+            Some(ns) => variant_in_type(p2, ns, tag),
+            None => None,
+        },
     }
 
 // `inner.COUNT` -- a global reached through its module.
@@ -3826,16 +3830,28 @@ let infer_call_shapes
                             ir_unsupported(acc, state, "no ${method_name} in ${ns}")
                         }
                     } else {
-                        infer_method_call_expected(
-                            p2,
-                            state,
-                            env,
-                            acc,
-                            base,
-                            method_name,
-                            args,
-                            expected
-                        )
+                        match variant_in_type(p2, ns, method_name) {
+                            Some(v) => infer_variant_call_expected(
+                                p2,
+                                state,
+                                env,
+                                acc,
+                                method_name,
+                                args,
+                                v,
+                                expected
+                            ),
+                            None => infer_method_call_expected(
+                                p2,
+                                state,
+                                env,
+                                acc,
+                                base,
+                                method_name,
+                                args,
+                                expected
+                            ),
+                        }
                     },
                 },
                 None => infer_method_call_expected(
@@ -6182,12 +6198,11 @@ let infer_struct_lit_expected
     (spread: Option[parser.PExpr])
     (expected: Option[ITy]): InferResult
 = {
-    // The WHOLE path. Taking the last segment meant `dark.P { y: .. }`
-    // resolved to `light.P` and then reported "struct light.P has no
-    // field named y" -- an error about the wrong struct, naming a
-    // module the author had not written.
-    let name = parser.join_dot(path);
-    if Option.is_some(best_native_record(p2.ctx, p2.current, name)) {
+    // The parser splits qualified source paths into segments. expand_nested_acc
+    // passes the field's already resolved name (e.g. "shapes.Point") as one
+    // segment, so the updating file's aliases must leave it alone.
+    let name = if path.len() == 1 { path[0] } else { rewrite_type_path(parser.join_dot(path)) };
+    if Option.is_some(best_native_record_named(p2.ctx, p2.current, name)) {
         fail_tc("native record ${name} cannot be built with a struct literal");
     };
     check_struct_named(p2.ctx, p2.current, name);
@@ -7260,10 +7275,7 @@ let resolve_pattern_variant
     (tag: String): Option[VariantLookup]
 =
     if path.len() >= 2 {
-        match best_enum(p2.ctx, p2.current, parser.join_dot(Array.slice(path, 0, path.len() - 1))) {
-            Some(info) => find_variant_in(p2.ctx, info.name, tag),
-            None => None,
-        }
+        variant_in_type(p2, parser.join_dot(Array.slice(path, 0, path.len() - 1)), tag)
     }
     else {
         match variant_by_scrutinee(p2.ctx, subst_apply(acc, scrutinee_ty), tag) {
@@ -7410,7 +7422,7 @@ let resolve_pattern_struct
     (scrutinee_ty: ITy)
     (path: Array[String]): Option[StructInfo]
 =
-    if path.len() >= 2 { best_struct(p2.ctx, p2.current, parser.join_dot(path)) }
+    if path.len() >= 2 { best_struct(p2.ctx, p2.current, rewrite_type_path(parser.join_dot(path))) }
     else { struct_by_scrutinee(p2.ctx, p2.current, subst_apply(acc, scrutinee_ty), path[0]) }
 
 let bind_struct_pattern

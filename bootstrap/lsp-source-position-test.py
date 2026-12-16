@@ -427,6 +427,34 @@ def check_match_quick_fixes(compiler):
                 [diagnostic] = check_source(source, version)
                 assert diagnostic["code"] == "PARSE_ERROR" and actions(diagnostic) == [], diagnostic
 
+            # A lowercase tag needs a qualifier that resolves to the scrutinee's
+            # enum in the edited file, even if another enum has the same tags.
+            for module in ("shapes", "other"):
+                (project / module).mkdir()
+                (project / module / "types.plum").write_text("pub enum Shade { Light, dark(Int) }\n")
+            (project / "unrelated").mkdir()
+            (project / "unrelated" / "types.plum").write_text("pub struct Point { pub x: Int }\n")
+            (project / "helper.plum").write_text(
+                "use shapes as elsewhere;\nlet shade (): elsewhere.Shade = elsewhere.Shade.Light\n"
+            )
+            body = "let f (): Int = match shade() { Light => 1, }\n"
+            for version, imports, qualifier in [
+                (20, "use shapes as geo;\n", "shapes.Shade"),
+                (22, "use shapes as geo;\nuse other as shapes;\n", "geo.Shade"),
+                (24, "use shapes as geo;\nuse unrelated as shapes;\n", "geo.Shade"),
+            ]:
+                source = imports + body
+                [diagnostic] = check_source(source, version)
+                assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
+                [action] = actions(diagnostic)
+                fixed = apply_action(source, version, action, "Add missing match arms")
+                assert f'{qualifier}.dark(_) => todo("implement dark"),' in fixed, fixed
+                assert check_source(fixed, version + 1) == []
+
+            # Only helper.plum has an alias for the original module.
+            [diagnostic] = check_source("use other as shapes;\n" + body, 26)
+            assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH" and actions(diagnostic) == [], diagnostic
+
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)

@@ -35,6 +35,11 @@ let main (): Unit = println(shapes.area(shapes.Circle { radius: 2.0 }).to_string
 `area`, so call sites stay self-explanatory without cross-referencing
 imports.
 
+An alias applies to both functions and types in the file that declares it.
+With `use shapes as geo;`, `geo.Circle` and `shapes.Circle` name the same
+type. You can use either spelling in annotations, literals and patterns.
+Each file chooses its own aliases, and the same visibility rules apply.
+
 **Functions are private by default.** `pub let` opts one into being
 callable from outside its module; without it, a qualified call is
 rejected:
