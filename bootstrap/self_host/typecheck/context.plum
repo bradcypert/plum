@@ -232,6 +232,10 @@ let USES: Ref[Array[UseBinding]] = ref([])
 
 pub let set_uses (us: Array[UseBinding]): Unit = USES.set(us)
 
+// Declaration passes run before body checking establishes a source file.
+// Aliases need that file for lookup even in programs without native records.
+let needs_decl_path (ctx: TyContext): Bool = has_native_records(ctx) || !Array.is_empty(USES.get())
+
 // What `ns` is bound to in the file being checked, if anything.
 pub let use_target (ns: String): Option[String] = use_target_at(USES.get(), err_path(()), ns, 0)
 
@@ -329,9 +333,10 @@ pub let module_label (m: String): String =
 pub let build_context (program: parser.ProgramNode): TyContext = {
     let saved = ERR.get();
     let names_only = collect_names_acc(program.items, 0, builtin_context(()));
+    // Fields and variant payloads need the same bindings as signatures and bodies.
+    set_uses(collect_uses(program.items, 0, []));
     let out = if Array.is_empty(names_only.native_records) { builtin_context(()) }
     else {
-        set_uses(collect_uses(program.items, 0, []));
         let layouts = build_native_layouts(names_only);
         TyContext {
             native_layouts: layouts,
@@ -438,7 +443,7 @@ let resolve_decls_acc
 =
     if i >= items.len() { out }
     else {
-        if !Array.is_empty(names.native_records) {
+        if needs_decl_path(names) {
             set_err_pos(items[i].path, items[i].start, "");
         };
         match items[i].kind {
@@ -999,15 +1004,16 @@ let resolve_named
     // Resolved through the VIEWER's own module first, so a name means
     // what it means where it was written.
     else {
-        match best_struct(ctx, viewer, rewrite_type_path(name)) {
+        let resolved = rewrite_type_path(name);
+        match best_struct(ctx, viewer, resolved) {
             Some(info) => {
-                check_struct_named(ctx, viewer, name);
+                check_type_visible(viewer, info.module, info.is_pub, "struct", name);
                 check_type_arity(name, info.generics.len(), args.len());
                 ITStruct(info.name, args)
             },
-            None => match best_enum(ctx, viewer, name) {
+            None => match best_enum(ctx, viewer, resolved) {
                 Some(info) => {
-                    check_enum_named(ctx, viewer, name);
+                    check_type_visible(viewer, info.module, info.is_pub, "enum", name);
                     check_type_arity(name, info.generics.len(), args.len());
                     ITEnum(info.name, args)
                 },

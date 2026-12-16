@@ -255,6 +255,75 @@ let main (): Unit = println("${pj.tag()} ${cj.tag()}")
 EOF
 expect_ok "two aliases in one file" "json core-json" "$plum" run "$work/app"
 
+# Issue #440: the signature must see the same file-local alias as the call.
+mkdir "$work/app/shapes"
+cat > "$work/app/shapes/shape.plum" <<'EOF'
+pub struct Point { pub x: Int }
+pub let point (): Point = Point { x: 7 }
+struct Secret { x: Int }
+enum Hidden { Private }
+EOF
+cat > "$work/app/main.plum" <<'EOF'
+use shapes as geo;
+let describe (p: geo.Point): Int = p.x
+let main (): Unit = println(describe(geo.point()).to_string())
+EOF
+expect_ok "alias in a parameter checks" "ok" "$plum" check "$work/app"
+expect_ok "alias in a parameter runs" "7" "$plum" run "$work/app"
+
+# Two files bind the same alias to different package modules. Each module
+# exports a Point, and the canonical and aliased spellings must agree.
+cat > "$work/parsec/json/types.plum" <<'EOF'
+pub struct Point { pub x: Int }
+pub struct Box[T] { pub value: T }
+pub enum State { At(Point), Away }
+EOF
+echo 'pub struct Point { pub y: Int }' > "$work/core/json/types.plum"
+cat > "$work/app/second.plum" <<'EOF'
+use core.json as geo;
+let other (p: geo.Point): core.json.Point = p
+let other_value (): Int = other(geo.Point { y: 2 }).y
+EOF
+cat > "$work/app/main.plum" <<'EOF'
+use parsec.json as geo;
+struct Holder { value: geo.Box[geo.Point], state: geo.State }
+enum Event { Send(geo.Point, geo.State) }
+let wrap (p: geo.Point): geo.Box[parsec.json.Point] = geo.Box { value: p }
+let locate (s: geo.State): parsec.json.Point = match s {
+    geo.State.At(p) => p,
+    geo.State.Away => geo.Point { x: 0 },
+}
+let main (): Unit = {
+    let p = geo.Point { x: 4 };
+    let h = Holder { value: wrap(p), state: geo.State.At(p) };
+    match Send(h.value.value, h.state) {
+        Send(geo.Point { x }, s) => println(x + locate(s).x + other_value()),
+    }
+}
+EOF
+expect_ok "file-local aliases in aggregate types" "ok" "$plum" check "$work/app"
+expect_ok "aliased constructors and patterns" "10" "$plum" run "$work/app"
+
+echo 'let wrong (p: geo.Point): Int = p.y' > "$work/app/main.plum"
+expect_err_src "a type alias stays in its file" "unknown type: geo.Point"
+rm "$work/app/second.plum" "$work/parsec/json/types.plum" "$work/core/json/types.plum"
+for hidden in Secret Hidden; do
+    cat > "$work/app/main.plum" <<EOF
+use shapes as geo;
+let wrong (p: geo.$hidden): Unit = ()
+EOF
+    expect_err_src "private type through alias: $hidden" 'is private to module `shapes`'
+done
+cat > "$work/app/main.plum" <<'EOF'
+use shapes as geo;
+extern "C" { fn read_secret(p: geo.Secret); }
+EOF
+expect_err_src "private alias in an extern signature" 'is private to module `shapes`'
+echo 'extern "C" { fn read_secret(p: shapes.Secret); }' > "$work/app/main.plum"
+expect_err_src "private canonical type in an extern signature" 'is private to module `shapes`'
+rm "$work/app/shapes/shape.plum"
+rmdir "$work/app/shapes"
+
 # An alias REPLACES the name rather than adding one.
 cat > "$work/app/main.plum" <<'EOF'
 use parsec.json as pj;
