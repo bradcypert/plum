@@ -574,9 +574,11 @@ int main(void) {
     assert(argv != NULL);
     if (argc == 3 && wcscmp(argv[1], L"--probe-handle") == 0) {
         HANDLE event = (HANDLE)(uintptr_t)wcstoull(argv[2], NULL, 10);
-        int inherited = SetEvent(event);
+        // A child-local event can reuse the same handle value. Only the
+        // parent's wait on its original event proves whether it was shared.
+        (void)SetEvent(event);
         LocalFree(argv);
-        return inherited ? 9 : 0;
+        return 0;
     }
     if (argc == 3 && wcscmp(argv[1], L"--exit-child") == 0) {
         DWORD code = (DWORD)wcstoul(argv[2], NULL, 10);

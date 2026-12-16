@@ -84,3 +84,50 @@ Pass `Bytes.empty()` for omitted salt or info. Unsuitable for passwords.
 Returns Err for lengths outside 0..8160 (inclusive) or native failure.
 Temporary output storage is wiped. Input and returned Bytes have no
 guaranteed erasure.
+
+<a id="SecretKey"></a>
+
+## `struct SecretKey`
+
+An opaque 256-bit ChaCha20-Poly1305 key. Copies share one native key
+and nonce counter. The final owner wipes and releases the native key.
+Keys cannot be exported or reconstructed. Keep the key for as long as
+you need to open its messages. Process termination loses access to them.
+
+<a id="generate_key"></a>
+
+## `let generate_key (): Result[SecretKey, String]`
+
+Generate a fresh SecretKey using operating system randomness.
+Returns Err if key storage or secure randomness is unavailable.
+
+<a id="seal"></a>
+
+## `let seal (key: SecretKey) (plaintext: Bytes) (associated_data: Bytes): Result[Bytes, String]`
+
+Encrypt and authenticate plaintext with ChaCha20-Poly1305 (RFC 8439).
+Returns a 12-byte nonce, the ciphertext and a 16-byte tag concatenated
+in that order. Each key reserves a nonce from a shared counter before
+encryption. Sealing fails on counter exhaustion or in a forked child.
+
+After restoring or cloning a process snapshot, use the fresh key returned
+by `Crypto.generate_key()` for all subsequent calls to `Crypto.seal`.
+If key generation fails, stop sealing. Use restored keys only with
+`Crypto.open` to read existing messages.
+
+A snapshot can roll back the nonce counter while preserving the key
+and process ID. The fork check cannot detect this. Reusing a nonce
+with the same key breaks confidentiality and authentication.
+
+Associated data is authenticated but omitted from the result. Supply
+the same bytes to open, or use `Bytes.empty()` for no associated data.
+Messages are limited to 274877906880 plaintext bytes.
+
+<a id="open"></a>
+
+## `let open (key: SecretKey) (sealed: Bytes) (associated_data: Bytes): Result[Bytes, String]`
+
+Authenticate and decrypt the complete output of `Crypto.seal`.
+A malformed message, wrong key or different associated data returns
+Err without releasing plaintext. Successful output is ordinary Bytes
+without guaranteed erasure. Applications must handle replay separately.

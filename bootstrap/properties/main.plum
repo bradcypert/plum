@@ -2126,6 +2126,43 @@ pub let test_random_bytes_lengths (): Unit = {
     };
 }
 
+let check_encryption (key: Crypto.SecretKey) (other: Crypto.SecretKey): Unit = {
+    let aad = Bytes.from_array([0, 255, 1]);
+    let alias = key;
+    for n in [0, 1, 15, 16, 17, 63, 64, 65, 1025] {
+        let message = rand_bytes(23, n);
+        let frame = crypto_bytes(Crypto.seal(key, message, aad));
+        let next = crypto_bytes(Crypto.seal(alias, message, aad));
+        assert_eq(frame.len(), n + 28);
+        assert_ne(frame.slice(0, 12).to_hex(), next.slice(0, 12).to_hex());
+        assert_eq(crypto_bytes(Crypto.open(alias, frame, aad)).to_hex(), message.to_hex());
+        assert_eq(crypto_bytes(Crypto.open(key, next, aad)).to_hex(), message.to_hex());
+        assert(Crypto.open(other, frame, aad).is_err());
+        assert(Crypto.open(key, frame, Bytes.empty()).is_err());
+        assert(Crypto.open(key, frame.slice(0, frame.len() - 1), aad).is_err());
+        // Alter the nonce, body (or first tag byte for an empty message)
+        // and final tag byte separately. Empty plaintext still needs a tag.
+        for at in [0, 12, frame.len() - 1] {
+            let flipped = Bytes.from_array([frame.to_array()[at] ^ 1]);
+            let damaged = frame.slice(0, at).concat(flipped)
+                .concat(frame.slice(at + 1, frame.len()));
+            assert(Crypto.open(key, damaged, aad).is_err());
+        };
+    };
+    for n in 0..28 {
+        assert(Crypto.open(key, rand_bytes(12, n), aad).is_err());
+    };
+}
+
+pub let test_chacha20_poly1305 (): Unit =
+    match Crypto.generate_key() {
+        Err(e) => panic_raw(e),
+        Ok(key) => match Crypto.generate_key() {
+            Err(e) => panic_raw(e),
+            Ok(other) => check_encryption(key, other),
+        },
+    }
+
 // Raw whitespace/control rejection must cover every URL component, including
 // fragments (which HTTP omits) and authority text used by DNS/TLS and Host.
 pub let test_url_rejects_raw_controls (): Unit = {
