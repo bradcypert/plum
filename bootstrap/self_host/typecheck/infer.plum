@@ -1856,20 +1856,18 @@ let infer_expr_for_return
     (expected: ITy): InferResult
 =
     match e {
-        ECall(EField(EIdent("Array", _), "fold", _), args) =>
-            if args.len() == 3 {
-                infer_array_fold_expected(
-                    p2,
-                    state,
-                    env,
-                    acc,
-                    args[0],
-                    args[1],
-                    args[2],
-                    Some(expected)
-                )
-            }
-            else { infer_expr(p2, state, env, acc, e) },
+        ECall(EField(EIdent("Array", _), "fold", _), args)
+            if args.len() == 3 && !has_value_binding(p2, env, "Array") =>
+            infer_array_fold_expected(
+                p2,
+                state,
+                env,
+                acc,
+                args[0],
+                args[1],
+                args[2],
+                Some(expected)
+            ),
         _ => infer_expected(p2, state, env, acc, e, expected),
     }
 
@@ -3086,14 +3084,14 @@ let find_global_in_module
     else if globals[i].def.name == name && globals[i].module == module_name { Some(globals[i]) }
     else { find_global_in_module(globals, module_name, name, i + 1) }
 
-// The signature `Ns.name` names, when `base` is a bare capitalized
-// identifier that is not a local.
+let has_value_binding (p2: Program2) (env: TyEnv) (name: String): Bool =
+    Option.is_some(tyenv_lookup(env, name)) || Option.is_some(find_global_def(p2, name))
+
+// A bound receiver takes precedence over a qualified function reference.
 let qualified_fn_ref (p2: Program2) (env: TyEnv) (base: parser.PExpr) (name: String): Option[FnSig] =
     match base {
         EIdent(ns, _) =>
-            if Option.is_some(tyenv_lookup(env, ns)) || Option.is_some(find_global_def(p2, ns)) {
-                None
-            }
+            if has_value_binding(p2, env, ns) { None }
             else {
                 let qualified = ns.concat(".").concat(name);
                 match find_sig(p2, qualified) {
@@ -3602,40 +3600,28 @@ let infer_call_shapes
             },
             None => infer_named_call(p2, state, env, acc, name, args, expected),
         },
-        // `Array.map`/`filter`/`fold` — a NAMESPACE call ("Array" is
-        // never a bound value), checked the same way `interp/interp.
-        // plum`'s own `eval_call` checks it, for the same reason.
-        // `Ns.func(..)` — a NAMESPACE call ("Array"/"Option"/"Result"/
-        // "String" are never bound values), checked before `base` is
-        // evaluated as an expression for the same reason `interp/interp.
-        // plum`'s `eval_call` does it: evaluating a capitalized unbound
-        // name would otherwise "succeed" as a bogus zero-payload variant
-        // construction instead of failing.
+        // Resolve a bound receiver before trying any namespace, including
+        // the Array operations whose callback types are inferred specially.
         EField(base, method_name, member_offset) => match base {
             EIdent(ns, namespace_offset) => {
-                if ns == "Array"
+                if has_value_binding(p2, env, ns) {
+                    infer_method_call_expected(
+                        p2,
+                        state,
+                        env,
+                        acc,
+                        base,
+                        method_name,
+                        args,
+                        expected
+                    )
+                } else if ns == "Array"
                     && (method_name == "map" || method_name == "filter" || method_name == "fold") {
                         infer_array_ns_call_expected(
                             p2,
                             state,
                             env,
                             acc,
-                            method_name,
-                            args,
-                            expected
-                        )
-                    } else if Option.is_some(tyenv_lookup(env, ns))
-                    || Option.is_some(find_global_def(p2, ns)) {
-                        // `ns` names a real VALUE, so this is an ordinary
-                        // method/struct-field call on it — checked BEFORE the
-                        // module and builtin cases so a local can never be
-                        // shadowed by a module or prelude name.
-                        infer_method_call_expected(
-                            p2,
-                            state,
-                            env,
-                            acc,
-                            base,
                             method_name,
                             args,
                             expected

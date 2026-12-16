@@ -1,0 +1,32 @@
+use shadow;
+
+// The signatures also fit the builtins, but the results distinguish the two.
+struct Ops {
+    map: (Array[Int], (Int) -> Int) -> Array[Int],
+    filter: (Array[Int], (Int) -> Bool) -> Array[Int],
+    fold: (Array[Int], Int, (Int, Int) -> Int) -> Int
+}
+
+let main (): Unit = {
+    let ops = Ops {
+        map: |xs, f| [f(xs[1])],
+        filter: |xs, keep| if keep(xs[0]) { [] } else { [xs[0]] },
+        fold: |xs, init, f| f(init, xs[0])
+    };
+    let results = Array.map([ops], |Array| {
+        assert_eq(Array.map([1, 2], |n| n * 10), [20]);
+        assert_eq(Array.filter([1, 2], |n| n > 1), [1]);
+        Array.fold([1, 2], 0, |a, b| a + b)
+    });
+    assert_eq(results, [1]);
+
+    // An array receiver uses method syntax, with no explicit array argument.
+    let sums = Array.map([[1, 2, 3]], |Array| Array.fold(0, |a, b| a + b));
+    assert_eq(sums, [6]);
+
+    // The namespace is visible again outside the closure.
+    assert_eq(Array.map([1, 2], |n| n * 10), [10, 20]);
+    assert_eq(Array.filter([1, 2], |n| n > 1), [2]);
+    assert_eq(Array.fold([1, 2], 0, |a, b| a + b), 3);
+    println(shadow.direct().to_string())
+}

@@ -1,0 +1,6 @@
+struct Box { value: Int }
+
+let main (): Unit = {
+    let result = Array.map([Box { value: 1 }], |Array| Array.map([1], |x| x));
+    println(result.to_string())
+}
