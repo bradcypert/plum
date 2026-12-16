@@ -271,6 +271,32 @@ EOF
 expect_ok "alias in a parameter checks" "ok" "$plum" check "$work/app"
 expect_ok "alias in a parameter runs" "7" "$plum" run "$work/app"
 
+# A nested update uses the field type from holder.plum even when main.plum
+# binds its module name to a different dependency.
+cat > "$work/app/holder.plum" <<'EOF'
+struct Holder { point: shapes.Point }
+let original (): Holder = Holder { point: shapes.point() }
+EOF
+cat > "$work/app/main.plum" <<'EOF'
+use parsec.json as shapes;
+let update (h: Holder): Holder = Holder { point.x: 9, ..h }
+let main (): Unit = println(update(original()).point.x)
+EOF
+expect_ok "nested update when alias lacks Point" "ok" "$plum" check "$work/app"
+echo 'pub extern "C" struct Point { x: U8 }' > "$work/parsec/json/types.plum"
+expect_ok "nested update when alias names a native record" "ok" "$plum" check "$work/app"
+echo 'pub struct Point { pub y: Int }' > "$work/parsec/json/types.plum"
+cat > "$work/app/main.plum" <<'EOF'
+use parsec.json as shapes;
+let update (h: Holder): Holder = Holder { point.x: 9, ..h }
+let main (): Unit = {
+    let p = shapes.Point { y: 2 };
+    println(update(original()).point.x + p.y)
+}
+EOF
+expect_ok "nested update and explicit aliased literal" "11" "$plum" run "$work/app"
+rm "$work/app/holder.plum"
+
 # Two files bind the same alias to different package modules. Each module
 # exports a Point, and the canonical and aliased spellings must agree.
 cat > "$work/parsec/json/types.plum" <<'EOF'

@@ -6198,13 +6198,11 @@ let infer_struct_lit_expected
     (spread: Option[parser.PExpr])
     (expected: Option[ITy]): InferResult
 = {
-    // The WHOLE path. Taking the last segment meant `dark.P { y: .. }`
-    // resolved to `light.P` and then reported "struct light.P has no
-    // field named y" -- an error about the wrong struct, naming a
-    // module the author had not written.
-    let written = parser.join_dot(path);
-    let name = rewrite_type_path(written);
-    if Option.is_some(best_native_record(p2.ctx, p2.current, written)) {
+    // The parser splits qualified source paths into segments. expand_nested_acc
+    // passes the field's already resolved name (e.g. "shapes.Point") as one
+    // segment, so the updating file's aliases must leave it alone.
+    let name = if path.len() == 1 { path[0] } else { rewrite_type_path(parser.join_dot(path)) };
+    if Option.is_some(best_native_record_named(p2.ctx, p2.current, name)) {
         fail_tc("native record ${name} cannot be built with a struct literal");
     };
     check_struct_named(p2.ctx, p2.current, name);
