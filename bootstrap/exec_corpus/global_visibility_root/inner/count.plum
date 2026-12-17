@@ -1,0 +1,2 @@
+// Ordinary project modules still see the root values.
+pub let count (): Int = Array.len() + Map.len()

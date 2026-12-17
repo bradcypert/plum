@@ -1,0 +1,13 @@
+// Injected library code must still resolve its own Array and Map calls.
+use Http;
+use inner;
+
+let Array = Array.map([1, 2], |n| n + 1)
+
+let Map = Map.insert(Map.new(()), "a", 1)
+
+let main (): Unit = {
+    assert_eq(Array, [2, 3]);
+    assert_eq(Map.len(), 1);
+    println(inner.count().to_string())
+}

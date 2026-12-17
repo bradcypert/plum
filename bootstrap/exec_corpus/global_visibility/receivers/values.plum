@@ -1,0 +1,12 @@
+struct Ops { map: (Array[Int], (Int) -> Int) -> Array[Int], get: (Int) -> Int }
+
+// Earlier bindings still win, even when an initializer is inferred again.
+let Array = Ops { map: |xs, f| [f(xs[0])], get: |x| x + 1 }
+
+let Map = Array
+
+let mapped = Array.map([1, 2], |n| n + 10)
+
+pub let lookup = Map.get
+
+pub let result = Map.get(mapped[0])

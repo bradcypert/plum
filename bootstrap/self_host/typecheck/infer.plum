@@ -236,6 +236,9 @@ enum ReturnState { ReturnPending, ReturnChecking, ReturnChecked(TFn) }
 pub struct Program2 {
     pub sigs: Array[FnSig],
     pub globals: Array[GlobalDef],
+    // Exclusive upper bound for value lookup in declaration order.
+    pub global_limit: Int,
+    pub inherit_root_globals: Bool,
     pub ctx: TyContext,
     pub current: String,
     pub generics: Array[String]
@@ -246,6 +249,7 @@ pub struct Program2 {
 // carried before because nothing could reach one -- `pub` on a global
 // was a keyword with no effect.
 pub struct GlobalDef {
+    pub index: Int,
     pub module: String,
     pub def: parser.LetDefNode,
     pub is_pub: Bool,
@@ -427,6 +431,8 @@ let collect_sigs_acc
         Program2 {
             sigs: sigs,
             globals: globals,
+            global_limit: globals.len(),
+            inherit_root_globals: false,
             ctx: ctx,
             current: "",
             generics: []
@@ -448,6 +454,7 @@ let collect_sigs_acc
                     };
                 if Array.is_empty(def.params) {
                     collect_sigs_acc(ctx, items, i + 1, sigs, globals.push(GlobalDef {
+                        index: globals.len(),
                         module: items[i].module,
                         def: def,
                         is_pub: items[i].is_pub,
@@ -783,7 +790,7 @@ pub let check_program (program: parser.ProgramNode): Unit = {
     let ctx = build_context(program);
     let p2 = build_sigs(ctx, program);
     check_handle_drops(p2, program.items, 0);
-    check_ordered_bounds(p2, check_all_fns(p2, program.items, 0, []), program.items, None);
+    check_ordered_bounds(p2, check_all_fns(p2, program.items, 0, 0, []), program.items, None);
     if REFERENCES_ON.get() {
         record_type_references(ctx, program.items, parser.recorded_type_sites())
     }
@@ -1336,6 +1343,7 @@ let check_all_fns
     (p2: Program2)
     (items: Array[parser.ItemNode])
     (i: Int)
+    (global_index: Int)
     (acc: Array[TFn]): Array[TFn]
 =
     if i >= items.len() { acc }
@@ -1348,9 +1356,8 @@ let check_all_fns
             // than no checker, because it is the one people run.
             IKLet(def) => if Array.is_empty(def.params) {
                 {
-                    set_err_pos(items[i].path, items[i].start, def.name);
-                    check_global(p2, def, items[i].module);
-                    check_all_fns(p2, items, i + 1, acc)
+                    check_global(p2, p2.globals[global_index]);
+                    check_all_fns(p2, items, i + 1, global_index + 1, acc)
                 }
             }
             else {
@@ -1360,11 +1367,12 @@ let check_all_fns
                         p2,
                         items,
                         i + 1,
+                        global_index,
                         acc.push(check_fn_typed(p2, def, items[i].module))
                     )
                 }
             },
-            _ => check_all_fns(p2, items, i + 1, acc),
+            _ => check_all_fns(p2, items, i + 1, global_index, acc),
         }
     }
 
@@ -1384,13 +1392,7 @@ let check_fn_typed (p20: Program2) (def: parser.LetDefNode) (module_name: String
     // The signature is looked up against a provisional `Program2` so
     // its generics can be put INTO the real one: `sig.generics` is what
     // makes `let x: T = ..` resolve inside a generic function.
-    let p2x = Program2 {
-        sigs: p20.sigs,
-        globals: p20.globals,
-        ctx: p20.ctx,
-        current: module_name,
-        generics: []
-    };
+    let p2x = declaration_scope(p20, module_name, err_path(()), p20.globals.len());
     let sig = Option.unwrap_or(find_sig(p2x, def.name), FnSig {
         name: def.name,
         module: module_name,
@@ -1439,11 +1441,10 @@ let infer_return_body
             // A re-inferred global initializer suppresses its own references.
             // This function body is checked once and needs its own references.
             REFERENCES_ON.set(REFERENCES_REQUESTED.get());
-            let callee = Program2 {
-                current: sig.module,
-                generics: sig.generics,
-                ..p2
-            };
+            // A function inferred on demand has its own scope, even when
+            // the caller is a global initializer.
+            let scope = declaration_scope(p2, sig.module, source.path, p2.globals.len());
+            let callee = Program2 { generics: sig.generics, ..scope };
             let typed = check_fn_body(callee, source.def, sig, None);
             if has_unresolved_type(typed.ret) {
                 set_err_pos(source.path, source.offset, sig.name);
@@ -1600,16 +1601,7 @@ let typed_globals_acc
 =
     if i >= globals.len() { acc }
     else {
-        // Match `check_all_fns`: initializer diagnostics and the typed
-        // global's recorded location belong to its own definition.
-        set_err_pos(globals[i].path, globals[i].offset, globals[i].def.name);
-        let p2 = Program2 {
-            sigs: p20.sigs,
-            globals: p20.globals,
-            ctx: p20.ctx,
-            current: globals[i].module,
-            generics: []
-        };
+        let p2 = begin_global_initializer(p20, globals[i]);
         let r = infer_global_initializer(p2, fresh_state_new(()), subst_empty(()), globals[i].def);
         // The declared type, unified with what the initializer inferred.
         //
@@ -1952,8 +1944,8 @@ let infer_ident
         // inlined body, so a backend can evaluate it once into a slot
         // instead of at every mention.
         None => match find_global_def(p2, name) {
-            Some(def) => {
-                let r = infer_reference_global(p2, state, acc, global_module_of(p2, name), def);
+            Some(g) => {
+                let r = infer_reference_global(p2, state, acc, g);
                 // The DECLARED type decides, when there is one.
                 //
                 // Inferring the body was the only source of type here,
@@ -1972,7 +1964,7 @@ let infer_ident
                 // inference consistent with it, and reports a
                 // definition whose value does not match what it claims.
                 note_ident(name, offset, r.ty, 0 - 1);
-                ir_leaf(r.ty, r.subst, r.state, TGlobalRef(global_module_of(p2, name), name))
+                ir_leaf(r.ty, r.subst, r.state, TGlobalRef(g.module, name))
             },
             // A bare name that turns out to be a FUNCTION is that
             // function as a VALUE -- `Array.map(xs, double)`,
@@ -2008,15 +2000,6 @@ let infer_ident
         },
     }
 
-// Same rule as `find_sig`: current module, then the root.
-// Which module a resolved global came from — the same current-then-root
-// order `find_global_def` uses, so the two always agree.
-let global_module_of (p2: Program2) (name: String): String =
-    match find_global_in(p2.globals, p2.current, name, 0) {
-        Some(_) => p2.current,
-        None => ""
-    }
-
 struct GlobalTy { ty: ITy, subst: Subst }
 
 let global_ref_ty_in
@@ -2041,21 +2024,16 @@ let global_ref_ty_in
 
 // The same unification `typed_globals_acc` does for the backend, run
 // for its errors alone.
-let check_global (p20: Program2) (def: parser.LetDefNode) (module_name: String): Unit = {
-    let p2 = Program2 {
-        sigs: p20.sigs,
-        globals: p20.globals,
-        ctx: p20.ctx,
-        current: module_name,
-        generics: []
-    };
+let check_global (p20: Program2) (g: GlobalDef): Unit = {
+    let p2 = begin_global_initializer(p20, g);
+    let def = g.def;
     let r = infer_global_initializer(p2, fresh_state_new(()), subst_empty(()), def);
     validate_integer_negations(r.subst, r.texpr);
     if raw_pointer_used() { validate_raw_pointer_uses(p2, r.subst, r.texpr) };
     match def.ret_ty {
         None => (),
         Some(t) => {
-            let declared = resolve_ann_seen(p2.ctx, module_name, [], t);
+            let declared = resolve_ann_seen(p2.ctx, g.module, [], t);
             match unify(subst_apply(r.subst, r.ty), declared) {
                 Ok(_) => (),
                 Err(e) => fail_tc(
@@ -2069,35 +2047,48 @@ let check_global (p20: Program2) (def: parser.LetDefNode) (module_name: String):
     }
 }
 
-let find_global_def (p2: Program2) (name: String): Option[parser.LetDefNode] =
-    match find_global_in(p2.globals, p2.current, name, 0) {
-        Some(d) => Some(d),
-        None => find_global_in(p2.globals, "", name, 0),
+// A declaration owns its scope even when its type is requested from another
+// module. Project modules inherit root values. Injected library sources do
+// not, or a user global could change the meaning of a library's own calls.
+let declaration_scope
+    (p2: Program2)
+    (module_name: String)
+    (path: String)
+    (limit: Int): Program2
+=
+    Program2 {
+        current: module_name,
+        generics: [],
+        global_limit: limit,
+        inherit_root_globals: module_name != "" && module_name != parser.PRELUDE_MODULE()
+            && path != parser.std_module_path(module_name),
+        ..p2
     }
 
-let find_global_in
-    (globals: Array[GlobalDef])
+// Checking, compiling and re-inferring a global all start at its declaration.
+// Each nested lookup can only reach earlier values in the same shared table.
+let begin_global_initializer (p2: Program2) (g: GlobalDef): Program2 = {
+    set_err_pos(g.path, g.offset, g.def.name);
+    declaration_scope(p2, g.module, g.path, g.index)
+}
+
+let find_global_def (p2: Program2) (name: String): Option[GlobalDef] =
+    match find_global_in_module(p2, p2.current, name, 0) {
+        Some(g) => Some(g),
+        None => if p2.inherit_root_globals { find_global_in_module(p2, "", name, 0) }
+        else { None },
+    }
+
+let find_global_in_module
+    (p2: Program2)
     (module_name: String)
     (name: String)
-    (i: Int): Option[parser.LetDefNode]
+    (i: Int): Option[GlobalDef]
 =
-    if i >= globals.len() { None }
-    else if globals[i].def.name == name && globals[i].module == module_name { Some(globals[i].def) }
-    else { find_global_in(globals, module_name, name, i + 1) }
-
-let find_global_def_unused
-    (globals: Array[parser.LetDefNode])
-    (name: String): Option[parser.LetDefNode]
-= find_global_acc(globals, name, 0)
-
-let find_global_acc
-    (globals: Array[parser.LetDefNode])
-    (name: String)
-    (i: Int): Option[parser.LetDefNode]
-=
-    if i >= globals.len() { None } else if globals[i].name == name { Some(globals[i]) } else {
-        find_global_acc(globals, name, i + 1)
-    }
+    if i >= p2.global_limit { None }
+    else if p2.globals[i].def.name == name && p2.globals[i].module == module_name {
+        Some(p2.globals[i])
+    } else { find_global_in_module(p2, module_name, name, i + 1) }
 
 // `()` is the UNIT VALUE, not a zero-element tuple — the parser
 // produces `ETuple([])` for it (there's no separate unit literal node),
@@ -2975,7 +2966,7 @@ let infer_field
         Some(sig) => infer_partial_call(p2, state, env, acc, sig, []),
         None => match qualified_global(p2, env, base, name) {
             Some(g) => {
-                let r = infer_reference_global(p2, state, acc, g.module, g.def);
+                let r = infer_reference_global(p2, state, acc, g);
                 ir_leaf(r.ty, r.subst, r.state, TGlobalRef(g.module, name))
             },
             None => match qualified_variant(p2, env, base, name) {
@@ -3016,7 +3007,7 @@ let variant_in_type (p2: Program2) (written: String) (tag: String): Option[Varia
 // the root, then the prelude), so `Result.Ok` still reaches the
 // prelude from a module that declares an `Ok` of its own.
 //
-// A LOCAL shadows this, the same as `qualified_fn_ref`: `Shade` could
+// A value shadows this, the same as `qualified_fn_ref`: `Shade` could
 // name a value.
 let qualified_variant
     (p2: Program2)
@@ -3026,7 +3017,7 @@ let qualified_variant
 =
     match base {
         EIdent(ns, _) =>
-            if Option.is_some(tyenv_lookup(env, ns)) { None }
+            if has_value_binding(p2, env, ns) { None }
             // A bare variant can be a receiver. Only resolve its spelling as
             // a type if an enum of that name actually declares the member.
             else if has_bare_variant(p2, ns)
@@ -3059,9 +3050,9 @@ let qualified_global
 =
     match base {
         EIdent(ns, _) =>
-            if Option.is_some(tyenv_lookup(env, ns)) { None }
+            if has_value_binding(p2, env, ns) { None }
             else {
-                match find_global_in_module(p2.globals, ns, name, 0) {
+                match find_global_in_module(p2, ns, name, 0) {
                     None => None,
                     Some(g) => {
                         if !g.is_pub && ns != p2.current {
@@ -3073,16 +3064,6 @@ let qualified_global
             },
         _ => None,
     }
-
-let find_global_in_module
-    (globals: Array[GlobalDef])
-    (module_name: String)
-    (name: String)
-    (i: Int): Option[GlobalDef]
-=
-    if i >= globals.len() { None }
-    else if globals[i].def.name == name && globals[i].module == module_name { Some(globals[i]) }
-    else { find_global_in_module(globals, module_name, name, i + 1) }
 
 let has_value_binding (p2: Program2) (env: TyEnv) (name: String): Bool =
     Option.is_some(tyenv_lookup(env, name)) || Option.is_some(find_global_def(p2, name))
@@ -3273,7 +3254,8 @@ let near_member_names (p2: Program2) (ns: String) (name: String): Array[String] 
         p2.globals,
         from_sigs,
         |acc, g|
-            if g.module == ns && g.is_pub && is_near_name(g.def.name, name)
+            if g.index < p2.global_limit && g.module == ns && g.is_pub
+                && is_near_name(g.def.name, name)
                 && !Array.contains(acc, g.def.name) { acc.push(g.def.name) } else { acc }
     );
     Array.slice(Array.sort_string(both), 0, if both.len() > 3 { 3 } else { both.len() })
@@ -3347,8 +3329,7 @@ let module_path_of (p2: Program2) (env: TyEnv) (base: parser.PExpr): Option[Stri
             None => None,
             Some(i) => {
                 let head = String.slice(dotted, 0, i);
-                if Option.is_some(tyenv_lookup(env, head))
-                    || Option.is_some(find_global_def(p2, head)) { None }
+                if has_value_binding(p2, env, head) { None }
                 else { Some(dotted) }
             },
         },

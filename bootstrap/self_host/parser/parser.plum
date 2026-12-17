@@ -346,6 +346,9 @@ pub struct ProgramNode { pub items: Array[ItemNode] }
 // it. The generated metadata module and bootstrap tools share the JSON list.
 pub let std_module_names (): Array[String] = compiler_metadata.std_module_names()
 
+// Injected library sources have no file in the user project.
+pub let std_module_path (name: String): String = "<${name}>"
+
 // The module the PRELUDE's own items live in.
 //
 // Deliberately unspellable: a module name comes from a directory and

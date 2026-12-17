@@ -1,0 +1,5 @@
+let first = later + 1
+
+let later = 5
+
+let main (): Unit = println(first.to_string())
