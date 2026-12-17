@@ -1,0 +1,3 @@
+pub struct Ops { map: (Array[Int], (Int) -> Int) -> Array[Int] }
+
+pub let make (): Ops = Ops { map: |xs, f| [f(xs[0])] }

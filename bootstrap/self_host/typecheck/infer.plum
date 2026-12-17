@@ -3127,16 +3127,8 @@ let infer_field_read
             ir_unsupported(r.subst, r.state, "field access on RawPtr")
         },
         ITStruct(struct_name, args) => match find_struct(p2.ctx, struct_name) {
-            Some(info) => match find_field_template(info.fields, name) {
-                Some(field_ty) => {
-                    check_field_visible(p2.ctx, p2.current, struct_name, name);
-                    ir_leaf(
-                        instantiate_template(info.generics, args, field_ty),
-                        r.subst,
-                        r.state,
-                        TFieldGet(r.texpr, name)
-                    )
-                },
+            Some(info) => match infer_struct_field(p2, r, info, args, name) {
+                Some(field) => field,
                 None => {
                     fail_tc("struct ${struct_name} has no field named ${name}");
                     ir_unsupported(r.subst, r.state, "bad field access")
@@ -3160,6 +3152,28 @@ let infer_field_read
         },
     }
 }
+
+// Calling a function field reads it first. Only an absent field can fall
+// through to method lookup, so check visibility before returning the field.
+let infer_struct_field
+    (p2: Program2)
+    (receiver: InferResult)
+    (info: StructInfo)
+    (type_args: Array[ITy])
+    (name: String): Option[InferResult]
+=
+    match find_field_template(info.fields, name) {
+        Some(field_ty) => {
+            check_field_visible(p2.ctx, p2.current, info.name, name);
+            Some(ir_leaf(
+                instantiate_template(info.generics, type_args, field_ty),
+                receiver.subst,
+                receiver.state,
+                TFieldGet(receiver.texpr, name)
+            ))
+        },
+        None => None,
+    }
 
 let check_all_fields_visible (p2: Program2) (info: StructInfo) (i: Int): Unit =
     if i >= info.fields.len() { () }
@@ -5553,20 +5567,17 @@ let infer_method_call_expected
             match base_ty {
                 ITRawPtr(k) => infer_raw_pointer_method(p2, env, br, k, method_name, args),
                 ITStruct(struct_name, gen_args) => match find_struct(p2.ctx, struct_name) {
-                    Some(info) => match find_field_template(info.fields, method_name) {
-                        Some(field_ty) => {
-                            let ft = instantiate_template(info.generics, gen_args, field_ty);
-                            infer_closure_call(
-                                p2,
-                                br.state,
-                                env,
-                                br.subst,
-                                ft,
-                                args,
-                                TExpr { ty: ft, node: TFieldGet(br.texpr, method_name) },
-                                expected
-                            )
-                        },
+                    Some(info) => match infer_struct_field(p2, br, info, gen_args, method_name) {
+                        Some(field) => infer_closure_call(
+                            p2,
+                            field.state,
+                            env,
+                            field.subst,
+                            field.ty,
+                            args,
+                            field.texpr,
+                            expected
+                        ),
                         // No such FIELD -- so try a namespaced function.
                         // The field is looked for first deliberately: a
                         // record of closures is a dispatch mechanism, and

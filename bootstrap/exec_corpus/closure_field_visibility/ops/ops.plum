@@ -1,0 +1,5 @@
+pub struct Ops[T] { pub map: (T) -> T, adjust: (T) -> T }
+
+pub let make (): Ops[Int] = Ops { map: |n| n * 2, adjust: |n| n + 1 }
+
+pub let apply (receiver: Ops[Int]) (n: Int): Int = receiver.adjust(n)

@@ -1,0 +1,11 @@
+use ops;
+
+let main (): Unit = {
+    let receiver = ops.make();
+    let f = receiver.map;
+    assert_eq(f(3), 6);
+    assert_eq(receiver.map(3), 6);
+    assert_eq(Array.map([receiver], |Array| Array.map(4)), [8]);
+    assert_eq(ops.apply(receiver, 3), 4);
+    println("closure field visibility")
+}

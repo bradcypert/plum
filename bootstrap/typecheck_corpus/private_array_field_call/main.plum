@@ -1,0 +1,7 @@
+use ops;
+
+// The bound receiver wins, but its map field is private to ops.
+let main (): Unit = {
+    let results = Array.map([ops.make()], |Array| Array.map([1], |n| n + 1));
+    println(results.to_string())
+}

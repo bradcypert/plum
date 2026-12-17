@@ -1,0 +1,2 @@
+error: field ops.Ops.adjust is private to module `ops`. Add `pub` to it to use it from the root module
+main.plum:5:5
