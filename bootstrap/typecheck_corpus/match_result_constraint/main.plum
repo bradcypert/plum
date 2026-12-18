@@ -1,0 +1,8 @@
+let main (): Unit = {
+    let identity = |x| x;
+    let chosen = match true {
+        true => identity,
+        false => |n| n + 1
+    };
+    println(identity("wrong"))
+}

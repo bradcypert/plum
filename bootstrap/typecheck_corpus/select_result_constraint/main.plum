@@ -1,0 +1,9 @@
+let main (): Unit = {
+    let (tx, rx) = channel[Int]();
+    let identity = |x| x;
+    let chosen = select {
+        _ = rx => identity,
+        else => |n| n + 1
+    };
+    println(identity("wrong"))
+}

@@ -1,0 +1,14 @@
+let main (): Unit = {
+    let (tx, rx) = channel[Int]();
+    let (other_tx, other_rx) = channel[Int]();
+    let xs = [];
+    let chosen = select {
+        _ = rx => xs,
+        _ = other_rx => [1],
+        else => {
+            let invalid = xs.push("wrong");
+            [2]
+        },
+    };
+    println(chosen.len())
+}

@@ -1,0 +1,38 @@
+// The other branch fixes each closure's parameter type. Only call the
+// result so later calls cannot independently constrain the original.
+let main (): Unit = {
+    let first = |x| x;
+    let from_if = if true { first } else { |n| n + 1 };
+    println(from_if(41).to_string());
+
+    let second = |x| x;
+    let from_match = match false {
+        true => |n| n + 1,
+        false => second,
+    };
+    println(from_match(42).to_string());
+
+    let (tx, rx) = channel[Int]();
+    tx.send(1);
+    // A tuple makes a wrong calling convention observable even when a
+    // scalar identity function happens to leave the right register intact.
+    let third = |x| (x, x);
+    let from_receive = select {
+        _ = rx => third,
+        else => |n| (n, n + 1),
+    };
+    let (_, value) = from_receive(43);
+    println(value.to_string());
+
+    let fourth = |x| (x, x);
+    let from_else = select {
+        _ = rx => |n| (n, n + 1),
+        else => fourth,
+    };
+    let (_, other) = from_else(44);
+    println(other.to_string());
+
+    // Keep the sender alive above. A disconnected receiver is ready.
+    tx.send(2);
+    assert(rx.recv() == Some(2))
+}
