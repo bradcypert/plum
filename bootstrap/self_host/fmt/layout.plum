@@ -151,7 +151,7 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
         },
         EUnsafe(b) => expand_block(x, b, false),
         ESpawn(b) => expand_block(x, b, false),
-        EClosure(_, body) => expand_expr(x, body, false),
+        EClosure(_, body, _) => expand_expr(x, body, false),
         EUnary(_, a) => expand_expr(x, a, false),
         EBinary(_, l, r) => {
             expand_expr(x, l, false);

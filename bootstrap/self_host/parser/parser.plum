@@ -112,7 +112,7 @@ pub enum PExpr {
     // Closing brace and match keyword offsets, for formatting and diagnostics.
     EMatch(PExpr, Array[MatchArmNode], Int, Int),
     EFor(PPattern, PExpr, PBlock),
-    EClosure(Array[String], PExpr),
+    EClosure(Array[ParamNode], PExpr, ExprSpan),
     EUnsafe(PBlock),
     ESpawn(PBlock),
     EStructLit(Array[String], Array[FieldInitNode], Option[PExpr]),
@@ -162,6 +162,8 @@ pub struct MatchArmNode {
     pub guard: Option[PExpr],
     pub body: PExpr,
     pub start: Int,
+    // Pattern bindings cover the guard and the body.
+    pub scope: ExprSpan,
     // Where a separator is needed, or -1 when the arm already has one.
     pub comma_at: Int
 }
@@ -185,7 +187,8 @@ pub enum SelectArmKindNode {
 pub struct SelectArmNode {
     pub kind: SelectArmKindNode,
     pub body: PExpr,
-    pub start: Int
+    pub start: Int,
+    pub scope: ExprSpan
 }
 
 pub struct FieldPatternNode { pub name: String, pub pattern: PPattern }
@@ -210,7 +213,8 @@ pub enum PPattern {
 pub struct GenericParamNode { pub name: String, pub bound: Array[String] }
 
 pub enum ParamNode {
-    ParamIdent(String),
+    // Like PIdent, retain the binding offset even when its type is inferred.
+    ParamIdent(String, Int),
     ParamPatternTy(PPattern, Option[Ty]),
 }
 
@@ -1067,7 +1071,7 @@ let desugar_contracts
             && Array.any(
                 params,
                 |p| match p {
-                    ParamIdent(n) => n == "result",
+                    ParamIdent(n, _) => n == "result",
                     ParamPatternTy(pat, _) => match pat {
                         PIdent(n, _) => n == "result",
                         _ => false
@@ -1120,7 +1124,10 @@ struct ParamResult { value: ParamNode, next_pos: Int }
 
 let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
     match tokens[pos] {
-        TokIdent(name) => ParamResult { value: ParamIdent(name), next_pos: pos + 1 },
+        TokIdent(name) => ParamResult {
+            value: ParamIdent(name, offset_at(pos)),
+            next_pos: pos + 1
+        },
         TokLParen => {
             let open = pos + 1;
             if check(tokens, open, TokRParen) {
@@ -1154,7 +1161,7 @@ let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
         },
         _ => {
             fail_at(pos, "expected a parameter");
-            ParamResult { value: ParamIdent(""), next_pos: pos }
+            ParamResult { value: ParamIdent("", 0 - 1), next_pos: pos }
         },
     }
 
@@ -1774,6 +1781,11 @@ struct ExprResult { value: PExpr, next_pos: Int }
 // table only the formatter reads. It is off unless someone asks.
 pub struct ExprSpan { pub start: Int, pub end: Int }
 
+// Include whitespace after the binding delimiter so completion works
+// before the first token of the body. Both positions are token indices.
+let scope_between (first: Int) (next: Int): ExprSpan =
+    ExprSpan { start: end_offset_at(first - 1), end: end_offset_at(next - 1) }
+
 let SPANS_ON: Ref[Bool] = ref(false)
 
 // `ref([])` cannot pin the element type from the annotation alone --
@@ -1954,9 +1966,9 @@ pub let desugar_pipe (lhs: PExpr) (rhs: PExpr): PExpr =
 // else; no grammar or parser change is involved. Mirrors
 // infer.rs::is_pipe_placeholder.
 let is_pipe_placeholder (e: PExpr): Bool = match e {
-    EClosure(params, body) => params.len() == 1 && params[0] == "_" && match body {
-        EIdent(n, _) => n == "_",
-        _ => false
+    EClosure(params, EIdent("_", _), _) => params.len() == 1 && match params[0] {
+        ParamIdent("_", _) => true,
+        _ => false,
     },
     _ => false,
 }
@@ -2334,7 +2346,11 @@ let parse_argument_list_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[
 let parse_argument (tokens: Array[lexer.Token]) (pos: Int): ExprResult =
     if check(tokens, pos, TokUnderscore) {
         let chain_r = parse_postfix_from(tokens, pos + 1, EIdent("_", 0 - 1), false);
-        ExprResult { value: EClosure(["_"], chain_r.value), next_pos: chain_r.next_pos }
+        let synthetic = ExprSpan { start: 0 - 1, end: 0 - 1 };
+        ExprResult {
+            value: EClosure([ParamIdent("_", 0 - 1)], chain_r.value, synthetic),
+            next_pos: chain_r.next_pos
+        }
     } else {
         parse_expr(tokens, pos)
     }
@@ -2721,6 +2737,7 @@ let parse_match_arms_acc
             guard: guard_r.value,
             body: body_r.value,
             start: offset_at(pos),
+            scope: scope_between(pat_r.next_pos, body_r.next_pos),
             comma_at: if comma_b.matched { 0 - 1 } else { end }
         });
         if !comma_b.matched { MatchArmsResult { value: new_acc, next_pos: comma_b.next_pos } }
@@ -2820,7 +2837,8 @@ let parse_select_arm (tokens: Array[lexer.Token]) (pos: Int): SelectArmResult =
             value: SelectArmNode {
                 kind: SAElse,
                 body: body_r.value,
-                start: offset_at(pos)
+                start: offset_at(pos),
+                scope: scope_between(arrow_pos, body_r.next_pos)
             },
             next_pos: body_r.next_pos
         }
@@ -2834,7 +2852,8 @@ let parse_select_arm (tokens: Array[lexer.Token]) (pos: Int): SelectArmResult =
             value: SelectArmNode {
                 kind: SARecv(pat_r.value, expr_r.value),
                 body: body_r.value,
-                start: offset_at(pos)
+                start: offset_at(pos),
+                scope: scope_between(arrow_pos, body_r.next_pos)
             },
             next_pos: body_r.next_pos
         }
@@ -2846,7 +2865,8 @@ let parse_select_arm (tokens: Array[lexer.Token]) (pos: Int): SelectArmResult =
             value: SelectArmNode {
                 kind: SAAfter(expr_r.value),
                 body: body_r.value,
-                start: offset_at(pos)
+                start: offset_at(pos),
+                scope: scope_between(arrow_pos, body_r.next_pos)
             },
             next_pos: body_r.next_pos
         }
@@ -2885,28 +2905,24 @@ let parse_for_expr (tokens: Array[lexer.Token]) (pos: Int): ExprResult = {
     ExprResult { value: EFor(pat_r.value, iter_r.value, body_r.value), next_pos: body_r.next_pos }
 }
 
-let parse_closure_expr (tokens: Array[lexer.Token]) (pos: Int): ExprResult =
-    match tokens[pos] {
-        TokOrOr => {
-            let body_r = parse_expr(tokens, pos + 1);
-            ExprResult { value: EClosure([], body_r.value), next_pos: body_r.next_pos }
-        },
-        _ => {
-            let params_r = if check(tokens, pos + 1, TokPipe) {
-                NamesResult { value: [], next_pos: pos + 1 }
-            } else { parse_closure_params_acc(tokens, pos + 1, []) };
-            let close_pos = expect(tokens, params_r.next_pos, TokPipe, "'|'");
-            let body_r = parse_expr(tokens, close_pos);
-            ExprResult { value: EClosure(params_r.value, body_r.value), next_pos: body_r.next_pos }
-        },
-    }
-
-struct NamesResult { value: Array[String], next_pos: Int }
+let parse_closure_expr (tokens: Array[lexer.Token]) (pos: Int): ExprResult = {
+    let params = if check(tokens, pos, TokOrOr) {
+        ParamsResult { value: [], next_pos: pos + 1 }
+    } else {
+        let r = if check(tokens, pos + 1, TokPipe) {
+            ParamsResult { value: [], next_pos: pos + 1 }
+        } else { parse_closure_params_acc(tokens, pos + 1, []) };
+        ParamsResult { value: r.value, next_pos: expect(tokens, r.next_pos, TokPipe, "'|'") }
+    };
+    let body = parse_expr(tokens, params.next_pos);
+    let scope = scope_between(params.next_pos, body.next_pos);
+    ExprResult { value: EClosure(params.value, body.value, scope), next_pos: body.next_pos }
+}
 
 let parse_closure_params_acc
     (tokens: Array[lexer.Token])
     (pos: Int)
-    (acc: Array[String]): NamesResult
+    (acc: Array[ParamNode]): ParamsResult
 = {
     let name_tok = expect_ident(tokens, pos);
     let ty_b = bump_if(tokens, name_tok.next_pos, TokColon);
@@ -2914,9 +2930,9 @@ let parse_closure_params_acc
         let t = parse_type(tokens, ty_b.next_pos);
         t.next_pos
     } else { ty_b.next_pos };
-    let new_acc = acc.push(name_tok.name);
+    let new_acc = acc.push(ParamIdent(name_tok.name, offset_at(pos)));
     let comma_b = bump_if(tokens, after_ty, TokComma);
-    if !comma_b.matched { NamesResult { value: new_acc, next_pos: after_ty } }
+    if !comma_b.matched { ParamsResult { value: new_acc, next_pos: after_ty } }
     else { parse_closure_params_acc(tokens, comma_b.next_pos, new_acc) }
 }
 
@@ -3197,7 +3213,9 @@ let render_expr (e: PExpr): String = match e {
         Array.concat(["match", render_expr(scrutinee)], Array.map(arms, |a| render_arm(a)))
     ),
     EFor(pattern, iter, body) => "(for ${render_pattern(pattern)} ${render_expr(iter)} ${render_block(body)})",
-    EClosure(params, body) => sexpr(["closure", paren(join_space(params)), render_expr(body)]),
+    EClosure(params, body, _) => sexpr(
+        ["closure", paren(join_space(Array.map(params, |p| render_param(p)))), render_expr(body)]
+    ),
     EUnsafe(block) => "(unsafe ${render_block(block)})",
     ESpawn(block) => "(spawn ${render_block(block)})",
     EStructLit(path, fields, spread) => {
@@ -3290,7 +3308,7 @@ let join_plus (strs: Array[String]): String =
     Array.fold(strs, "", |acc, s| if acc == "" { s } else { acc.concat("+").concat(s) })
 
 let render_param (p: ParamNode): String = match p {
-    ParamIdent(name) => name,
+    ParamIdent(name, _) => name,
     ParamPatternTy(pattern, Some(ty)) => "(${render_pattern(pattern)}:${render_type(ty)})",
     ParamPatternTy(pattern, None) => "(${render_pattern(pattern)})",
 }

@@ -92,7 +92,7 @@ let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit]
         EFor(_, iter, body) => block_edits(chars, body, expr_edits(chars, iter, acc)),
         EUnsafe(b) => block_edits(chars, b, acc),
         ESpawn(b) => block_edits(chars, b, acc),
-        EClosure(_, body) => expr_edits(chars, body, acc),
+        EClosure(_, body, _) => expr_edits(chars, body, acc),
         EUnary(_, a) => expr_edits(chars, a, acc),
         EBinary(_, l, r) => expr_edits(chars, r, expr_edits(chars, l, acc)),
         EField(b, _, _) => expr_edits(chars, b, acc),

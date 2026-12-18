@@ -83,7 +83,7 @@ use compiler_metadata;
 // aborting -- and a query runs against a file someone is editing, which
 // is the state most likely to be broken.
 let cmd_query (dir: String) (path: String) (line: Int) (col: Int): Unit = {
-    typecheck.record_types(true);
+    typecheck.record_types(path);
     let items = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) }).items;
     typecheck.check_program(parser.ProgramNode { items: items });
     match source_read_path(path) {
@@ -237,7 +237,7 @@ let cmd_defs (dir: String): Unit = {
 // not after a dot at all", which is how the language server decides
 // which kind of completion this is without duplicating the lexing.
 let cmd_members (dir: String) (path: String) (line: Int) (col: Int): Unit = {
-    typecheck.record_types(true);
+    typecheck.record_types(path);
     let items = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) }).items;
     typecheck.check_program(parser.ProgramNode { items: items });
     match source_read_path(path) {
@@ -425,76 +425,22 @@ let keyword_items (ks: Array[String]) (i: Int) (acc: Array[JsonValue]): Array[Js
     if i >= ks.len() { acc }
     else { keyword_items(ks, i + 1, acc.push(completion_json(ks[i], "keyword", ks[i]))) }
 
-// The locals and parameters visible at `off`: every identifier the
-// checker recorded a BINDING SITE for, inside the same top-level item
-// as the cursor, bound at or before it.
-//
-// Approximate on purpose, in one direction. Block scoping is ignored,
-// so a name bound in a branch the cursor is not inside is still
-// offered. Over-offering a name that exists a few lines away is a much
-// smaller problem than omitting one that is genuinely in scope, and
-// tracking real scope extents would mean the checker recording them --
-// which is a change to the checker for the benefit of completion.
-//
-// `def_offset < 0` means "no binding site", which is how the checker
-// marks a TOP-LEVEL name. Those come from the project index instead, so
-// they are skipped here rather than offered twice.
-struct Span { start: Int, end: Int }
-
-let locals_in_scope
-    (items: Array[parser.ItemNode])
-    (nodes: Array[typecheck.NodeType])
-    (path: String)
-    (off: Int): Array[JsonValue]
-= {
-    let span = enclosing_span(items, path, off, Span { start: 0, end: 0 });
-    locals_acc(nodes, path, off, span, 0, [], [])
-}
-
-// The top-level item containing `off`: the one with the greatest start
-// at or before it, ending where the next item in the same file begins.
-let enclosing_span (items: Array[parser.ItemNode]) (path: String) (off: Int) (best: Span): Span =
-    enclosing_acc(items, path, off, 0, Span { start: 0 - 1, end: 2147483647 })
-
-let enclosing_acc
-    (items: Array[parser.ItemNode])
-    (path: String)
-    (off: Int)
-    (i: Int)
-    (best: Span): Span
-=
-    if i >= items.len() { best }
-    else if items[i].path != path { enclosing_acc(items, path, off, i + 1, best) }
-    else if items[i].start <= off && items[i].start > best.start {
-        enclosing_acc(items, path, off, i + 1, Span { start: items[i].start, end: best.end })
-    }
-    else if items[i].start > off && items[i].start < best.end {
-        enclosing_acc(items, path, off, i + 1, Span { start: best.start, end: items[i].start })
-    }
-    else { enclosing_acc(items, path, off, i + 1, best) }
-
+// The checker supplies the lexical environment at the cursor. Walk it
+// in lookup order so the innermost binding wins when names are shadowed.
 let locals_acc
     (nodes: Array[typecheck.NodeType])
-    (path: String)
-    (off: Int)
-    (span: Span)
     (i: Int)
     (seen: Array[String])
     (acc: Array[JsonValue]): Array[JsonValue]
 =
-    if i >= nodes.len() { acc }
-    else if nodes[i].path == path && nodes[i].def_offset >= 0
-        && nodes[i].def_offset >= span.start && nodes[i].def_offset < span.end
-        && nodes[i].def_offset <= off && !seen.contains(nodes[i].name) {
-            locals_acc(nodes, path, off, span, i + 1, seen.push(nodes[i].name), acc.push(
-                completion_json(
-                    nodes[i].name,
-                    "variable",
-                    nodes[i].name.concat(": ").concat(nodes[i].ty)
-                )
-            ))
-        }
-    else { locals_acc(nodes, path, off, span, i + 1, seen, acc) }
+    if i < 0 { acc }
+    else if nodes[i].def_offset < 0 || seen.contains(nodes[i].name) {
+        locals_acc(nodes, i - 1, seen, acc)
+    } else {
+        let name = nodes[i].name;
+        let item = completion_json(name, "variable", name.concat(": ").concat(nodes[i].ty));
+        locals_acc(nodes, i - 1, seen.push(name), acc.push(item))
+    }
 
 // --- `plum doc` ---
 //
@@ -1918,17 +1864,18 @@ let cmd_locals (dir: String) (path: String) (line: Int) (col: Int): Unit =
     match source_read_path(path) {
         Err(_) => println("[]"),
         Ok(src) => {
-            typecheck.record_types(true);
-            let all = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) }).items;
-            typecheck.check_program(parser.ProgramNode { items: all });
-            println(lsp.encode_json(JsonArray(
-                locals_in_scope(
-                    all,
-                    typecheck.recorded_types(()),
-                    path,
-                    lexer.offset_of(src, line, col)
-                )
-            )))
+            let off = lexer.offset_of(src, line, col);
+            // Completion at the end of a word still belongs to that word,
+            // even when it is the last token of a closure expression.
+            let cs = chars_of(src);
+            let pos = if off > 0 && off <= cs.len() && is_ident_char(cs[off - 1]) {
+                off - 1
+            } else { off };
+            typecheck.record_locals(path, pos);
+            let all = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) });
+            typecheck.check_program(all);
+            let nodes = typecheck.recorded_types(());
+            println(lsp.encode_json(JsonArray(locals_acc(nodes, nodes.len() - 1, [], []))))
         },
     }
 
@@ -2154,7 +2101,7 @@ let param_list (ps: Array[parser.ParamNode]) (i: Int) (acc: String): String =
     if i >= ps.len() { acc }
     else {
         let one = match ps[i] {
-            ParamIdent(n) => "(${n})",
+            ParamIdent(n, _) => "(${n})",
             ParamPatternTy(pat, t) => match t {
                 Some(ty) => "(${render_sig_pattern(pat)}: ${parser.render_type_source(ty)})",
                 // A zero-argument function's parameter IS the unit
