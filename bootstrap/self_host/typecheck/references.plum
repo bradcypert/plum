@@ -24,7 +24,12 @@ let empty_reference_sources (): Map[String, lexer.LexedSource] = Map.new(())
 
 let REFERENCE_SOURCES: Ref[Map[String, lexer.LexedSource]] = ref(empty_reference_sources(()))
 
-pub let record_references (): Unit = {
+// Hover and definition need only the symbol under the cursor. References
+// requested for the entire workspace pass an empty path.
+let REFERENCE_PATH: Ref[String] = ref("")
+
+pub let record_references (path: String): Unit = {
+    REFERENCE_PATH.set(path);
     REFERENCES_REQUESTED.set(true);
     REFERENCES_ON.set(true);
     REFERENCES.set(no_references(()));
@@ -54,7 +59,8 @@ pub let add_reference
 
 // Embedded compiler sources have offsets but no navigable editor file.
 let reference_source_path (path: String): Bool =
-    path != "" && path != "<prelude>" && path != "<stdlib-modules>" && path != "<builtins>"
+    (REFERENCE_PATH.get() == "" || REFERENCE_PATH.get() == path)
+        && path != "" && path != "<prelude>" && path != "<stdlib-modules>" && path != "<builtins>"
 
 let note_local_reference (path: String) (name: String) (off: Int) (binding: Int): Unit =
     if REFERENCES_ON.get() && binding >= 0 {
@@ -212,7 +218,7 @@ let reference_member
             Some(ReferenceName { name: name, offset: tokens.starts[i + 2] })
         } else { reference_member(tokens, base, name, i + 1) }
 
-let type_symbol (identity: String): String = "type:${identity}"
+pub let type_symbol (identity: String): String = "type:${identity}"
 
 pub let reference_type_declaration (item: parser.ItemNode) (name: String): Unit =
     if item.path != "" {

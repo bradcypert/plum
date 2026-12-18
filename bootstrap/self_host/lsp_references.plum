@@ -6,23 +6,30 @@ use codegen;
 
 // Parse/check only in a child: incomplete source must never abort the server.
 // One snapshot and one check cover all files, including open dependencies.
-let cmd_references (dir: String) (path: String) (line: Int) (col: Int) (include: Bool): Unit = {
-    typecheck.record_references();
+let check_with_references (dir: String) (target: String): Array[parser.ItemNode] = {
+    typecheck.record_references(target);
     parser.record_type_sites();
     let items = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) }).items;
     for item in items {
-        match item.kind {
-            IKLet(def) => typecheck.reference_declaration(item, def.name),
-            IKExtern(block) => for fn_decl in block.fns {
-                typecheck.reference_declaration(item, fn_decl.name);
-            },
-            IKStruct(decl) => typecheck.reference_type_declaration(item, decl.name),
-            IKNativeStruct(decl) => typecheck.reference_type_declaration(item, decl.name),
-            IKEnum(decl) => typecheck.reference_type_declaration(item, decl.name),
-            _ => (),
+        if target == "" || item.path == target {
+            match item.kind {
+                IKLet(def) => typecheck.reference_declaration(item, def.name),
+                IKExtern(block) => for fn_decl in block.fns {
+                    typecheck.reference_declaration(item, fn_decl.name);
+                },
+                IKStruct(decl) => typecheck.reference_type_declaration(item, decl.name),
+                IKNativeStruct(decl) => typecheck.reference_type_declaration(item, decl.name),
+                IKEnum(decl) => typecheck.reference_type_declaration(item, decl.name),
+                _ => (),
+            };
         };
     };
     typecheck.check_program(parser.ProgramNode { items: items });
+    items
+}
+
+let cmd_references (dir: String) (path: String) (line: Int) (col: Int) (include: Bool): Unit = {
+    check_with_references(dir, "");
     let src = Result.unwrap_or(source_read_path(path), "");
     let off = lexer.offset_of(src, line, col);
     let nodes = typecheck.recorded_references();

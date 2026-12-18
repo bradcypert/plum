@@ -35,6 +35,29 @@ let main (): Unit = println(shapes.area(shapes.Circle { radius: 2.0 }).to_string
 `area`, so call sites stay self-explanatory without cross-referencing
 imports.
 
+Each directory adds a segment to the module path. For example, a file
+in `shapes/solid/` belongs to `shapes.solid`. You can call
+`shapes.solid.faces()` directly or bind the last segment with `use`.
+
+```plum
+// shapes/solid/cube.plum
+pub let faces (): Int = 6
+```
+
+```plum
+// main.plum
+use shapes.solid;
+let main (): Unit = println(solid.faces())
+```
+
+```
+6
+```
+
+Parent and child modules have separate private scopes. If an older
+project called `shapes.faces()` because the compiler flattened nested
+directories, use the full path above or move the file into `shapes/`.
+
 An alias applies to both functions and types in the file that declares it.
 With `use shapes as geo;`, `geo.Circle` and `shapes.Circle` name the same
 type. You can use either spelling in annotations, literals and patterns.
@@ -362,8 +385,20 @@ use core.json as cj;
 
 A module with the same name as its package uses the name once. For a
 `semver` package with a `semver/` module, call `semver.parse(...)`.
-Inside a package, use its own module names directly. Only exported
-`pub` declarations can be used across module and package boundaries.
+The same rule applies to children. In a package named `parsec`,
+`parsec/text/` exports `parsec.text` and `json/token/` exports
+`parsec.json.token`. Two directories cannot export the same module.
+For example, `text/` and `parsec/text/` would both export `parsec.text`.
+
+For compatibility, an explicit package prefix such as
+`use parsec.parsec.text as txt;` also resolves to `parsec.text` unless
+a module actually declares the longer path. Prefer the shorter spelling.
+
+Inside a package, use its own module paths directly. A file in `parsec/`
+can use `use json.token as tok;` whether compiled alone or as a dependency.
+The package's own `json.token` takes precedence over a consumer's module
+with that name. Only exported `pub` declarations can be used across
+module and package boundaries.
 
 Relative dependency paths are resolved from the manifest that declares
 them. If a dependency declares its own package name, the name in the

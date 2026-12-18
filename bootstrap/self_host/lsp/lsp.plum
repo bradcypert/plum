@@ -542,6 +542,7 @@ let completion_items (items: Array[Completion]) (i: Int) (acc: Array[JsonValue])
 // signature as code, the prose as prose -- and joining them here would
 // leave the renderer unable to tell them apart again.
 pub struct Def {
+    pub symbol: String,
     pub name: String,
     pub path: String,
     pub line: Int,
@@ -564,6 +565,7 @@ let parse_defs_acc (items: Array[JsonValue]) (i: Int) (acc: Array[Def]): Array[D
     if i >= items.len() { acc }
     else {
         parse_defs_acc(items, i + 1, acc.push(Def {
+            symbol: json_field_str(items[i], "symbol"),
             name: json_field_str(items[i], "name"),
             path: json_field_str(items[i], "path"),
             line: json_field_int(items[i], "line"),
@@ -577,10 +579,12 @@ let parse_defs_acc (items: Array[JsonValue]) (i: Int) (acc: Array[Def]): Array[D
 pub let json_field_int (v: JsonValue) (key: String): Int =
     Result.unwrap_or(Json.decode(Json.field(key, Json.int()), v), 0)
 
-pub let find_def (defs: Array[Def]) (name: String) (i: Int): Option[Def] =
+pub let find_def (defs: Array[Def]) (name: String) (symbol: String) (i: Int): Option[Def] =
     if i >= defs.len() { None }
-    else if defs[i].name == name { Some(defs[i]) }
-    else { find_def(defs, name, i + 1) }
+    else if (symbol != "" && defs[i].symbol == symbol) || (symbol == "" && defs[i].name == name) {
+        Some(defs[i])
+    }
+    else { find_def(defs, name, symbol, i + 1) }
 
 // One field of a `query` answer, or ""/0 when it answered `{}`.
 pub let query_field (out: String) (key: String): String =

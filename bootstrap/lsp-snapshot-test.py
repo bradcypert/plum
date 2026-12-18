@@ -209,14 +209,21 @@ def check(compiler):
             assert "String" in client.query("hover", a, changed, "renamed", 1)["contents"]["value"]
             # Snapshot overlays include new unsaved files in nested modules.
             nested = project / "nested"
-            nested.mkdir()
-            new = nested / "new.plum"
-            new_text = 'pub let fresh (): Int = 3\n'
-            client.notify("didOpen", new, new_text)
-            use_new = 'let consume (): Int = nested.new.fresh()\n'
+            new = nested / "new" / "api.plum"
+            old = nested / "old" / "api.plum"
+            for file in (new, old):
+                file.parent.mkdir(parents=True)
+                client.notify("didOpen", file, 'pub struct Point { pub x: Int }\npub let fresh (): Int = 3\n')
+            use_new = ('use nested.new as current;\n'
+                       'let consume (p: current.Point) (q: nested.old.Point): Int = '
+                       'current.fresh() + nested.old.fresh()\n')
             client.notify("didChange", a, use_new)
-            target = client.query("definition", a, use_new, "fresh")
-            assert target["uri"] == uri(new), target
+            for index, file in enumerate((new, old)):
+                for token in ("fresh", "Point"):
+                    target = client.query("definition", a, use_new, token, index)
+                    assert target and target["uri"] == uri(file), (token, target)
+            client.notify("didClose", old)
+            client.notify("didClose", new)
 
             # Both member types and locals come from the current buffer.
             old_members = 'struct Old { old: Int }\nlet consume (): Int = { let value = Old { old: 1 }; value.old }\n'
@@ -320,7 +327,9 @@ def check_roots(compiler):
         dep = dependency / "dep" / "main.plum"
         dep.write_text('pub let answer (): Int = 1\n')
         source = nested / "main-üni.plum"
-        text = 'use dep;\nlet consume (): String = { let value = dep.answer(); value }\n'
+        # The local declaration comes first in the project-wide index.
+        text = ('use dep;\nlet consume (): String = { let value = dep.answer(); value }\n'
+                'let answer (): Int = 2\n')
         source.write_text(text)
         client = Client(compiler, scratch)
         try:

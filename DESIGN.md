@@ -1425,7 +1425,8 @@ myapp/
     rectangle.plum   // both files are just the `shapes` module —
                       // no per-file boundary, same as a Go package
   net/
-    http.plum         // nested module: myapp.net.http
+    http/
+      client.plum     // nested module: net.http
 ```
 
 ```

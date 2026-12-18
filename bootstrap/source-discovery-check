@@ -26,7 +26,7 @@ let main (): Unit = {
     let inputs = prepare_inputs(argv[1]);
     if argv[0] == "readback" {
         buildcache.begin_reads(true);
-        let parsed = parse_source_files(inputs.files, 0, []);
+        let parsed = parse_source_files(inputs.files);
         assert(buildcache.sources_unchanged(()));
         assert(buildcache.read_manifest(()) == "");
         let file = inputs.files[0];
@@ -44,13 +44,13 @@ let main (): Unit = {
         let file = inputs.files[0];
         assert(Result.is_ok(Os.rename_file(file.path, "${file.path}.saved")));
         assert(Result.is_ok(Os.write_file(file.path, "let changed (): Int = 2")));
-        let parsed = parse_source_files(inputs.files, 0, []);
+        let parsed = parse_source_files(inputs.files);
         println(parsed.len().to_string())
     }
     else if argv[0] == "count" { println(inputs.files.len().to_string()) }
     else {
         for dep in inputs.deps { println("D|${dep.name}|${dep.path}"); };
-        for f in inputs.files { println("F|${f.path}|${f.module_name}|${f.owner}|${f.dep_name}"); };
+        for f in inputs.files { println("F|${f.path}|${parser.module_name(f.origin)}|${f.owner}|${f.origin.package_name}"); };
     }
     }
 }
@@ -93,7 +93,9 @@ with tempfile.TemporaryDirectory(prefix="plum-discovery-") as tmp:
             out = []
             for entry in os.listdir(path):
                 if not entry.startswith("."):
-                    out.extend(expected_path(path / entry, module, owner, dep))
+                    child = path / entry
+                    nested = f"{module}.{entry}" if child.is_dir() else module
+                    out.extend(expected_path(child, nested, owner, dep))
             return out
         return [f"F|{path}|{module}|{owner}|{dep}"] if str(path).endswith(".plum") else []
 
@@ -113,8 +115,7 @@ with tempfile.TemporaryDirectory(prefix="plum-discovery-") as tmp:
 
     app = work / "app"
     # Include nested files, hidden entries, ignored files and nested vendor/.
-    # Files below a/b remain in module a under current language semantics.
-    for name in ["z.plum", "a/nested/one.plum", "a/two.plum", "a/vendor/v.plum",
+    for name in ["z.plum", "a/nested/deep/one.plum", "a/two.plum", "a/vendor/v.plum",
                  "b/three.plum", ".hidden.plum", ".hidden/f.plum",
                  "a/.hidden.plum", "a/.hidden/f.plum", "vendor/skip.plum", "readme.txt"]:
         write(app / name)
@@ -126,6 +127,7 @@ with tempfile.TemporaryDirectory(prefix="plum-discovery-") as tmp:
 
     for dep in ["alpha", "beta"]:
         write(work / dep / dep / "one.plum")
+        write(work / dep / dep / "nested/deep/api.plum")
         write(work / dep / "extra/nested/two.plum")
         write(work / dep / "vendor/v.plum")
         write(work / dep / ".hidden/f.plum")
@@ -189,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix="plum-discovery-") as tmp:
     write(policy / "plum.pkg", 'Package { name: "policy", symlinks: "reject" }')
     write(policy / ".storage/shared", "let selected (): Int = 1")
     write(selected / "own.plum")
-    write(selected / "module/member.plum")
+    write(selected / "module/child/member.plum")
     write(policy / "unselected.plum")
     result = discover(selected)
     assert result.stdout.splitlines() == expected_root(selected)
