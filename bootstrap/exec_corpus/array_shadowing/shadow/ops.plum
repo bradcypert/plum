@@ -1,0 +1,6 @@
+// A directly returned fold gets the declared result type during inference.
+struct Folder { fold: (Array[Int], Int, (Int, Int) -> Int) -> Int }
+
+let Array = Folder { fold: |xs, init, f| f(init, xs[0]) }
+
+pub let direct (): Int = Array.fold([1, 2], 0, |a, b| a + b)

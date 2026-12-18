@@ -1,0 +1,6 @@
+use ops;
+
+let main (): Unit = {
+    let receiver = ops.make();
+    println(receiver.adjust(1).to_string())
+}

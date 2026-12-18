@@ -68,23 +68,14 @@ let infer_reference_global
     (p2: Program2)
     (state: FreshState)
     (acc: Subst)
-    (module_name: String)
-    (def: parser.LetDefNode): InferResult
+    (g: GlobalDef): InferResult
 = {
     let recording = REFERENCES_ON.get();
     let caller = ERR.get();
     REFERENCES_ON.set(false);
-    match find_global_in_module(p2.globals, module_name, def.name, 0) {
-        Some(global) => set_err_pos(global.path, global.offset, def.name),
-        None => (),
-    };
-    let declaring = Program2 {
-        current: module_name,
-        generics: [],
-        ..p2
-    };
-    let result = infer_global_initializer(declaring, state, acc, def);
-    let annotated = global_ref_ty_in(declaring, module_name, def, result);
+    let declaring = begin_global_initializer(p2, g);
+    let result = infer_global_initializer(declaring, state, acc, g.def);
+    let annotated = global_ref_ty_in(declaring, g.module, g.def, result);
     ERR.set(caller);
     REFERENCES_ON.set(recording);
     InferResult {
@@ -337,22 +328,21 @@ let note_type_qualifier
             None => (),
             Some(written) => {
                 let head = String.split(written, ".")[0];
-                if Option.is_none(tyenv_lookup(env, head))
-                    && Option.is_none(find_global_def(p2, head)) {
-                        let identity = qualifier_type_identity(p2.ctx, typed);
-                        if identity != "" {
-                            match reference_name(expr) {
-                                Some(site) => add_reference(
-                                    path,
-                                    site.offset,
-                                    site.name,
-                                    type_symbol(identity),
-                                    false
-                                ),
-                                None => (),
-                            }
+                if !has_value_binding(p2, env, head) {
+                    let identity = qualifier_type_identity(p2.ctx, typed);
+                    if identity != "" {
+                        match reference_name(expr) {
+                            Some(site) => add_reference(
+                                path,
+                                site.offset,
+                                site.name,
+                                type_symbol(identity),
+                                false
+                            ),
+                            None => (),
                         }
                     }
+                }
             },
         },
     }

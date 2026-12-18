@@ -1,0 +1,3 @@
+pub struct Ops { adjust: (Int) -> Int }
+
+pub let make (): Ops = Ops { adjust: |n| n + 1 }

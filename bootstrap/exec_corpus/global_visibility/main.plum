@@ -1,0 +1,13 @@
+use collections;
+use receivers;
+
+let main (): Unit = {
+    assert_eq(collections.Array, [2, 3]);
+    assert_eq(Map.get(collections.Map, "sum"), Some(3));
+    assert_eq(collections.total, 6);
+    assert_eq(collections.initial, 1);
+    assert_eq(receivers.result, 12);
+    let lookup = receivers.lookup;
+    assert_eq(lookup(9), 10);
+    println("global visibility")
+}

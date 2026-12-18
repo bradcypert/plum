@@ -1,0 +1,18 @@
+// Neither a later declaration nor the binding being initialized hides a namespace.
+let first = Array.fold([1, 2], 0, |sum, n| sum + n)
+
+let empty: Map[String, Int] = Map.new(())
+
+pub let Array = Array.map([1, 2], |n| n + 1)
+
+pub let Map = Map.insert(empty, "sum", first)
+
+// Both names now denote the initialized values.
+pub let total = Array.fold(0, |sum, n| sum + n) + Map.len()
+
+// Inferring a function on demand must not hide globals defined after the caller.
+pub let initial = choose(true)
+
+let fallback = 4
+
+let choose (first: Bool) = if first { 1 } else { fallback }
