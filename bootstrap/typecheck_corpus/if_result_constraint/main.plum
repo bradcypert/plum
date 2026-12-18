@@ -1,0 +1,5 @@
+let main (): Unit = {
+    let identity = |x| x;
+    let chosen = if true { identity } else { |n| n + 1 };
+    println(identity("wrong"))
+}

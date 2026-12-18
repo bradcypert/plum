@@ -1,0 +1,8 @@
+let main (): Unit = {
+    let (tx, rx) = channel[Int]();
+    let chosen = select {
+        _ = rx => 1,
+        else => "wrong",
+    };
+    println(chosen.to_string())
+}

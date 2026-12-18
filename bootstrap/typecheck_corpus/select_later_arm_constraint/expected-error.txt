@@ -1,0 +1,2 @@
+error: .push() argument: String != Int
+main.plum:9:13

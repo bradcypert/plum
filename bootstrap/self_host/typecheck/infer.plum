@@ -5994,6 +5994,24 @@ let infer_stmts
     }
 }
 
+// Branches can share inference variables with outer bindings. Keep the
+// unified type and its substitution together so later arms, subsequent
+// expressions and code generation all see the same constraints.
+struct BranchResult { ty: ITy, subst: Subst }
+
+let unify_branch_result
+    (previous: Option[ITy])
+    (ty: ITy)
+    (acc: Subst)
+    (prefix: String): BranchResult
+= {
+    let combined = match previous {
+        None => acc,
+        Some(prev) => constrain_operand(acc, prev, subst_apply(acc, ty), prefix),
+    };
+    BranchResult { ty: subst_apply(combined, ty), subst: combined }
+}
+
 let infer_if
     (p2: Program2)
     (state: FreshState)
@@ -6030,26 +6048,23 @@ let infer_if_expected
     match else_branch {
         Some(e) => {
             let er = infer_expected(p2, tr.state, env, tr.subst, e, tr.ty);
-            let s2 = match unify(subst_apply(er.subst, tr.ty), subst_apply(er.subst, er.ty)) {
-                Ok(s) => subst_compose(s, er.subst),
-                Err(err) => {
-                    fail_tc("'if'/'else' branches: ".concat(err));
-                    er.subst
-                }
-            };
-            ir_leaf(subst_apply(s2, tr.ty), s2, er.state, TIf(cr.texpr, tr.texpr, Some(er.texpr)))
+            let result = unify_branch_result(
+                Some(tr.ty),
+                er.ty,
+                er.subst,
+                "'if'/'else' branches: "
+            );
+            ir_leaf(result.ty, result.subst, er.state, TIf(cr.texpr, tr.texpr, Some(er.texpr)))
         },
         None => {
-            // The implicit false branch is Unit. Constrain the then
-            // branch too, including any shared inference variables.
-            let s2 = match unify(subst_apply(tr.subst, tr.ty), ITUnit) {
-                Ok(s) => subst_compose(s, tr.subst),
-                Err(err) => {
-                    fail_tc("'if' without 'else' then branch must be Unit: ".concat(err));
-                    tr.subst
-                }
-            };
-            ir_leaf(ITUnit, s2, tr.state, TIf(cr.texpr, tr.texpr, None))
+            // The implicit false branch is Unit.
+            let result = unify_branch_result(
+                Some(tr.ty),
+                ITUnit,
+                tr.subst,
+                "'if' without 'else' then branch must be Unit: "
+            );
+            ir_leaf(result.ty, result.subst, tr.state, TIf(cr.texpr, tr.texpr, None))
         },
     }
 }
@@ -6525,24 +6540,15 @@ let infer_select_arms
         // Same as `match`: an arm's errors belong to the arm.
         set_stmt_pos(arms[i].start);
         let a = infer_select_arm(p2, state, env, acc, arms[i]);
-        let new_result = match result_ty {
-            None => subst_apply(a.subst, a.ty),
-            Some(prev) => match unify(subst_apply(a.subst, prev), subst_apply(a.subst, a.ty)) {
-                Ok(s) => subst_apply(subst_compose(s, a.subst), a.ty),
-                Err(e) => {
-                    fail_tc("`select` arms: ".concat(e));
-                    a.ty
-                },
-            },
-        };
+        let result = unify_branch_result(result_ty, a.ty, a.subst, "`select` arms: ");
         infer_select_arms(
             p2,
             a.state,
             env,
-            a.subst,
+            result.subst,
             arms,
             i + 1,
-            Some(new_result),
+            Some(result.ty),
             tarms.push(a.tarm)
         )
     }
@@ -6805,29 +6811,16 @@ let infer_match_arms
             arms[i].body,
             result_ty
         );
-        let combined = match result_ty {
-            None => bodyr.subst,
-            Some(prev) => match unify(
-                subst_apply(bodyr.subst, prev),
-                subst_apply(bodyr.subst, bodyr.ty)
-            ) {
-                Ok(s) => subst_compose(s, bodyr.subst),
-                Err(e) => {
-                    fail_tc("match arms: ".concat(e));
-                    bodyr.subst
-                },
-            },
-        };
-        let new_result = subst_apply(combined, bodyr.ty);
+        let result = unify_branch_result(result_ty, bodyr.ty, bodyr.subst, "match arms: ");
         infer_match_arms(
             p2,
             bodyr.state,
             env,
-            combined,
+            result.subst,
             scrutinee_ty,
             arms,
             i + 1,
-            Some(new_result),
+            Some(result.ty),
             tarms.push(TArm {
                 pattern: br.pattern,
                 guard: gr.tguard,

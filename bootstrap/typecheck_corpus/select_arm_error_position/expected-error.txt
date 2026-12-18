@@ -1,0 +1,2 @@
+error: `select` arms: Int != String
+main.plum:5:9
