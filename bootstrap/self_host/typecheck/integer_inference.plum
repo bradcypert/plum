@@ -114,16 +114,9 @@ let infer_expected
                 } else { infer_expr(p2, state, env, acc, e) },
                 _ => infer_expr(p2, state, env, acc, e),
             },
-            EClosure(params, body) => match expected {
-                ITFunction(ptys, ret) => {
-                    if params.len() != ptys.len() {
-                        fail_tc("closure expects a different number of parameters here");
-                    };
-                    let env2 = extend_closure_params(env, params, ptys, 0);
-                    let r = infer_expected(p2, state, env2, acc, body, ret);
-                    let s = constrain_operand(r.subst, r.ty, ret, "closure result: ");
-                    ir_leaf(subst_apply(s, expected), s, r.state, TClosure(params, r.texpr))
-                },
+            EClosure(params, body, scope) => match expected {
+                ITFunction(ptys, ret) =>
+                    infer_closure(p2, state, env, acc, params, body, scope, ptys, Some(ret)),
                 _ => infer_expr(p2, state, env, acc, e),
             },
             ECall(callee, args) => {
@@ -157,7 +150,7 @@ let infer_expected_block
     (block: parser.PBlock)
     (expected: ITy): InferResult
 = {
-    let r = infer_stmts(p2, state, env, acc, block.stmts, 0, [], block.starts);
+    let r = infer_stmts(p2, state, env, acc, block, 0, []);
     match block.tail {
         Some(t) => {
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));

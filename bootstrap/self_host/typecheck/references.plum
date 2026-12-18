@@ -72,12 +72,14 @@ let infer_reference_global
 = {
     let recording = REFERENCES_ON.get();
     let caller = ERR.get();
+    let outer = begin_nodes();
     REFERENCES_ON.set(false);
     let declaring = begin_global_initializer(p2, g);
     let result = infer_global_initializer(declaring, state, acc, g.def);
     let annotated = global_ref_ty_in(declaring, g.module, g.def, result);
     ERR.set(caller);
     REFERENCES_ON.set(recording);
+    PENDING.set(outer);
     InferResult {
         ty: annotated.ty,
         subst: annotated.subst,
@@ -156,9 +158,8 @@ let note_expression_reference
         },
         EField(_, _, _) => note_value_reference(path, source, typed),
         ECall(callee, _) => match callee {
-            EIdent(name, off) => match tyenv_lookup(env, name) {
-                Some(b) => note_local_reference(path, name, off, b.def_offset),
-                None => note_value_reference(path, callee, typed),
+            EIdent(name, _) => if Option.is_none(tyenv_lookup(env, name)) {
+                note_value_reference(path, callee, typed)
             },
             EField(_, _, _) => note_value_reference(path, callee, typed),
             _ => (),

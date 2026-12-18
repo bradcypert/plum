@@ -68,15 +68,106 @@ class Client:
         self.send("textDocument/" + method, params)
 
     def query(self, method, path, text, token, occurrence=0, after=False):
-        off = -1
-        for _ in range(occurrence + 1):
-            off = text.index(token, off + 1)
-        if after:
-            off += len(token)
-        prefix = text[:off]
         return self.request("textDocument/" + method, {
             "textDocument": {"uri": uri(path)},
-            "position": {"line": prefix.count("\n"), "character": len(prefix.rsplit("\n", 1)[-1])}})
+            "position": position(text, token, occurrence, after)})
+
+
+def position(text, token, occurrence=0, after=False):
+    off = -1
+    for _ in range(occurrence + 1):
+        off = text.index(token, off + 1)
+    if after:
+        off += len(token)
+    prefix = text[:off]
+    return {"line": prefix.count("\n"), "character": len(prefix.rsplit("\n", 1)[-1])}
+
+
+def check_closure_bindings(client, path):
+    text = """let sample (item: String) (xs: Array[Int]): String = {
+    let mapped = Array.map(xs, |item| {
+        let saved = item;
+        let flags = Array.map([true], |item| if item { saved } else { 0 });
+        item + saved
+    });
+    let ignored = Array.map(xs, |unused| 1);
+    item
+}
+let later (): Int = {
+    let identity = |input| input;
+    identity(42)
+}
+let fixed (f: (U8) -> U8): U8 = f(1)
+let test (): U8 = fixed(|byte| byte)
+let total (xs: Array[Int]): Int = Array.fold(xs, 0, |sum, elem| sum + elem)
+let inc (n: Int): Int = n + 1
+let nested (): Array[Int] = Array.map([inc], |apply| apply(1))
+let choose (opt: Option[Int]): Int = match opt { Some(n) => n, None => 0 }
+let select_case (): Unit = {
+    let (tx, rx) = channel[Int]();
+    select { msg = rx => println("ready"), else => println("no") }
+}
+let G: (Int) -> Int = |arg| arg
+let call (): Int = { let alias = G; alias(5) }
+let loop (nums: Array[Int]): Unit = { for num in nums { println(num.to_string()) }; () }
+"""
+    client.notify("didChange", path, text)
+
+    def variables(token, occurrence=0, after=False):
+        result = client.query("completion", path, text, token, occurrence, after)
+        local = [item for item in result["items"] if item["kind"] == 6]
+        assert len({item["label"] for item in local}) == len(local), local
+        return {item["label"]: item["detail"] for item in local}
+
+    # Each item shadows a different type. The initializer's own binding
+    # is still out of scope, and a sibling callback cannot see saved.
+    assert variables("item;") == {"xs": "xs: Array[Int]", "item": "item: Int"}
+    inner = variables("item { saved")
+    assert inner["item"] == "item: Bool" and inner["saved"] == "saved: Int", inner
+    assert variables("item + saved")["item"] == "item: Int"
+    unused = variables("1);")
+    assert unused["unused"] == "unused: Int" and "saved" not in unused, unused
+    outer = variables("item\n")
+    assert outer["item"] == "item: String" and {"unused", "saved", "flags"}.isdisjoint(outer), outer
+
+    # Fresh types can be constrained after the closure, and the last
+    # token of an expression can end exactly at the completion cursor.
+    assert variables("input", 1, after=True) == {"input": "input: Int"}
+    for occurrence in (0, 1):
+        hover = client.query("hover", path, text, "input", occurrence)
+        assert hover["contents"]["value"] == "input: Int", hover
+    assert variables("byte)") == {"byte": "byte: U8"}
+    folded = variables("sum + elem")
+    assert folded["sum"] == "sum: Int" and folded["elem"] == "elem: Int", folded
+
+    # Other lexical scopes use the same environment snapshot. A binding
+    # from one arm or a rechecked initializer cannot escape to another.
+    assert variables("arg\n") == {"arg": "arg: Int"}
+    assert variables("alias(5)") == {"alias": "alias: (Int) -> Int"}
+    assert variables("n, None")["n"] == "n: Int"
+    assert "n" not in variables("0 }\n")
+    assert "msg" in variables('println("ready")')
+    assert "msg" not in variables('println("no")')
+    assert "num" in variables("num.to_string")
+    assert "num" not in variables("() }")
+
+    def site(name, n):
+        return {"uri": uri(path), "range": {
+            "start": position(text, name, n), "end": position(text, name, n, after=True)}}
+
+    # A local used as a callee should navigate just like a value read.
+    assert client.query("definition", path, text, "apply(1)") == site("apply", 0)
+    for use, declaration in [(2, 1), (4, 3), (5, 1), (6, 0)]:
+        target = client.query("definition", path, text, "item", use)
+        assert target == site("item", declaration), (use, target)
+
+    for name, source, include, expected in [
+            ("item", 1, False, [2, 5]), ("item", 4, True, [3, 4]),
+            ("item", 0, True, [0, 6]), ("apply", 0, False, [1])]:
+        refs = client.request("textDocument/references", {
+            "textDocument": {"uri": uri(path)}, "position": position(text, name, source),
+            "context": {"includeDeclaration": include}})
+        assert len(refs) == len(expected) and all(site(name, i) in refs for i in expected), refs
 
 
 def check(compiler):
@@ -137,6 +228,7 @@ def check(compiler):
             assert "fresh" in labels and "old" not in labels, completions
             locals_ = client.query("completion", a, members, "receiver", 1)
             assert any(item["label"] == "receiver" and item["kind"] == 6 for item in locals_["items"]), locals_
+            check_closure_bindings(client, a)
             # An incomplete edit still offers general names/keywords.
             incomplete = members + 'let unfinished (): Int = '
             client.notify("didChange", a, incomplete)

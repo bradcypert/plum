@@ -72,11 +72,8 @@ let UNSAFE: Ref[Bool] = ref(false)
 // the type under my cursor" for a LOCAL -- a name-based lookup can only
 // ever find top-level definitions, and gets a shadowed local wrong.
 //
-// Only identifiers are recorded, not every expression: they are the
-// only thing a cursor position can land on, which is why positions live
-// on `EIdent`/`EField` alone and not on all twenty-two `PExpr`
-// variants. Recording is OFF unless a query asks for it -- `check`,
-// `build` and `emit-llvm` should not pay for a table nothing reads.
+// Queries record identifiers in one file, or the lexical environment
+// at one cursor position. Ordinary compilation collects neither.
 // `def_offset` is where the identifier's binding is, or -1 when it has
 // none recorded -- a top-level name, which the name index answers for
 // instead.
@@ -88,41 +85,92 @@ pub struct NodeType {
     pub def_offset: Int
 }
 
-let RECORD: Ref[Bool] = ref(false)
+// Each body has its own inference variables. Keep the raw types until
+// its final substitution is known, including constraints from later calls.
+// Checking an inferred callee on demand must preserve the caller's buffer.
+struct PendingType {
+    name: String,
+    offset: Int,
+    ty: ITy,
+    def_offset: Int
+}
 
-// `ref([])` cannot pin the element type from the annotation alone --
-// the same narrow gap `parser.plum`'s `no_tail` works around, and the
-// same fix: a helper whose own declared return type does the pinning.
-let no_nodes (unit: Unit): Array[NodeType] = []
+let no_pending (): Array[PendingType] = []
+
+let no_nodes (): Array[NodeType] = []
+
+let PENDING: Ref[Array[PendingType]] = ref(no_pending(()))
 
 let NODES: Ref[Array[NodeType]] = ref(no_nodes(()))
 
-pub let record_types (on: Bool): Unit = {
-    RECORD.set(on);
+enum EditorQuery { NoQuery, TypesIn(String), LocalsAt(String, Int) }
+
+let QUERY: Ref[EditorQuery] = ref(NoQuery)
+
+pub let record_types (path: String): Unit = {
+    QUERY.set(TypesIn(path));
+    NODES.set(no_nodes(()))
+}
+
+pub let record_locals (path: String) (off: Int): Unit = {
+    QUERY.set(LocalsAt(path, off));
     NODES.set(no_nodes(()))
 }
 
 pub let recorded_types (): Array[NodeType] = NODES.get()
 
-let note_at (name: String) (offset: Int) (ty: ITy) (def_offset: Int): Unit = {
-    note_local_reference(err_path(()), name, offset, def_offset);
-    if RECORD.get() && offset >= 0 {
-        NODES.set(NODES.get().push(NodeType {
-            path: err_path(()),
-            offset: offset,
-            name: name,
-            ty: render_ty(ty),
-            def_offset: def_offset
-        }))
-    } else { () }
+let begin_nodes (): Array[PendingType] = {
+    let outer = PENDING.get();
+    if !Array.is_empty(outer) { PENDING.set(no_pending(())) };
+    outer
 }
 
-let note_ident (name: String) (offset: Int) (ty: ITy) (def_offset: Int): Unit =
-    note_at(name, offset, ty, def_offset)
+let finish_nodes (outer: Array[PendingType]) (s: Subst): Unit = {
+    let pending = PENDING.get();
+    if !Array.is_empty(pending) {
+        let path = err_path(());
+        let nodes = Array.map(pending, |n| NodeType {
+            path: path,
+            name: n.name,
+            offset: n.offset,
+            ty: render_ty(subst_apply(s, n.ty)),
+            def_offset: n.def_offset
+        });
+        NODES.set(Array.concat(NODES.get(), nodes))
+    };
+    PENDING.set(outer)
+}
 
-// A BINDING site records itself, so hovering `let n = ..` works and not
-// only the uses of `n`. Its own definition is itself.
-let note_binding (name: String) (offset: Int) (ty: ITy): Unit = note_at(name, offset, ty, offset)
+let note_at (name: String) (offset: Int) (ty: ITy) (def_offset: Int): Unit = {
+    note_local_reference(err_path(()), name, offset, def_offset);
+    match QUERY.get() {
+        TypesIn(path) => if offset >= 0 && path == err_path(()) {
+            PENDING.set(PENDING.get().push(PendingType {
+                name: name,
+                offset: offset,
+                ty: ty,
+                def_offset: def_offset
+            }))
+        },
+        _ => (),
+    }
+}
+
+// Inference visits outer scopes before their children. The last scope
+// containing the cursor has the very environment used for name lookup,
+// including unused parameters and excluding bindings in sibling scopes.
+let note_scope (env: TyEnv) (start: Int) (end: Int): Unit =
+    match QUERY.get() {
+        LocalsAt(path, off) => if start >= 0 && start <= off && off < end && path == err_path(()) {
+            PENDING.set(Array.map(env.bindings, |b| PendingType {
+                name: b.name,
+                offset: b.def_offset,
+                ty: b.ty,
+                def_offset: b.def_offset
+            }))
+        },
+        _ => (),
+    }
 
 // `ErrPos`, `ERR`, `set_err_pos`, `set_stmt_pos` and `current_err_offset`
 // moved to `context.plum`. Both files are module `typecheck`, so every
@@ -170,7 +218,10 @@ pub struct TyEnv { pub bindings: Array[EnvBinding] }
 
 pub let tyenv_empty (unit: Unit): TyEnv = TyEnv { bindings: [] }
 
-pub let tyenv_extend (env: TyEnv) (name: String) (ty: ITy) (def_offset: Int): TyEnv =
+// Record the declaration at the same point that installs it in scope.
+// A binding is its own definition, even if there are no uses.
+let bind_local (env: TyEnv) (name: String) (ty: ITy) (def_offset: Int): TyEnv = {
+    note_at(name, def_offset, ty, def_offset);
     TyEnv {
         bindings: env.bindings.push(EnvBinding {
             name: name,
@@ -178,6 +229,13 @@ pub let tyenv_extend (env: TyEnv) (name: String) (ty: ITy) (def_offset: Int): Ty
             def_offset: def_offset
         })
     }
+}
+
+let read_local (b: EnvBinding) (offset: Int) (acc: Subst): ITy = {
+    let ty = subst_apply(acc, b.ty);
+    note_at(b.name, offset, ty, b.def_offset);
+    ty
+}
 
 let tyenv_lookup (env: TyEnv) (name: String): Option[EnvBinding] =
     tyenv_lookup_acc(env.bindings, name, env.bindings.len() - 1)
@@ -558,7 +616,7 @@ let resolve_param_ty
     (p: parser.ParamNode): ITy
 =
     match p {
-        ParamIdent(name) => {
+        ParamIdent(name, _) => {
             fail_tc("parameter ${name} needs an explicit type annotation");
             ITUnit
         },
@@ -764,12 +822,9 @@ let find_sig_in (sigs: Array[FnSig]) (module_name: String) (name: String) (i: In
 
 let bind_param (env: TyEnv) (p: parser.ParamNode) (ty: ITy): TyEnv =
     match p {
-        ParamIdent(name) => tyenv_extend(env, name, ty, 0 - 1),
+        ParamIdent(name, off) => bind_local(env, name, ty, off),
         ParamPatternTy(pattern, _) => match pattern {
-            PIdent(name, off) => {
-                note_binding(name, off, ty);
-                tyenv_extend(env, name, ty, off)
-            },
+            PIdent(name, off) => bind_local(env, name, ty, off),
             PTuple(elems) => if Array.is_empty(elems) { env } else {
                 {
                     fail_tc("destructuring parameters aren't supported yet");
@@ -1466,7 +1521,9 @@ let check_fn_body
     (sig: FnSig)
     (expected: Option[ITy]): TFn
 = {
+    let outer = begin_nodes();
     let env = bind_params(tyenv_empty(()), def.params, sig.params, 0);
+    note_scope(env, def.body_start, def.body_end);
     let state = fresh_state_new(());
     let empty = subst_empty(());
     // A declared result type can pin an empty Array.fold accumulator
@@ -1509,6 +1566,7 @@ let check_fn_body
         },
     };
     let resolved = resolve_integer_shifts(checked, r.texpr);
+    finish_nodes(outer, resolved);
     validate_integer_negations(resolved, r.texpr);
     if raw_pointer_used() { validate_raw_pointer_uses(p2, resolved, r.texpr) };
     TFn {
@@ -1538,33 +1596,24 @@ let typed_params
 =
     if i >= params.len() || i >= tys.len() { acc }
     else {
-        match params[i] {
-            ParamIdent(name) => typed_params(
-                params,
-                tys,
-                subst,
-                i + 1,
-                acc.push(TParam { name: name, ty: subst_apply(subst, tys[i]) })
-            ),
-            ParamPatternTy(pattern, _) => match pattern {
-                PIdent(name, _) => typed_params(
-                    params,
-                    tys,
-                    subst,
-                    i + 1,
-                    acc.push(TParam { name: name, ty: subst_apply(subst, tys[i]) })
-                ),
-                PTuple(_) => typed_params(
-                    params,
-                    tys,
-                    subst,
-                    i + 1,
-                    acc.push(TParam { name: "(unit${i})", ty: subst_apply(subst, tys[i]) })
-                ),
-                _ => typed_params(params, tys, subst, i + 1, acc),
+        let param = TParam {
+            name: match params[i] {
+                ParamPatternTy(PTuple(_), _) => "(unit${i})",
+                p => parameter_name(p),
             },
-        }
+            ty: subst_apply(subst, tys[i])
+        };
+        typed_params(params, tys, subst, i + 1, acc.push(param))
     }
+
+let parameter_name (param: parser.ParamNode): String = match param {
+    ParamIdent(name, _) => name,
+    ParamPatternTy(PIdent(name, _), _) => name,
+    _ => {
+        fail_tc("expected a named parameter");
+        ""
+    },
+}
 
 // The whole program, type-checked, with every function's body typed —
 // the backend's entry point. Fails loudly (`fail_tc`) on any type
@@ -1806,7 +1855,10 @@ let infer_expr_inner
         },
         EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx),
         EArray(elems) => infer_array_lit(p2, state, env, acc, elems),
-        EClosure(params, body) => infer_closure(p2, state, env, acc, params, body),
+        EClosure(params, body, scope) => {
+            let fr = fresh_list(state, params.len());
+            infer_closure(p2, fr.state, env, acc, params, body, scope, fr.tys, None)
+        },
         // `unsafe { .. }` is an ordinary block that flips the gate while
         // it is being checked. The block's own type is the result, so
         // there is no node for it in the typed tree -- by the time the
@@ -1863,41 +1915,33 @@ let infer_expr_for_return
         _ => infer_expected(p2, state, env, acc, e, expected),
     }
 
-// A closure literal's params get FRESH type variables (no annotations
-// exist at all on `|a, b| ...` syntax) — its own type is only pinned
-// down by how it's later USED (unified against the params it's called
-// with, or against a struct field's declared function type in a
-// struct literal). Mirrors `infer_fn_call`'s `fresh_list`-then-unify
-// shape, just the other direction: here the fresh vars start OUT as
-// the closure's own declared shape, rather than being unified against
-// an already-known signature.
+// A literal can start with fresh variables, a collection's element types,
+// or an expected function signature. All three bind the same source params.
 let infer_closure
     (p2: Program2)
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (params: Array[String])
-    (body: parser.PExpr): InferResult
+    (params: Array[parser.ParamNode])
+    (body: parser.PExpr)
+    (scope: parser.ExprSpan)
+    (tys: Array[ITy])
+    (expected: Option[ITy]): InferResult
 = {
-    let fr = fresh_list(state, params.len());
-    let env2 = extend_closure_params(env, params, fr.tys, 0);
-    let r = infer_expr(p2, fr.state, env2, acc, body);
-    let fn_ty = ITFunction(
-        Array.map(fr.tys, |t| subst_apply(r.subst, t)),
-        subst_apply(r.subst, r.ty)
-    );
-    InferResult {
-        ty: fn_ty,
-        subst: r.subst,
-        state: r.state,
-        texpr: TExpr { ty: fn_ty, node: TClosure(params, r.texpr) }
-    }
+    if params.len() != tys.len() {
+        fail_tc("closure expects a different number of parameters here")
+    };
+    let inner = bind_params(env, params, tys, 0);
+    note_scope(inner, scope.start, scope.end);
+    let r = infer_optional_expected(p2, state, inner, acc, body, expected);
+    let s = match expected {
+        Some(ret) => constrain_operand(r.subst, r.ty, ret, "closure result: "),
+        None => r.subst,
+    };
+    let ty = subst_apply(s, ITFunction(tys, Option.unwrap_or(expected, r.ty)));
+    let names = Array.map(params, |p| parameter_name(p));
+    ir_leaf(ty, s, r.state, TClosure(names, r.texpr))
 }
-
-let extend_closure_params (env: TyEnv) (params: Array[String]) (tys: Array[ITy]) (i: Int): TyEnv =
-    if i >= params.len() { env } else {
-        extend_closure_params(tyenv_extend(env, params[i], tys[i], 0 - 1), params, tys, i + 1)
-    }
 
 let infer_ident
     (p2: Program2)
@@ -1934,9 +1978,7 @@ let infer_ident
         // substitution) at the handful of points that read a name,
         // rather than O(the environment) at every refinement.
         Some(b) => {
-            let resolved = subst_apply(acc, b.ty);
-            note_ident(name, offset, resolved, b.def_offset);
-            ir_leaf(resolved, acc, state, TIdent(name))
+            ir_leaf(read_local(b, offset, acc), acc, state, TIdent(name))
         },
         // A top-level 0-parameter binding. Its BODY is still inferred —
         // that is where its type comes from, and it has to be checked
@@ -1963,7 +2005,7 @@ let infer_ident
                 // rather than simply substituting keeps the body's own
                 // inference consistent with it, and reports a
                 // definition whose value does not match what it claims.
-                note_ident(name, offset, r.ty, 0 - 1);
+                note_at(name, offset, r.ty, 0 - 1);
                 ir_leaf(r.ty, r.subst, r.state, TGlobalRef(g.module, name))
             },
             // A bare name that turns out to be a FUNCTION is that
@@ -2022,29 +2064,33 @@ let global_ref_ty_in
         },
     }
 
-// The same unification `typed_globals_acc` does for the backend, run
-// for its errors alone.
+// A global annotation can also resolve types recorded in its initializer.
 let check_global (p20: Program2) (g: GlobalDef): Unit = {
     let p2 = begin_global_initializer(p20, g);
+    let outer = begin_nodes();
     let def = g.def;
     let r = infer_global_initializer(p2, fresh_state_new(()), subst_empty(()), def);
     validate_integer_negations(r.subst, r.texpr);
     if raw_pointer_used() { validate_raw_pointer_uses(p2, r.subst, r.texpr) };
-    match def.ret_ty {
-        None => (),
+    let checked = match def.ret_ty {
+        None => r.subst,
         Some(t) => {
             let declared = resolve_ann_seen(p2.ctx, g.module, [], t);
             match unify(subst_apply(r.subst, r.ty), declared) {
-                Ok(_) => (),
-                Err(e) => fail_tc(
-                    "global ${def.name}: declared type ${render_ty(declared)}"
-                        .concat(" doesn't match its value's type ")
-                        .concat(render_ty(subst_apply(r.subst, r.ty))).concat(" (").concat(e)
-                        .concat(")")
-                ),
+                Ok(s) => subst_compose(s, r.subst),
+                Err(e) => {
+                    fail_tc(
+                        "global ${def.name}: declared type ${render_ty(declared)}"
+                            .concat(" doesn't match its value's type ")
+                            .concat(render_ty(subst_apply(r.subst, r.ty))).concat(" (").concat(e)
+                            .concat(")")
+                    );
+                    r.subst
+                },
             }
         },
-    }
+    };
+    finish_nodes(outer, checked)
 }
 
 // A declaration owns its scope even when its type is requested from another
@@ -3578,10 +3624,9 @@ let infer_call_shapes
     (expected: Option[ITy]): InferResult
 =
     match callee {
-        EIdent(name, _) => match tyenv_lookup(env, name) {
-            // Same resolve-at-lookup rule as `infer_ident` above.
+        EIdent(name, offset) => match tyenv_lookup(env, name) {
             Some(b) => {
-                let ty = subst_apply(acc, b.ty);
+                let ty = read_local(b, offset, acc);
                 infer_closure_call(
                     p2,
                     state,
@@ -3847,7 +3892,7 @@ let infer_call_shapes
                 ),
             },
         },
-        EClosure(params, _) => {
+        EClosure(params, _, _) => {
             let r = infer_inline_callee(
                 p2,
                 state,
@@ -3957,23 +4002,8 @@ let infer_closure_seeded
     (param_tys: Array[ITy]): InferResult
 =
     match f_expr {
-        EClosure(params, body) => {
-            if params.len() != param_tys.len() {
-                fail_tc("closure expects a different number of parameters here")
-            };
-            let env2 = extend_closure_params(env, params, param_tys, 0);
-            let r = infer_expr(p2, state, env2, acc, body);
-            let fn_ty = ITFunction(
-                Array.map(param_tys, |t| subst_apply(r.subst, t)),
-                subst_apply(r.subst, r.ty)
-            );
-            InferResult {
-                ty: fn_ty,
-                subst: r.subst,
-                state: r.state,
-                texpr: TExpr { ty: fn_ty, node: TClosure(params, r.texpr) }
-            }
-        },
+        EClosure(params, body, scope) =>
+            infer_closure(p2, state, env, acc, params, body, scope, param_tys, None),
         _ => infer_expr(p2, state, env, acc, f_expr),
     }
 
@@ -5770,7 +5800,7 @@ let infer_block
     (acc: Subst)
     (block: parser.PBlock): InferResult
 = {
-    let r = infer_stmts(p2, state, env, acc, block.stmts, 0, [], block.starts);
+    let r = infer_stmts(p2, state, env, acc, block, 0, []);
     match block.tail {
         Some(t) => {
             // The tail's own position is the last entry in `starts`.
@@ -5823,12 +5853,22 @@ let infer_stmts
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (stmts: Array[parser.PStmt])
+    (block: parser.PBlock)
     (i: Int)
-    (tstmts: Array[TStmt])
-    (starts: Array[Int]): StmtsResult
-=
-    if i >= stmts.len() {
+    (tstmts: Array[TStmt]): StmtsResult
+= {
+    // A let enters scope after its initializer and semicolon. Visit outer
+    // environments first so a nested expression can refine the answer.
+    match QUERY.get() {
+        LocalsAt(_, _) => {
+            let start = if i == 0 { block.open } else { block_start_at(block.ends, i - 1) };
+            let end = if i < block.stmts.len() { block_start_at(block.ends, i) }
+            else { block.close + 1 };
+            note_scope(env, start, end)
+        },
+        _ => (),
+    };
+    if i >= block.stmts.len() {
         StmtsResult {
             env: env,
             subst: acc,
@@ -5837,8 +5877,8 @@ let infer_stmts
         }
     }
     else {
-        set_stmt_pos(block_start_at(starts, i));
-        match stmts[i] {
+        set_stmt_pos(block_start_at(block.starts, i));
+        match block.stmts[i] {
             // The ANNOTATION, when there is one, is unified against the
             // value's inferred type -- and the binding then takes the
             // unified type, so `let xs: Array[Int] = []` pins the
@@ -5889,7 +5929,7 @@ let infer_stmts
                         err_path(()),
                         pattern,
                         br.pattern,
-                        block_start_at(starts, i)
+                        block_start_at(block.starts, i)
                     );
                     ()
                 };
@@ -5898,19 +5938,18 @@ let infer_stmts
                     br.state,
                     br.env,
                     br.subst,
-                    stmts,
+                    block,
                     i + 1,
-                    tstmts.push(TSLet(br.pattern, r.texpr)),
-                    starts
+                    tstmts.push(TSLet(br.pattern, r.texpr))
                 )
             },
             SAssign(name, value) => {
-                match tyenv_lookup(env, name) {
-                    Some(b) => note_local_reference(err_path(()), name, starts[i], b.def_offset),
-                    None => (),
-                };
-                let r = match tyenv_lookup(env, name) {
-                    Some(b) => infer_expected(p2, state, env, acc, value, b.ty),
+                let target = tyenv_lookup(env, name);
+                let r = match target {
+                    Some(b) => {
+                        note_at(name, block_start_at(block.starts, i), b.ty, b.def_offset);
+                        infer_expected(p2, state, env, acc, value, b.ty)
+                    },
                     None => infer_expr(p2, state, env, acc, value)
                 };
                 // `match`, NOT `Option.unwrap_or` — a real mistake
@@ -5923,7 +5962,7 @@ let infer_stmts
                 // position fired on every assignment, whether the name
                 // was bound or not. `match` only evaluates the branch
                 // actually taken.
-                let target_ty = match tyenv_lookup(env, name) {
+                let target_ty = match target {
                     Some(b) => b.ty,
                     None => {
                         fail_tc("assignment to an unbound name: ".concat(name));
@@ -5942,27 +5981,18 @@ let infer_stmts
                     r.state,
                     env,
                     s2,
-                    stmts,
+                    block,
                     i + 1,
-                    tstmts.push(TSAssign(name, r.texpr)),
-                    starts
+                    tstmts.push(TSAssign(name, r.texpr))
                 )
             },
             SExpr(e) => {
                 let r = infer_expr(p2, state, env, acc, e);
-                infer_stmts(
-                    p2,
-                    r.state,
-                    env,
-                    r.subst,
-                    stmts,
-                    i + 1,
-                    tstmts.push(TSExpr(r.texpr)),
-                    starts
-                )
+                infer_stmts(p2, r.state, env, r.subst, block, i + 1, tstmts.push(TSExpr(r.texpr)))
             },
         }
     }
+}
 
 let infer_if
     (p2: Program2)
@@ -6562,6 +6592,7 @@ let infer_select_arm
                     [subst_apply(s1, ef.ty)]
                 )
             );
+            note_scope(br.env, arm.scope.start, arm.scope.end);
             let bodyr = infer_expr(p2, br.state, br.env, br.subst, arm.body);
             SelectOneArm {
                 ty: bodyr.ty,
@@ -6743,6 +6774,7 @@ let infer_match_arms
             );
             ()
         };
+        note_scope(br.env, arms[i].scope.start, arms[i].scope.end);
         let gr = match arms[i].guard {
             Some(g) => {
                 let r = infer_expr(p2, br.state, br.env, br.subst, g);
@@ -6845,14 +6877,11 @@ let bind_pattern_ty
             state: state,
             pattern: TPWildcard
         },
-        PIdent(name, off) => {
-            note_binding(name, off, scrutinee_ty);
-            BindResult {
-                env: tyenv_extend(env, name, scrutinee_ty, off),
-                subst: acc,
-                state: state,
-                pattern: TPIdent(name, off)
-            }
+        PIdent(name, off) => BindResult {
+            env: bind_local(env, name, scrutinee_ty, off),
+            subst: acc,
+            state: state,
+            pattern: TPIdent(name, off)
         },
         PInt(v, offset) => {
             let ty = subst_apply(acc, scrutinee_ty);
