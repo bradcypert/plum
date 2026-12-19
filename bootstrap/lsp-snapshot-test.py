@@ -209,14 +209,21 @@ def check(compiler):
             assert "String" in client.query("hover", a, changed, "renamed", 1)["contents"]["value"]
             # Snapshot overlays include new unsaved files in nested modules.
             nested = project / "nested"
-            nested.mkdir()
-            new = nested / "new.plum"
-            new_text = 'pub let fresh (): Int = 3\n'
-            client.notify("didOpen", new, new_text)
-            use_new = 'let consume (): Int = nested.new.fresh()\n'
+            new = nested / "new" / "api.plum"
+            old = nested / "old" / "api.plum"
+            for file in (new, old):
+                file.parent.mkdir(parents=True)
+                client.notify("didOpen", file, 'pub struct Point { pub x: Int }\npub let fresh (): Int = 3\n')
+            use_new = ('use nested.new as current;\n'
+                       'let consume (p: current.Point) (q: nested.old.Point): Int = '
+                       'current.fresh() + nested.old.fresh()\n')
             client.notify("didChange", a, use_new)
-            target = client.query("definition", a, use_new, "fresh")
-            assert target["uri"] == uri(new), target
+            for index, file in enumerate((new, old)):
+                for token in ("fresh", "Point"):
+                    target = client.query("definition", a, use_new, token, index)
+                    assert target and target["uri"] == uri(file), (token, target)
+            client.notify("didClose", old)
+            client.notify("didClose", new)
 
             # Both member types and locals come from the current buffer.
             old_members = 'struct Old { old: Int }\nlet consume (): Int = { let value = Old { old: 1 }; value.old }\n'
@@ -320,7 +327,9 @@ def check_roots(compiler):
         dep = dependency / "dep" / "main.plum"
         dep.write_text('pub let answer (): Int = 1\n')
         source = nested / "main-üni.plum"
-        text = 'use dep;\nlet consume (): String = { let value = dep.answer(); value }\n'
+        # The local declaration comes first in the project-wide index.
+        text = ('use dep;\nlet consume (): String = { let value = dep.answer(); value }\n'
+                'let answer (): Int = 2\n')
         source.write_text(text)
         client = Client(compiler, scratch)
         try:
@@ -545,6 +554,7 @@ def check_diagnostics(compiler):
                 client.notify("didOpen", source, source.read_text())
             drain()
             assert len(visible.get(uri(shared), [])) == 1, visible
+            assert "relatedInformation" not in visible[uri(shared)][0], visible
             client.notify("didClose", apps[0])
             drain()
             assert visible.get(uri(shared)), "closing one owner cleared another's diagnostic"
@@ -601,8 +611,17 @@ def check_project_loading(compiler):
             assert not visible.get(uri(path)), visible
             return item
 
+        def name_range(text, start):
+            def position(offset):
+                prefix = text[:offset]
+                return {"line": prefix.count("\n"),
+                        "character": len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}
+            return {"start": position(start), "end": position(start + len("name"))}
+
         try:
-            client.request("initialize")
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
             client.notify("didOpen", path, source)
             drain()
             diagnostic("INVALID_MANIFEST", "string")
@@ -619,11 +638,36 @@ def check_project_loading(compiler):
             client.notify("didSave", path)
             drain()
             item = diagnostic("INVALID_MANIFEST", "duplicate dependency name")
-            col = duplicate.rindex("name:")
-            assert item["range"] == {
-                "start": {"line": 0, "character": col},
-                "end": {"line": 0, "character": col + len("name")},
-            }, item
+            assert item["range"] == name_range(duplicate, duplicate.rindex("name:")), item
+            first_dep = duplicate.index("Dep { name:") + len("Dep { ")
+            assert item["relatedInformation"] == [{
+                "location": {"uri": uri(manifest), "range": name_range(duplicate, first_dep)},
+                "message": "first dependency name `long_name` is here",
+            }], item
+
+            duplicate_field = 'Package {\r\n    name: "a😀", name: "app"\r\n}\r\n'
+            manifest.write_bytes(duplicate_field.encode())
+            client.notify("didSave", path)
+            drain()
+            item = diagnostic("INVALID_MANIFEST", "duplicate field")
+            first, second = duplicate_field.index("name:"), duplicate_field.rindex("name:")
+            first_message = "first field `name` is here"
+            assert item["range"] == name_range(duplicate_field, second), item
+            assert item["relatedInformation"] == [{
+                "location": {"uri": uri(manifest), "range": name_range(duplicate_field, first)},
+                "message": first_message,
+            }], item
+            result = subprocess.run([compiler, "check", native_path(project), "--diagnostics=json"],
+                                    capture_output=True, timeout=60)
+            assert result.returncode == 1 and not result.stderr, result
+            [reported] = json.loads(result.stdout)["diagnostics"]
+            location = reported["location"]
+            assert reported["code"] == item["code"] and reported["message"] == item["message"], reported
+            assert (location["start"], location["end"]) == (second, second + len("name")), reported
+            assert reported["related"] == [{
+                "location": {"pathHex": location["pathHex"], "start": first, "end": first + len("name")},
+                "message": first_message,
+            }], reported
 
             missing = 'Package { name: "app", deps: [Dep { name: "lib", path: "../missing" }] }'
             manifest.write_text(missing)
@@ -653,12 +697,16 @@ def check_project_loading(compiler):
             dependency = root / "lib"
             dependency.mkdir()
             dep_manifest = dependency / "plum.pkg"
-            dep_manifest.write_text('Package { name: 12 }')
+            dep_manifest.write_bytes(duplicate_field.encode())
             manifest.write_text(missing.replace("../missing", "../lib"))
             client.notify("didSave", path)
             drain()
             [dep_error] = visible[uri(dep_manifest)]
             assert dep_error["code"] == "INVALID_MANIFEST", dep_error
+            assert dep_error["relatedInformation"] == [{
+                "location": {"uri": uri(dep_manifest), "range": name_range(duplicate_field, first)},
+                "message": first_message,
+            }], dep_error
             dep_manifest.write_text('Package { name: "lib" }')
             client.notify("didSave", path)
             drain()

@@ -1,0 +1,86 @@
+// A saved heap value must survive a replacement through another cell alias.
+let pair (n: Int): Array[Int] = [n, n + 1]
+
+let snapshot (): Unit = {
+    let bank = ref(pair(1));
+    let alias = bank;
+    let other = ref(bank.get());
+    let (ready, captured) = channel[Int]();
+    let (done, replaced) = channel[Int]();
+    let reader = spawn {
+        let saved = bank.get();
+        ready.send(1);
+        assert_eq(replaced.recv(), Some(1));
+        assert_eq(saved, [1, 2]);
+        assert_eq(bank.get(), [3, 4]);
+    };
+    assert_eq(captured.recv(), Some(1));
+    alias.set(pair(3));
+    done.send(1);
+    reader.join();
+    assert_eq(other.get(), [1, 2]);
+    bank.set(bank.get());
+    assert_eq(alias.get(), [3, 4]);
+    // The right hand side must run before locking, even for the same cell.
+    bank.set({
+        alias.set(pair(8));
+        pair(bank.get()[0] + 1)
+    });
+    assert_eq(alias.get(), [9, 10]);
+}
+
+let replace (cell: Ref[Array[Int]]) (start: Int): Unit = {
+    for i in 0..2000 {
+        cell.set(pair(start + i));
+    };
+}
+
+let observe (cell: Ref[Array[Int]]): Unit = {
+    for i in 0..2000 {
+        let saved = cell.get();
+        assert_eq(saved[1], saved[0] + 1);
+    };
+}
+
+// thread-smoke also runs this fixture with all cells on one stripe.
+// Waiting on a channel in a set operand must leave the stripe free.
+let collision (): Unit = {
+    let left = ref(pair(0));
+    let right = ref(pair(1));
+    let (signal, ready) = channel[Int]();
+    let (reply, wait) = channel[Int]();
+    let writer = spawn {
+        left.set({
+            signal.send(1);
+            assert_eq(wait.recv(), Some(2));
+            pair(2)
+        });
+        replace(left, 10);
+    };
+    assert_eq(ready.recv(), Some(1));
+    right.set(pair(2));
+    reply.send(right.get()[0]);
+    replace(right, 3000);
+    writer.join();
+    assert_eq(left.get(), pair(2009));
+    assert_eq(right.get(), pair(4999));
+}
+
+let main (): Unit = {
+    collision();
+    snapshot();
+    let cell = ref(pair(0));
+    let a = spawn { replace(cell, 1) };
+    let b = spawn { replace(cell, 2001) };
+    let c = spawn { observe(cell) };
+    observe(cell);
+    a.join();
+    b.join();
+    c.join();
+    let last = cell.get()[0];
+    assert(last == 2000 || last == 4000);
+    let counter = ref(5);
+    counter.set(counter.get() + 1);
+    assert_eq(counter.get(), 6);
+    println("synchronized refs ok");
+}

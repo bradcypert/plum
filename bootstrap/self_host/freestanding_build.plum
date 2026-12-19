@@ -60,7 +60,7 @@ let freestanding_ir
             buildcache.begin_reads(key != "");
             codegen.set_core_runtime(true);
             let emitted = emit_program(
-                parser.ProgramNode { items: parse_source_files(inputs.files, 0, []) },
+                parser.ProgramNode { items: parse_source_files(inputs.files) },
                 "main",
                 mode,
                 freestanding.target(())

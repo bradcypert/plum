@@ -8,7 +8,7 @@ Part of [`prelude`](prelude.md).
 
 ## `let Ref.get (self: Ref[T]): T`
 
-The value currently in the cell.
+Reads the current value in one synchronized operation. The returned value stays valid across later writes. Nested references keep their identity.
 
 Implemented by the compiler itself, so it has no Plum source to read.
 
@@ -16,6 +16,6 @@ Implemented by the compiler itself, so it has no Plum source to read.
 
 ## `let Ref.set (self: Ref[T]) (value: T): Unit`
 
-Replaces the value in the cell. This is the one way to mutate shared state, and a `Ref` is what a `spawn`ed task can share.
+Replaces the value in one synchronized operation. Spawned tasks can share the same cell. A separate get followed by set is not an atomic update.
 
 Implemented by the compiler itself, so it has no Plum source to read.

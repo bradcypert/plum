@@ -252,6 +252,8 @@ let unique_name
     match Map.get(seen, name) {
         Some(first) => {
             let message = "duplicate ${what} `${name}`";
+            let first_message = "first ${what} `${name}` is here";
+            let width = String.char_len(token);
             diagnostic.fail(
                 diagnostic.Diagnostic {
                     code: "INVALID_MANIFEST",
@@ -259,14 +261,24 @@ let unique_name
                     location: Some(diagnostic.Location {
                         path: path,
                         start: offset,
-                        end: Some(offset + String.char_len(token)),
+                        end: Some(offset + width),
                     }),
                     data: JsonNull,
                     fix: None,
+                    related: [
+                        diagnostic.RelatedLocation {
+                            location: diagnostic.Location {
+                                path: path,
+                                start: first,
+                                end: Some(first + width)
+                            },
+                            message: first_message
+                        }
+                    ],
                 },
                 |_unit| lexer.render_at(src, path, offset, message)
                     .concat("\n")
-                    .concat(lexer.render_at(src, path, first, "first ${what} `${name}` is here"))
+                    .concat(lexer.render_at(src, path, first, first_message))
             )
         },
         None => (),

@@ -192,7 +192,7 @@ def check_type_diagnostics(compiler):
         project.mkdir()
         scratch.mkdir()
         path = project / "main.plum"
-        both = ('let count (): Int = "bad"\n'
+        both = ('let count ():\n    Int = "bad"\n'
                 'enum State { Ready, Done, Busy }\n'
                 'let score (state: State): Int = {\n'
                 '    let label = "é😀"; match state {\n'
@@ -200,11 +200,14 @@ def check_type_diagnostics(compiler):
                 '    }\n'
                 '}\n')
         missing = both.replace('"bad"', '0')
-        clean = missing.replace('Ready => 1', 'Ready => 1, Done => 2, Busy => 3')
+        clean = (missing.replace('():\n    Int', '(): Int')
+                 .replace('Ready => 1', 'Ready => 1, Done => 2, Busy => 3'))
         path.write_text(clean)
         client = Client(compiler, scratch)
         try:
-            client.request("initialize")
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
             client.notify("didOpen", path, clean)
             cases = (
                 (both, "RETURN_TYPE_MISMATCH", {"expected": "Int", "actual": "String"},
@@ -231,6 +234,16 @@ def check_type_diagnostics(compiler):
                 assert (editor.get("code"), editor.get("data"), editor["message"]) == (code, data, message), editor
                 assert editor["range"] == {"start": position(start), "end": position(end)}, editor
                 assert path.read_text() == clean
+                if code == "RETURN_TYPE_MISMATCH":
+                    declared = source.index("Int")
+                    assert editor["relatedInformation"] == [{
+                        "location": {"uri": uri(path), "range": {
+                            "start": position(declared), "end": position(declared + len("Int")),
+                        }},
+                        "message": "Return type declared here",
+                    }], editor
+                else:
+                    assert "relatedInformation" not in editor, editor
 
                 path.write_bytes(source.encode())
                 expected = check_report(compiler, path, 2)
@@ -248,6 +261,14 @@ def check_type_diagnostics(compiler):
                     assert "fix" not in worker, worker
                 location = worker["location"]
                 assert (location["start"], location["end"]) == (start, end), worker
+                if code == "RETURN_TYPE_MISMATCH":
+                    assert worker["related"] == [{
+                        "location": {"pathHex": location["pathHex"], "start": declared,
+                                     "end": declared + len("Int")},
+                        "message": "Return type declared here",
+                    }], worker
+                else:
+                    assert "related" not in worker, worker
                 assert cli_json_report(compiler, 1, native_path(path), "--diagnostics=json") == expected
                 [project_error] = cli_json_report(
                     compiler, 1, "--diagnostics=json", native_path(project)
@@ -258,6 +279,12 @@ def check_type_diagnostics(compiler):
                 assert (project_location["start"], project_location["end"]) == (start, end), project_error
                 project_path = bytes.fromhex(project_location["pathHex"]).replace(b"\\", b"/")
                 assert project_path.endswith(b"/project/main.plum"), project_error
+                if code == "RETURN_TYPE_MISMATCH":
+                    assert project_error["related"] == [{
+                        **worker["related"][0],
+                        "location": {**worker["related"][0]["location"],
+                                     "pathHex": project_location["pathHex"]},
+                    }], project_error
                 path.write_text(clean)
 
             empty = {"schema": 1, "diagnostics": []}
@@ -523,13 +550,58 @@ def check_syntax_diagnostics(compiler):
                 client.proc.wait()
 
 
-def check_report(compiler, path, exit_code):
-    args = ["__check_diagnostics", native_path(path)]
+def editor_command(compiler, args, exit_code=0):
     body = json.dumps([arg.encode().hex() for arg in args]).encode()
     frame = b"Content-Length: %d\r\n\r\n" % len(body) + body
     result = subprocess.run([compiler, "__lsp_command"], input=frame, capture_output=True, timeout=60)
     assert result.returncode == exit_code, result
     return json.loads(result.stdout)
+
+
+def check_report(compiler, path, exit_code):
+    return editor_command(compiler, ["__check_diagnostics", native_path(path)], exit_code)
+
+
+def check_symbol_metadata(compiler):
+    # Only the editor needs to match a reference to a particular definition.
+    # Both transports must otherwise return the same fields.
+    with tempfile.TemporaryDirectory(prefix="plum-query-") as directory:
+        root = Path(directory)
+        source = root / "main.plum"
+        line = "let main (): Unit = { let p = Point { x: 7 }; println(twice(p.x)) }"
+        source.write_text("pub struct Point { pub x: Int }\n"
+                          "pub let twice (x: Int): Int = x + x\n" + line + "\n")
+
+        def cli(args):
+            return json.loads(subprocess.check_output([compiler, *args], timeout=60))
+
+        args = ["defs", native_path(root)]
+        public = cli(args)
+        internal = editor_command(compiler, args)
+        symbols = {d["name"]: d["symbol"] for d in internal}
+        assert all("symbol" not in d for d in public), public
+        assert internal == [dict(d, symbol=symbols[d["name"]]) for d in public], internal
+        for name in ("Point", "twice"):
+            args = ["query", native_path(root), native_path(source), "3", str(line.index(name) + 1)]
+            public = cli(args)
+            internal = editor_command(compiler, args)
+            assert "symbol" not in public, public
+            assert symbols[name] and internal == dict(public, symbol=symbols[name]), (name, internal)
+
+        # Discovery joins paths using native separators. Keep the alternate
+        # spelling raw so this also exercises path matching on Unix.
+        alternate = native_path(root) + "/.//main.plum"
+        for command in ("query", "locals", "members", "references"):
+            col = line.index("p.x") + (3 if command == "members" else 1)
+            args = [command, native_path(root), native_path(source), "3", str(col)]
+            if command == "references":
+                args.append("true")
+            expected = editor_command(compiler, args)
+            assert expected, command
+            args[2] = alternate
+            actual = editor_command(compiler, args)
+            assert actual == expected, (command, actual, expected)
+    print("query and definition symbols stay in the editor protocol: ok")
 
 
 def cli_json_report(compiler, exit_code, *args, cwd=None):
@@ -540,4 +612,5 @@ def cli_json_report(compiler, exit_code, *args, cwd=None):
 
 
 if __name__ == "__main__":
+    check_symbol_metadata(sys.argv[1])
     check(sys.argv[1])

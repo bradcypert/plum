@@ -82,10 +82,16 @@ use compiler_metadata;
 // A subcommand, like `check` and `defs`, because the checker reports by
 // aborting -- and a query runs against a file someone is editing, which
 // is the state most likely to be broken.
-let cmd_query (dir: String) (path: String) (line: Int) (col: Int): Unit = {
+let cmd_query
+    (dir: String)
+    (path: String)
+    (line: Int)
+    (col: Int)
+    (include_symbols: Bool): Unit
+= {
     typecheck.record_types(path);
-    let items = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) }).items;
-    typecheck.check_program(parser.ProgramNode { items: items });
+    let items = if include_symbols { check_with_references(dir, path) }
+    else { checked_items(dir) };
     match source_read_path(path) {
         Err(_) => println("{}"),
         Ok(src) => {
@@ -97,10 +103,27 @@ let cmd_query (dir: String) (path: String) (line: Int) (col: Int): Unit = {
             // the type rather than in the hover.
             match member_answer(items, chars_of(src), path, off) {
                 Some(js) => println(js),
-                None => println(query_answer(typecheck.recorded_types(()), path, off, 0)),
+                None => {
+                    let fields = query_answer(typecheck.recorded_types(()), path, off, 0);
+                    let symbol = if include_symbols {
+                        reference_symbol_at(typecheck.recorded_references(), path, off, 0)
+                    } else { "" };
+                    println(lsp.encode_json(symbol_object(fields, symbol)))
+                },
             }
         },
     }
+}
+
+// Only editor requests carry the identity used to join queries to definitions.
+let symbol_object (fields: Array[JsonEntry]) (symbol: String): JsonValue =
+    if symbol == "" { JsonObject(fields) }
+    else { JsonObject(fields.push(JsonEntry { key: "symbol", value: JsonString(symbol) })) }
+
+let checked_items (dir: String): Array[parser.ItemNode] = {
+    let program = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) });
+    typecheck.check_program(program);
+    program.items
 }
 
 // `Some(json)` when the cursor is on an identifier that is immediately
@@ -174,11 +197,16 @@ let field_type_named (decl: parser.StructDeclNode) (name: String) (i: Int): Opti
 
 // The recorded entry whose identifier CONTAINS the offset. Recorded
 // entries store the identifier's start; its length is its own name.
-let query_answer (nodes: Array[typecheck.NodeType]) (path: String) (off: Int) (i: Int): String =
-    if i >= nodes.len() { "{}" }
+let query_answer
+    (nodes: Array[typecheck.NodeType])
+    (path: String)
+    (off: Int)
+    (i: Int): Array[JsonEntry]
+=
+    if i >= nodes.len() { [] }
     else if nodes[i].path == path && off >= nodes[i].offset && off < nodes[i].offset
         + nodes[i].name.len() {
-            lsp.encode_json(JsonObject(Array.concat(
+            Array.concat(
                 [
                     JsonEntry { key: "name", value: JsonString(nodes[i].name) },
                     JsonEntry { key: "type", value: JsonString(nodes[i].ty) },
@@ -189,7 +217,7 @@ let query_answer (nodes: Array[typecheck.NodeType]) (path: String) (off: Int) (i
                 if nodes[i].def_offset >= 0 {
                     def_position_fields(path, nodes[i].def_offset)
                 } else { [] }
-            )))
+            )
         }
     else { query_answer(nodes, path, off, i + 1) }
 
@@ -213,13 +241,22 @@ let def_position_fields (path: String) (off: Int): Array[JsonEntry] =
 // with a syntax error -- which is most files, most of the time, while
 // someone is typing -- would take the server down. A child that dies
 // simply yields no index.
-let cmd_defs (dir: String): Unit = {
+let cmd_defs (dir: String) (include_symbols: Bool): Unit = {
     let files = prepare_inputs(dir).files;
     parser.record_definition_positions(true);
-    let items = parse_source_files(files, 0, []);
+    let items = parse_source_files(files);
     let positions = parser.recorded_definition_positions();
     parser.record_definition_positions(false);
-    println(lsp.encode_json(JsonArray(defs_of(items, positions, 0, []))));
+    let mut defs: Array[JsonValue] = [];
+    for i in 0..items.len() {
+        match def_entry(items[i], positions[i], include_symbols) {
+            Some(entry) => {
+                defs = defs.push(entry);
+            },
+            None => (),
+        }
+    };
+    println(lsp.encode_json(JsonArray(defs)));
 }
 
 // Members of whatever is immediately before a `.` -- the struct's own
@@ -238,8 +275,7 @@ let cmd_defs (dir: String): Unit = {
 // which kind of completion this is without duplicating the lexing.
 let cmd_members (dir: String) (path: String) (line: Int) (col: Int): Unit = {
     typecheck.record_types(path);
-    let items = codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(dir) }).items;
-    typecheck.check_program(parser.ProgramNode { items: items });
+    let items = checked_items(dir);
     match source_read_path(path) {
         Err(_) => println("[]"),
         Ok(src) => {
@@ -2020,32 +2056,22 @@ let completion_json (name: String) (kind: String) (detail: String): JsonValue =
         JsonEntry { key: "detail", value: JsonString(detail) },
     ])
 
-let defs_of
-    (items: Array[parser.ItemNode])
-    (positions: Array[lexer.LineCol])
-    (i: Int)
-    (acc: Array[JsonValue]): Array[JsonValue]
-=
-    if i >= items.len() { acc }
-    else {
-        match def_entry(items[i], positions[i]) {
-            Some(e) => defs_of(items, positions, i + 1, acc.push(e)),
-            None => defs_of(items, positions, i + 1, acc),
-        }
-    }
-
-let def_entry (item: parser.ItemNode) (lc: lexer.LineCol): Option[JsonValue] =
+let def_entry
+    (item: parser.ItemNode)
+    (lc: lexer.LineCol)
+    (include_symbols: Bool): Option[JsonValue]
+= {
+    let entry = def_json(item, lc, include_symbols);
     match item.kind {
-        IKLet(def) => Some(def_json(item, lc, def.name, "function", def_signature(def))),
-        IKStruct(decl) => Some(
-            def_json(item, lc, decl.name, "struct", "struct ".concat(decl.name))
-        ),
+        IKLet(def) => Some(entry(def.name, "function", def_signature(def))),
+        IKStruct(decl) => Some(entry(decl.name, "struct", "struct ".concat(decl.name))),
         IKNativeStruct(decl) => Some(
-            def_json(item, lc, decl.name, "struct", "extern \"C\" struct ${decl.name}")
+            entry(decl.name, "struct", "extern \"C\" struct ${decl.name}")
         ),
-        IKEnum(decl) => Some(def_json(item, lc, decl.name, "enum", "enum ".concat(decl.name))),
+        IKEnum(decl) => Some(entry(decl.name, "enum", "enum ".concat(decl.name))),
         _ => None,
     }
+}
 
 // `doc` rides along with every definition, so hover can show what was
 // written above the declaration. It is the same `ItemNode.doc` that
@@ -2054,19 +2080,30 @@ let def_entry (item: parser.ItemNode) (lc: lexer.LineCol): Option[JsonValue] =
 let def_json
     (item: parser.ItemNode)
     (lc: lexer.LineCol)
+    (include_symbols: Bool)
     (name: String)
     (kind: String)
     (detail: String): JsonValue
-=
-    JsonObject([
-        JsonEntry { key: "name", value: JsonString(name) },
-        JsonEntry { key: "path", value: JsonString(item.path) },
-        JsonEntry { key: "line", value: JsonNumber(lc.line.to_float()) },
-        JsonEntry { key: "col", value: JsonNumber(lc.col.to_float()) },
-        JsonEntry { key: "kind", value: JsonString(kind) },
-        JsonEntry { key: "detail", value: JsonString(detail) },
-        JsonEntry { key: "doc", value: JsonString(item.doc) },
-    ])
+= {
+    let symbol = if !include_symbols { "" } else {
+        match item.kind {
+            IKLet(_) => typecheck.value_symbol(item.module, name),
+            _ => typecheck.type_symbol(parser.qualify_type(item.module, name)),
+        }
+    };
+    symbol_object(
+        [
+            JsonEntry { key: "name", value: JsonString(name) },
+            JsonEntry { key: "path", value: JsonString(item.path) },
+            JsonEntry { key: "line", value: JsonNumber(lc.line.to_float()) },
+            JsonEntry { key: "col", value: JsonNumber(lc.col.to_float()) },
+            JsonEntry { key: "kind", value: JsonString(kind) },
+            JsonEntry { key: "detail", value: JsonString(detail) },
+            JsonEntry { key: "doc", value: JsonString(item.doc) },
+        ],
+        symbol
+    )
+}
 
 // What hover shows: the declaration as written, near enough to be
 // recognisable without re-rendering the whole AST.
@@ -2228,7 +2265,17 @@ let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): 
             Ok(src) => {
                 let original = snapshot_restore(snapshot, loc.path);
                 let positioned = lsp_position_diagnostic(point, loc, src, original);
-                lsp_bind_fix(positioned, d.fix, src, lsp.path_to_uri(original))
+                let related = lsp_related_information(
+                    d.related,
+                    |path| if path == loc.path { Ok(src) } else { snapshot_read(snapshot, path) },
+                    |path| snapshot_restore(snapshot, path)
+                );
+                lsp_bind_fix(
+                    lsp.Diagnostic { related: related, ..positioned },
+                    d.fix,
+                    src,
+                    lsp.path_to_uri(original)
+                )
             },
         },
     }
@@ -2449,28 +2496,45 @@ let lsp_publish_load_error (uri: String) (project: String) (d: diagnostic.Diagno
     match d.location {
         None => lsp_publish_project(uri, project, roots, Some(point)),
         Some(loc) => {
-            // These locations refer to original manifests, before the
-            // snapshot rewrites dependency paths. Read without reparsing policy.
-            let disk = Result.and_then(
-                treefs.open_root(Path.dirname(loc.path)),
-                |root|
-                    snapshot_held_text(root, Path.basename(loc.path), false)
-            );
-            match disk {
+            match lsp_read_load_source(loc.path) {
                 Err(_) => lsp_publish_project(uri, project, roots, Some(point)),
-                Ok(src) => match Map.get(BUFFERS.get(), lsp.path_to_uri(loc.path)) {
-                    Some(buffer) if buffer.text != src => (),
-                    _ => lsp_publish_project(
+                Ok(src) if lsp_load_source_matches_buffer(loc.path, src) => {
+                    let positioned = lsp_position_diagnostic(point, loc, src, loc.path);
+                    let related = lsp_related_information(
+                        d.related,
+                        |path| if path == loc.path { Ok(src) } else {
+                            Result.and_then(lsp_read_load_source(path), |text| {
+                                if lsp_load_source_matches_buffer(path, text) { Ok(text) }
+                                else { Err("manifest buffer differs from checked source") }
+                            })
+                        },
+                        |path| path
+                    );
+                    lsp_publish_project(
                         uri,
                         project,
                         roots,
-                        Some(lsp_position_diagnostic(point, loc, src, loc.path))
-                    ),
+                        Some(lsp.Diagnostic { related: related, ..positioned })
+                    )
                 },
+                Ok(_) => (),
             }
         },
     }
 }
+
+// Load errors use the original manifests, before snapshot path rewriting.
+// Read the source without parsing its policy again.
+let lsp_read_load_source (path: String): Result[String, String] = Result.and_then(
+    treefs.open_root(Path.dirname(path)),
+    |root| snapshot_held_text(root, Path.basename(path), false)
+)
+
+let lsp_load_source_matches_buffer (path: String) (text: String): Bool =
+    match Map.get(BUFFERS.get(), lsp.path_to_uri(path)) {
+        Some(buffer) => buffer.text == text,
+        None => true,
+    }
 
 enum LspState {
     LspNew,
@@ -2518,6 +2582,7 @@ let lsp_handle (body: String) (state: LspState): LspState =
             } else if state == LspNew {
                 if req.method == "initialize" && req.id != None {
                     lsp_configure_quick_fixes(req.params);
+                    lsp_configure_diagnostics(req.params);
                     lsp_reply(req.id, lsp.capabilities(LSP_VERSIONED_EDITS.get()));
                     LspReady
                 } else {
@@ -2792,8 +2857,8 @@ let lsp_answer_query_in
                     // where the name index only knows top-level
                     // definitions and would answer for whatever
                     // top-level name a local happens to shadow.
-                    // Go-to-definition still uses the index -- the
-                    // checker records types, not binding SITES.
+                    // Match top-level definitions by the same qualified symbol
+                    // as references, even when the file uses an alias.
                     let answer = lsp_query(snapshot.root, path, at.line, at.col);
                     let inferred = lsp.query_field(answer, "type");
                     let def_line = lsp.query_int(answer, "defLine");
@@ -2809,7 +2874,8 @@ let lsp_answer_query_in
                         lsp.location_at(real, def_line, lsp.query_int(answer, "defCol"), name.len())
                     }
                     else {
-                        match lsp.find_def(lsp_defs(snapshot.root), name, 0) {
+                        let symbol = lsp.query_field(answer, "symbol");
+                        match lsp.find_def(lsp_defs(snapshot.root), name, symbol, 0) {
                             None => JsonNull,
                             Some(d) => if method == "textDocument/hover" {
                                 lsp.hover_result(d, here)
@@ -3512,22 +3578,6 @@ let native_c_walk
             }
         }
     }
-
-// A dependency's module, as the rest of the program sees it.
-//
-// `parsec/json/` is module `parsec.json`, so two packages shipping a
-// `json` module no longer collide: they are different modules with
-// different names, rather than the same name arriving twice. That is
-// the structural fix for issue #43, as against making the collision
-// merely reportable.
-//
-// ONE special case, and it is the common one. A package usually has a
-// module named after itself, and `semver.semver.parse(..)` is a poor
-// thing to ask anybody to write. A module whose name equals its
-// package's collapses to the package name, so it is `semver.parse(..)`,
-// which is what a Rust crate root gives you.
-let dep_module_name (pkg_name: String) (dir_name: String): String =
-    if dir_name == pkg_name { pkg_name } else { pkg_name.concat(".").concat(dir_name) }
 
 let native_known_dir (name: String): Bool =
     name == "linux" || name == "macos" || name == "windows" || name == "posix"
@@ -4492,7 +4542,7 @@ let compile_with_scratch
             buildcache.diagnostic(if key == "" { "IR bypass" } else { "IR miss" });
             buildcache.begin_reads(key != "");
             let t = buildcache.start(());
-            let program = parser.ProgramNode { items: parse_source_files(inputs.files, 0, []) };
+            let program = parser.ProgramNode { items: parse_source_files(inputs.files) };
             buildcache.finish("lex/parse", t);
             emit_program(program, "main", mode, target)
         },
@@ -4685,7 +4735,6 @@ let run_project (argv: Array[String]): Unit = {
 let parse_source_file (file: SourceFile): Array[parser.ItemNode] = {
     treefs.remember_source(file.path, file.root, file.relative, file.reject_links, file.identity);
     let path = file.path;
-    let module_name = file.module_name;
     match treefs.read_text(file.root, file.relative, file.reject_links, file.identity) {
         // The source context is set per FILE, immediately before that
         // file is parsed, so a parse error can report `path:line:col`
@@ -4695,7 +4744,7 @@ let parse_source_file (file: SourceFile): Array[parser.ItemNode] = {
             buildcache.observe_source(path, src);
             let lexed = lexer.tokenize_spanned_at(src, path);
             parser.set_source_context(path, src, lexed.starts, lexed.ends);
-            parser.with_module(parser.parse_program(lexed.tokens).items, module_name)
+            parser.with_source_module(parser.parse_program(lexed.tokens).items, file.origin)
         },
         Err(e) => {
             diagnostic.fail_load("SOURCE_READ_ERROR", path, "failed to read ${path}: ${e}");
@@ -4878,20 +4927,15 @@ let fmt_write (file: SourceFile) (out: String): Unit = {
     }
 }
 
-// A project's MODULES are its immediate subdirectories, Go-style: every
-// `.plum` file under `lexer/` belongs to module `lexer`, and a file at
-// the project root belongs to the root module `""`. Nesting deeper does
-// not create a deeper module — a file in `a/b/` is still in module `a`,
-// which matches how the sources are actually laid out and avoids
-// inventing a path syntax nothing writes.
+// Each frame carries the full module path relative to the selected
+// directory. Package qualification happens once, at the file boundary.
 let collect_path_items (path: String) (module_name: String): Array[parser.ItemNode] =
-    parse_source_files(source_path_files(path, module_name), 0, [])
+    parse_source_files(source_path_files(path, module_name))
 
 struct SourceFile {
     path: String,
-    module_name: String,
+    origin: parser.ModuleOrigin,
     owner: String,
-    dep_name: String,
     root: treefs.TreeRoot,
     relative: String,
     identity: String,
@@ -4907,7 +4951,7 @@ struct SourceFrame {
     index: Int,
     relative: String,
     module_name: String,
-    assign_modules: Bool
+    at_root: Bool
 }
 
 struct SourceScope {
@@ -5046,7 +5090,7 @@ let source_frame
     (scope: SourceScope)
     (relative: String)
     (module_name: String)
-    (assign_modules: Bool): SourceFrame
+    (at_root: Bool): SourceFrame
 = {
     let entries = match treefs.children(scope.root, relative, scope.reject_links) {
         Ok(xs) => xs,
@@ -5064,7 +5108,7 @@ let source_frame
         index: 0,
         relative: relative,
         module_name: module_name,
-        assign_modules: assign_modules
+        at_root: at_root
     }
 }
 
@@ -5083,11 +5127,11 @@ let source_walk (scope: SourceScope) (builder: SourceBuilder) (stack: Array[Sour
                 index: frame.index + 1,
                 relative: frame.relative,
                 module_name: frame.module_name,
-                assign_modules: frame.assign_modules
+                at_root: frame.at_root
             };
             let pending = rest.push(next);
             if (!scope.include_hidden && info.name.starts_with("."))
-                || (frame.assign_modules && scope.dep_name == "" && info.name == "vendor") {
+                || (frame.at_root && scope.dep_name == "" && info.name == "vendor") {
                     source_walk(scope, builder, pending)
                 } else {
                     let relative = if frame.relative == "." { info.name } else {
@@ -5096,11 +5140,9 @@ let source_walk (scope: SourceScope) (builder: SourceBuilder) (stack: Array[Sour
                     let full = source_logical(scope, relative);
                     let entry = source_entry(scope, relative);
                     let kind = treefs.kind(entry);
-                    let module_name = if !frame.assign_modules || kind != 2 { frame.module_name }
-                    else if scope.dep_name == "" { info.name } else {
-                        dep_module_name(scope.dep_name, info.name)
-                    };
                     if kind == 2 {
+                        let module_name = if frame.module_name == "" { info.name }
+                        else { frame.module_name.concat(".").concat(info.name) };
                         if stack.len() >= 128 {
                             diagnostic.fail_load(
                                 "SOURCE_DISCOVERY_ERROR",
@@ -5116,7 +5158,7 @@ let source_walk (scope: SourceScope) (builder: SourceBuilder) (stack: Array[Sour
                         )
                     } else if kind == 1 {
                         if info.name.ends_with(".plum") {
-                            if frame.assign_modules && scope.dep_name != "" {
+                            if frame.at_root && scope.dep_name != "" {
                                 diagnostic.fail_load(
                                     "INVALID_DEPENDENCY",
                                     "",
@@ -5126,9 +5168,11 @@ let source_walk (scope: SourceScope) (builder: SourceBuilder) (stack: Array[Sour
                             source_record(builder, entry, full);
                             source_push(builder, SourceFile {
                                 path: full,
-                                module_name: module_name,
+                                origin: parser.ModuleOrigin {
+                                    package_name: scope.dep_name,
+                                    local_name: frame.module_name
+                                },
                                 owner: scope.owner,
-                                dep_name: scope.dep_name,
                                 root: scope.root,
                                 relative: relative,
                                 identity: treefs.identity(entry),
@@ -5199,9 +5243,8 @@ let source_path_policy
         source_record(builder, entry, path);
         source_push(builder, SourceFile {
             path: path,
-            module_name: module_name,
+            origin: parser.ModuleOrigin { package_name: dep_name, local_name: module_name },
             owner: owner,
-            dep_name: dep_name,
             root: scope.root,
             relative: relative,
             identity: treefs.identity(entry),
@@ -5210,6 +5253,8 @@ let source_path_policy
     } else { () }
 }
 
+// Only the selected project owns the root module. Dependency source
+// starts in subdirectories so its own paths work when built standalone.
 let source_root (dir: String) (dep_name: String) (builder: SourceBuilder): Unit = {
     let scope = source_selected_scope(
         dir,
@@ -5241,41 +5286,51 @@ let prepare_inputs (dir: String): BuildInputs = {
     BuildInputs { files: files, deps: deps }
 }
 
-let parse_source_files
-    (files: Array[SourceFile])
-    (i: Int)
-    (acc: Array[parser.ItemNode]): Array[parser.ItemNode]
-= {
-    if i == 0 { treefs.clear_source_locations(()) } else { () };
-    if i >= files.len() { acc }
-    else {
-        let end = source_group_end(files, i + 1, files[i].owner);
-        let items = parse_source_group(files, i, end, []);
-        if files[i].owner != "" {
-            reject_module_clash(
-                module_names(acc, 0, []),
-                module_names(items, 0, []),
-                files[i].dep_name,
-                0
-            )
-        } else { () };
-        parse_source_files(files, end, Array.concat(acc, items))
+// Validate one directory per canonical module before merging declarations.
+// This catches both project/dependency collisions and two paths in the
+// same package (such as kit/sub/ and sub/) exporting the same module.
+let check_module_dirs (files: Array[SourceFile]): Unit = {
+    let mut first: Map[String, Int] = Map.new(());
+    for i in 0..files.len() {
+        let file = files[i];
+        let name = parser.module_name(file.origin);
+        match Map.get(first, name) {
+            None => {
+                first = Map.insert(first, name, i);
+            },
+            Some(index) => {
+                let other = files[index];
+                if other.owner != file.owner {
+                    let dep = file.origin.package_name;
+                    diagnostic.fail_load(
+                        "INVALID_DEPENDENCY",
+                        "",
+                        "`${name}` is both one of your modules and something dependency `${dep}` provides.\n  Rename the local module to resolve the collision."
+                    )
+                };
+                let dir = Path.dirname(file.path);
+                let previous = Path.dirname(other.path);
+                if dir != previous {
+                    diagnostic.fail_load(
+                        "SOURCE_DISCOVERY_ERROR",
+                        "",
+                        "module ${name} is defined by both ${previous} and ${dir}"
+                    )
+                }
+            },
+        }
     }
 }
 
-let source_group_end (files: Array[SourceFile]) (i: Int) (owner: String): Int =
-    if i >= files.len() { i }
-    else if files[i].owner != owner { i }
-    else { source_group_end(files, i + 1, owner) }
-
-let parse_source_group
-    (files: Array[SourceFile])
-    (i: Int)
-    (end: Int)
-    (acc: Array[parser.ItemNode]): Array[parser.ItemNode]
-=
-    if i >= end { acc }
-    else { parse_source_group(files, i + 1, end, Array.concat(acc, parse_source_file(files[i]))) }
+let parse_source_files (files: Array[SourceFile]): Array[parser.ItemNode] = {
+    treefs.clear_source_locations(());
+    check_module_dirs(files);
+    let mut items: Array[parser.ItemNode] = [];
+    for file in files {
+        items = Array.concat(items, parse_source_file(file));
+    };
+    items
+}
 
 let manifest_input (dir: String): String = {
     let path = Path.join(dir, "plum.pkg");
@@ -5348,7 +5403,7 @@ let ir_input_key
                 ()
             } else { () };
             parts = parts.push("S");
-            parts = parts.push(buildcache.frame(f.module_name));
+            parts = parts.push(buildcache.frame(parser.module_name(f.origin)));
             parts = parts.push(buildcache.frame(f.path));
             parts = parts.push(digest);
         };
@@ -5367,7 +5422,7 @@ let ir_input_key
 // compiler already knew how to read source from a directory; the only
 // new question was which directories to read.
 let collect_project (root: String): Array[parser.ItemNode] =
-    parse_source_files(prepare_inputs(root).files, 0, [])
+    parse_source_files(prepare_inputs(root).files)
 
 // The project's OWN items -- what `collect_project` loads before it
 // loads anything a manifest names.
@@ -5388,7 +5443,7 @@ let collect_own (root: String): Array[parser.ItemNode] =
     if source_is_directory(root) {
         let builder = source_builder();
         source_root(root, "", builder);
-        parse_source_files(builder.files.get(), 0, [])
+        parse_source_files(builder.files.get())
     } else {
         collect_path_items(root, "")
     }
@@ -5664,68 +5719,6 @@ let dep_path (dir: String) (declared: String): String =
     if Path.is_absolute(declared) { Path.clean(declared) }
     else { Path.clean(Path.join(dir, declared)) }
 
-// A dependency contributes only its module SUBDIRECTORIES. Source at a
-// dependency's root is an error.
-//
-// The root module `""` belongs to whoever is being built: it is where
-// `main` lives, and its names are unqualified. A dependency's files
-// cannot go there, because putting a package's functions into the
-// consuming project's own unqualified namespace is the one thing a
-// package must not be able to do.
-//
-// The first design instead renamed a dependency's root files to the
-// dependency's name. That was wrong twice over, and the example in
-// `examples/semver/` found both within a day. The name came from the
-// CONSUMER's `Dep { name: .. }`, so a consumer could rename a library's
-// own root module out from under it and break the library's internal
-// `use` of itself. And the name differed between contexts -- `""` when
-// the library was built alone, the dependency's name when it was
-// consumed -- so a library with two modules could not be type-checked
-// on its own at all, which is most of what makes it an ordinary project.
-//
-// Requiring a subdirectory removes both: a module is named by its
-// directory, always, in every context, by the library's own author.
-// The cost is that a one-file library is `parsec/parsec/parsec.plum`
-// rather than `parsec/parsec.plum`, which is the same shape as Rust's
-// `src/lib.rs` and one a later release can relax without breaking
-// anything written against this rule.
-// Module names ARE namespaced by package now, so two dependencies that
-// both ship a `util` are `a.util` and `b.util` and never meet. What is
-// left is narrower and is the one collision a package prefix cannot
-// remove: YOUR OWN module having the same name as a package you depend
-// on, since your modules are bare by design.
-//
-// That one is worth keeping as an error, and unlike the old message its
-// advice can be acted on: you own one of the two names.
-// Compared as SETS of module names rather than item against item: a
-// dependency is thousands of items and a handful of modules, and the
-// obvious nested scan over both item lists is quadratic in the size of
-// the source for an answer that depends only on the names.
-let reject_module_clash
-    (existing: Array[String])
-    (incoming: Array[String])
-    (dep_name: String)
-    (i: Int): Unit
-=
-    if i >= incoming.len() { () }
-    else {
-        if Array.contains(existing, incoming[i]) {
-            diagnostic.fail_load(
-                "INVALID_DEPENDENCY",
-                "",
-                "`${incoming[i]}` is both one of your modules and something dependency `${dep_name}` provides.\n  Your own modules are named bare, so rename yours: a directory called something else."
-            )
-        };
-        reject_module_clash(existing, incoming, dep_name, i + 1)
-    }
-
-let module_names (items: Array[parser.ItemNode]) (i: Int) (acc: Array[String]): Array[String] =
-    if i >= items.len() { acc }
-    else if items[i].module == "" || Array.contains(acc, items[i].module) {
-        module_names(items, i + 1, acc)
-    }
-    else { module_names(items, i + 1, acc.push(items[i].module)) }
-
 // `new <name>` — scaffold a project, mirroring the real compiler's own
 // `run_new`/`new_project`, including refusing to overwrite.
 //
@@ -5799,12 +5792,15 @@ let check_project_json (path: String): Unit =
         },
     }
 
+let is_position_command (cmd: String) (argc: Int): Bool =
+    if cmd == "references" { argc >= 6 }
+    else { argc >= 5 && (cmd == "query" || cmd == "locals" || cmd == "members") }
+
 let main (): Unit = {
     buildcache.configure_profile(());
     let native_args = args();
-    let argv = if native_args.len() == 1 && native_args[0] == "__lsp_command" {
-        lsp_command_args(())
-    } else { native_args };
+    let lsp_request = native_args.len() == 1 && native_args[0] == "__lsp_command";
+    let argv = if lsp_request { lsp_command_args(()) } else { native_args };
     // Before the `argv.len() < 2` guard below, alongside `lsp`: both
     // are complete with no second argument. Placed after it at first,
     // where it was unreachable -- `version` fell into the usage branch
@@ -5899,39 +5895,21 @@ let main (): Unit = {
         link_freestanding(argv);
     } else if argv.len() < 2 {
         usage(());
-    } else if argv[0] == "references" && argv.len() >= 6 {
-        cmd_references(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1),
-            argv[5] == "true"
-        );
-    } else if argv[0] == "query" && argv.len() >= 5 {
-        cmd_query(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1)
-        );
+    } else if is_position_command(argv[0], argv.len()) {
+        // Source discovery joins paths with native separators. Give every
+        // position lookup the same logical spelling, including on Windows.
+        let dir = source_absolute(argv[1]);
+        let path = source_absolute(argv[2]);
+        let line = Result.unwrap_or(String.parse_int(argv[3]), 1);
+        let col = Result.unwrap_or(String.parse_int(argv[4]), 1);
+        if argv[0] == "query" { cmd_query(dir, path, line, col, lsp_request) }
+        else if argv[0] == "locals" { cmd_locals(dir, path, line, col) }
+        else if argv[0] == "members" { cmd_members(dir, path, line, col) }
+        else { cmd_references(dir, path, line, col, argv[5] == "true") }
     } else if argv[0] == "defs" {
-        cmd_defs(argv[1]);
+        cmd_defs(argv[1], lsp_request);
     } else if argv[0] == "complete" {
         cmd_complete(argv[1]);
-    } else if argv[0] == "locals" && argv.len() >= 5 {
-        cmd_locals(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1)
-        );
-    } else if argv[0] == "members" && argv.len() >= 5 {
-        cmd_members(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1)
-        );
     } else if argv[0] == "new" {
         cmd_new(argv[1]);
     } else if argv[0] == "__check_diagnostics" {

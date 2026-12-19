@@ -1,3 +1,5 @@
+use diagnostic;
+use Json;
 use lsp;
 
 // A check observes the whole project, including its live dependency buffers.
@@ -11,6 +13,49 @@ struct LspDiagnostics {
 }
 
 let LSP_DIAGNOSTICS: Ref[Map[String, LspDiagnostics]] = ref(empty_lsp_diagnostics(()))
+
+let LSP_RELATED_INFORMATION: Ref[Bool] = ref(false)
+
+let lsp_configure_diagnostics (params: JsonValue): Unit =
+    LSP_RELATED_INFORMATION.set(Result.unwrap_or(
+        Json.decode(
+            Json.at(
+                ["capabilities", "textDocument", "publishDiagnostics", "relatedInformation"],
+                Json.bool(())
+            ),
+            params
+        ),
+        false
+    ))
+
+let lsp_related_information
+    (related: Array[diagnostic.RelatedLocation])
+    (read: (String) -> Result[String, String])
+    (restore: (String) -> String): Array[lsp.RelatedInformation]
+=
+    if !LSP_RELATED_INFORMATION.get() { [] }
+    else {
+        Array.fold(related, [], |entries, entry| {
+            let loc = entry.location;
+            match read(loc.path) {
+                Err(_) => entries,
+                Ok(src) => {
+                    let start = lsp_source_position(src, loc.start);
+                    let end = lsp_source_position(src, Option.unwrap_or(loc.end, loc.start));
+                    entries.push(lsp.RelatedInformation {
+                        path: restore(loc.path),
+                        range: lsp.Rng {
+                            sl: start.line,
+                            sc: start.col,
+                            el: end.line,
+                            ec: end.col
+                        },
+                        message: entry.message
+                    })
+                },
+            }
+        })
+    }
 
 let empty_lsp_diagnostics (): Map[String, LspDiagnostics] = Map.new(())
 

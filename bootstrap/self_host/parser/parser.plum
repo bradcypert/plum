@@ -224,6 +224,7 @@ pub struct LetDefNode {
     pub generics: Array[GenericParamNode],
     pub params: Array[ParamNode],
     pub ret_ty: Option[Ty],
+    pub return_annotation_span: Option[ExprSpan],
     pub body: PExpr,
     // The source expression before contract lowering inserts synthetic nodes.
     pub body_start: Int,
@@ -322,6 +323,7 @@ pub enum ItemKindNode {
 pub struct ItemNode {
     pub is_pub: Bool,
     pub module: String,
+    pub origin: Option[ModuleOrigin],
     pub kind: ItemKindNode,
     pub path: String,
     pub doc: String,
@@ -329,16 +331,36 @@ pub struct ItemNode {
     pub end: Int
 }
 
-// Stamps a module name onto every item parsed from one file.
+// Keep the package boundary separate from the dotted symbol name. A
+// dependency can expose both kit/ and kit/sub/ as kit and kit.sub.
+pub struct ModuleOrigin { pub package_name: String, pub local_name: String }
+
+pub let module_name (origin: ModuleOrigin): String = {
+    let pkg = origin.package_name;
+    let local = origin.local_name;
+    if pkg == "" || local == pkg || local.starts_with(pkg.concat(".")) { local }
+    else { pkg.concat(".").concat(local) }
+}
+
 pub let with_module (items: Array[ItemNode]) (m: String): Array[ItemNode] =
+    stamp_module(items, m, None)
+
+pub let with_source_module (items: Array[ItemNode]) (origin: ModuleOrigin): Array[ItemNode] =
+    stamp_module(
+        items,
+        module_name(origin),
+        if origin.package_name == "" { None } else { Some(origin) }
+    )
+
+let stamp_module
+    (items: Array[ItemNode])
+    (m: String)
+    (origin: Option[ModuleOrigin]): Array[ItemNode]
+=
     Array.map(items, |it| ItemNode {
-        is_pub: it.is_pub,
         module: m,
-        kind: it.kind,
-        path: it.path,
-        doc: it.doc,
-        start: it.start,
-        end: it.end
+        origin: origin,
+        ..it
     })
 
 pub struct ProgramNode { pub items: Array[ItemNode] }
@@ -412,6 +434,7 @@ let fail (msg: String): Unit =
             location: None,
             data: JsonNull,
             fix: None,
+            related: [],
         },
         |_unit| msg
     )
@@ -752,6 +775,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKLet(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -767,6 +791,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKStruct(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -782,6 +807,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKEnum(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -798,6 +824,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: r.kind,
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -813,6 +840,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKUse(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -835,6 +863,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKHandle(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -849,6 +878,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: false,
                     module: "",
+                    origin: None,
                     kind: IKUse(UseDeclNode { path: [], alias: "" }),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -864,6 +894,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: false,
                     module: "",
+                    origin: None,
                     kind: IKUse(UseDeclNode { path: [], alias: "" }),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -965,6 +996,11 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
         let t = parse_type(tokens, ret_bump.next_pos);
         TypeOptResult { value: Some(t.value), next_pos: t.next_pos }
     } else { TypeOptResult { value: None, next_pos: ret_bump.next_pos } };
+    let return_annotation_span = if ret_bump.matched {
+        let start = offset_at(ret_bump.next_pos);
+        let end = end_offset_at(ret_r.next_pos - 1);
+        if start >= 0 && end > start { Some(ExprSpan { start: start, end: end }) } else { None }
+    } else { None };
     let clauses_r = parse_contract_clauses(tokens, ret_r.next_pos);
     let eq_pos = expect(tokens, clauses_r.next_pos, TokEq, "'='");
     let body_r = parse_expr(tokens, eq_pos);
@@ -981,6 +1017,7 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
             generics: generics_r.value,
             params: params_r.value,
             ret_ty: ret_r.value,
+            return_annotation_span: return_annotation_span,
             body: final_body,
             body_start: offset_at(eq_pos),
             body_end: end_offset_at(body_r.next_pos - 1)

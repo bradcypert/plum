@@ -116,6 +116,7 @@ def main():
                                   ('branch_emission', 'branch emission preserves guards, sections, effects and tail calls'),
                                   ('nested_resource_scope', 'nested resources close at scope exit'),
                                   ('ref_payload_release', 'reference payload destructors are available'),
+                                  ('ref_synchronized', 'synchronized refs ok'),
                                   ('symbol_modules', 'punctuation-distinct modules retain separate'),
                                   ('symbol_types', 'nominal types and nested generic shapes'),
                                   ('symbol_functions', 'specializations, associated functions and runtime helpers'),

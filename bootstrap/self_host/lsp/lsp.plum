@@ -280,7 +280,14 @@ pub struct Diagnostic {
     pub end_col: Int,
     pub message: String,
     pub code: String,
-    pub data: JsonValue
+    pub data: JsonValue,
+    pub related: Array[RelatedInformation]
+}
+
+pub struct RelatedInformation {
+    pub path: String,
+    pub range: Rng,
+    pub message: String
 }
 
 pub let diagnostic_point (path: String) (line: Int) (col: Int) (message: String): Diagnostic =
@@ -293,6 +300,7 @@ pub let diagnostic_point (path: String) (line: Int) (col: Int) (message: String)
         message: message,
         code: "",
         data: JsonNull,
+        related: [],
     }
 
 pub let with_end (d: Diagnostic) (line: Int) (col: Int): Diagnostic =
@@ -370,9 +378,22 @@ pub let diagnostic_json (d: Diagnostic): JsonValue = {
     let coded = if d.code == "" { fields } else {
         fields.push(JsonEntry { key: "code", value: JsonString(d.code) })
     };
+    let with_data = if d.data == JsonNull { coded } else {
+        coded.push(JsonEntry { key: "data", value: d.data })
+    };
     JsonObject(
-        if d.data == JsonNull { coded } else {
-            coded.push(JsonEntry { key: "data", value: d.data })
+        if Array.is_empty(d.related) { with_data } else {
+            with_data.push(JsonEntry {
+                key: "relatedInformation",
+                value: JsonArray(Array.map(d.related, |entry|
+                    JsonObject([
+                        JsonEntry {
+                            key: "location",
+                            value: location_range_in(Path.separator(), entry.path, entry.range)
+                        },
+                        JsonEntry { key: "message", value: JsonString(entry.message) },
+                    ])))
+            })
         }
     )
 }
@@ -542,6 +563,7 @@ let completion_items (items: Array[Completion]) (i: Int) (acc: Array[JsonValue])
 // signature as code, the prose as prose -- and joining them here would
 // leave the renderer unable to tell them apart again.
 pub struct Def {
+    pub symbol: String,
     pub name: String,
     pub path: String,
     pub line: Int,
@@ -564,6 +586,7 @@ let parse_defs_acc (items: Array[JsonValue]) (i: Int) (acc: Array[Def]): Array[D
     if i >= items.len() { acc }
     else {
         parse_defs_acc(items, i + 1, acc.push(Def {
+            symbol: json_field_str(items[i], "symbol"),
             name: json_field_str(items[i], "name"),
             path: json_field_str(items[i], "path"),
             line: json_field_int(items[i], "line"),
@@ -577,10 +600,12 @@ let parse_defs_acc (items: Array[JsonValue]) (i: Int) (acc: Array[Def]): Array[D
 pub let json_field_int (v: JsonValue) (key: String): Int =
     Result.unwrap_or(Json.decode(Json.field(key, Json.int()), v), 0)
 
-pub let find_def (defs: Array[Def]) (name: String) (i: Int): Option[Def] =
+pub let find_def (defs: Array[Def]) (name: String) (symbol: String) (i: Int): Option[Def] =
     if i >= defs.len() { None }
-    else if defs[i].name == name { Some(defs[i]) }
-    else { find_def(defs, name, i + 1) }
+    else if (symbol != "" && defs[i].symbol == symbol) || (symbol == "" && defs[i].name == name) {
+        Some(defs[i])
+    }
+    else { find_def(defs, name, symbol, i + 1) }
 
 // One field of a `query` answer, or ""/0 when it answered `{}`.
 pub let query_field (out: String) (key: String): String =
@@ -603,17 +628,17 @@ pub let location_at (path: String) (line: Int) (col: Int) (len: Int): JsonValue 
     location_at_in(Path.separator(), path, line, col, len)
 
 let location_at_in (sep: String) (path: String) (line: Int) (col: Int) (len: Int): JsonValue =
+    location_range_in(sep, path, Rng {
+        sl: line,
+        sc: col,
+        el: line,
+        ec: col + len
+    })
+
+let location_range_in (sep: String) (path: String) (range: Rng): JsonValue =
     JsonObject([
         JsonEntry { key: "uri", value: JsonString(path_to_uri_in(sep, path)) },
-        JsonEntry {
-            key: "range",
-            value: range_json(Rng {
-                sl: line,
-                sc: col,
-                el: line,
-                ec: col + len
-            })
-        },
+        JsonEntry { key: "range", value: range_json(range) },
     ])
 
 // The optional `range` on a hover says WHAT is being described, and

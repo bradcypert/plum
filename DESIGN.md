@@ -172,16 +172,12 @@ Equality (`==`) is IDENTITY (`Rc::ptr_eq`), matching how `Task`/
 cells holding equal contents are NOT `==`, which is genuinely what
 makes `Ref` useful for aliasing in the first place.
 
-**Concurrency boundary — Revised (2026-10-15).** Heap reference counts
-are atomic because ordinary values can be retained and released on
-different threads through `spawn` captures and channel payloads. This
-makes cell lifetime management safe across those boundaries without
-changing the one-word count in each cell. It does not synchronize the
-contents of a mutable `Ref[T]`: concurrent `get`/`set` operations still
-need a separate synchronization design. The current checker accepts
-`Ref` captures, so that boundary remains an open correctness issue
-(#279); atomic reference counts must not be presented as making shared
-mutation race-free.
+**Hosted concurrency boundary.** Tasks share a `Ref[T]` by identity.
+Atomic reference counts protect cell lifetime across task captures and
+channel transfers. The live cell owns one payload. A separate striped
+mutex protects the slot and makes each `get` and `set` linearizable.
+A read followed by a write remains two operations. See “Thread boundary”
+below for the ownership transfer and cleanup order.
 
 **A real, pre-existing bug caught and fixed while testing, not Ref-
 specific:** `struct Counter { value: Ref[Int] }` (a builtin opaque type
@@ -1425,7 +1421,8 @@ myapp/
     rectangle.plum   // both files are just the `shapes` module —
                       // no per-file boundary, same as a Go package
   net/
-    http.plum         // nested module: myapp.net.http
+    http/
+      client.plum     // nested module: net.http
 ```
 
 ```
@@ -5601,17 +5598,12 @@ stdio JSON-RPC is what catches gaps in when that logic actually runs.
   13 above for the full root-cause writeup and fix detail.
   `array_sort_by`/`array_zip`/`array_sum_int`/`array_sum_float` are
   now shipped, unblocked by both fixes.
-- `Ref[T]`'s naming, construction (`ref(v)`), `.get()`/`.set()`,
-  representation (`Rc<RefCell<Value>>`, outside the toy heap/FBIP
-  entirely), pattern-matching interaction (none — not directly
-  matchable), and concurrency-boundary behavior (a reported error, not
-  a silent deep-copy) are all now Decided (see "Mutability and cycles"
-  above). Still open: cycle collection strategy (deliberately deferred,
-  see "Cycle collection" above — a `Ref` that reference-cycles with
-  itself/another `Ref` currently just leaks, by design, until that's
-  revisited), and whether `Ref` should ever get real cross-thread
-  sharing (would need `Arc`/`Mutex`, a genuinely different
-  representation — not a small extension of the current one).
+- Construct a `Ref[T]` with `ref(v)` and use `.get()` and `.set()` to
+  access the payload. Match on the returned value. The original interpreter
+  used `Rc<RefCell<Value>>`. Hosted tasks now share the same cell by
+  identity, with synchronized access to its one owned payload. Cycle
+  collection remains deferred. A cycle through one or more cells can
+  still leak (see “Cycle collection” above).
 - `Array[T]`'s v1 scope, `for x in arr` iteration, the `.pop()`/
   `.set()`/`.remove()`/`.map()`/`.filter()`/`.fold()` operations,
   builtin-type parameter/return annotations, and `.push()`/`.pop()`/
@@ -9709,27 +9701,28 @@ overwrites is unaffected (still flat at 5MB over 2M writes).
 
 ### Thread boundary
 
-`Ref` is rejected from crossing `spawn`/`channel`, matching the
-interpreter's `to_portable` exactly, and it is the sharpest case in that
-family because BOTH available crossing mechanisms are wrong rather than
-just one: a deep copy silently splits one shared cell into two
-independent ones — precisely the semantics `Ref` exists to provide, so a
-silent and invisible bug — while the verbatim pointer copy that
-`Sender`/`Receiver` legitimately get would leave two threads racing on a
-non-atomic refcount. Real cross-thread shared mutation needs atomics and
-a lock, still deliberately deferred.
+The hosted compiler shares a Ref by identity across tasks. A live cell
+owns one payload. Each get and set is linearizable. A read followed by a
+write can still lose updates when another task intervenes.
 
-Both holes are closed: a directly `Ref`-typed capture by
-`crosses_thread_boundary`, and a `Ref` hidden inside a struct field by
-the whole-program `check_no_closure_or_task_fields` — which only started
-meaning anything the same day, once dead-function elimination stopped
-the prelude's unreachable `spawn` from holding its gate permanently open.
+The thread shim maps stable cell addresses onto 256 process-lifetime
+mutexes initialized once. Collisions serialize unrelated operations.
+Construction precedes publication and final destruction requires the
+last cell owner, so only accesses to an already shared slot need the
+stripe. The cell stays alive through unlock. Core-only programs have
+no task runtime and require no pthread symbols.
 
-The spawn-rejection message now explains the reason specific to the type
-it rejected. It previously told every case that "a task handle is tied to
-the thread that created it, so there's nothing meaningful to deep-copy",
-which for a `Ref` is not merely unhelpful but false — deep-copying a
-`Ref` would be entirely meaningful, and wrong.
+A get linearizes at the load. It retains a heap result under the stripe,
+so replacement cannot retire that owner before the reader has acquired
+its own. Set evaluates the incoming owner before locking, transfers the
+old slot owner into a temporary and linearizes at the store. The setter
+unlocks before releasing the old owner. This covers self-assignment and
+lets cleanup observe the published value without taking a nested lock.
+A snapshot preserves ownership of the value, including any aliases of
+nested mutable cells. See Perceus §2.7.3 and issues #279 and #701.
+
+This protocol does not grant exclusive access to an array returned by
+get. Existing Array.set uniqueness rules continue to apply.
 
 ### `==` is identity
 

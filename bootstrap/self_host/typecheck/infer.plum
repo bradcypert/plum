@@ -791,24 +791,22 @@ let find_sig (p2: Program2) (name: String): Option[FnSig] =
         },
     }
 
-// Naming a module and reaching into it is the ONLY way to cross a
-// boundary, so it is the only place privacy can be violated. An
-// unqualified name never leaves the current module or the root
-// (`find_sig` above), and a call within one module is not a crossing
-// however the item was declared.
-//
-// `pub` was parsed into `ItemNode.is_pub` from the beginning and read
-// by nothing until 2026-08-27, which made "everything is private by
-// default" a documented guarantee that was not true. This is that
-// sentence becoming true.
-pub let check_visible (p2: Program2) (sig: FnSig) (ns: String) (name: String): Unit =
-    if sig.is_pub || ns == p2.current { () }
-    else {
-        fail_tc(
-            ns.concat(".").concat(name).concat(" is private to ").concat(module_label(ns))
-                .concat(". Add `pub` to its declaration to use it from ")
-                .concat(module_label(p2.current))
-        )
+// Explicit module paths and receiver types can both reach another
+// module. Check visibility against the declaration after resolving the
+// module name, whether it came from an alias or the receiver's type.
+let find_visible_sig_in (p2: Program2) (module_name: String) (name: String): Option[FnSig] =
+    match find_sig_in(p2.sigs, module_name, name, 0) {
+        None => None,
+        Some(sig) => if sig.is_pub || sig.module == p2.current { Some(sig) }
+        else {
+            let ns = sig.module;
+            fail_tc(
+                ns.concat(".").concat(name).concat(" is private to ").concat(module_label(ns))
+                    .concat(". Add `pub` to its declaration to use it from ")
+                    .concat(module_label(p2.current))
+            );
+            None
+        },
     }
 
 let find_sig_in (sigs: Array[FnSig]) (module_name: String) (name: String) (i: Int): Option[FnSig] =
@@ -1543,6 +1541,19 @@ let check_fn_body
                 Err(e) => {
                     let expected = render_ty(ret_ty);
                     let actual = render_ty(body_ty);
+                    let annotation = Option.and_then(
+                        def.return_annotation_span,
+                        |span| type_error_location(span.start, Some(span.end))
+                    );
+                    let related = match annotation {
+                        Some(location) => [
+                            diagnostic.RelatedLocation {
+                                location: location,
+                                message: "Return type declared here"
+                            }
+                        ],
+                        None => [],
+                    };
                     fail_type_in_range(
                         "RETURN_TYPE_MISMATCH",
                         "function ${def.name}: declared return type ${expected} doesn't match body type ${actual} (${e})",
@@ -1558,7 +1569,8 @@ let check_fn_body
                         ]),
                         def.body_start,
                         def.body_end,
-                        None
+                        None,
+                        related
                     );
                     r.subst
                 },
@@ -3094,21 +3106,20 @@ let qualified_global
     (base: parser.PExpr)
     (name: String): Option[GlobalDef]
 =
-    match base {
-        EIdent(ns, _) =>
-            if has_value_binding(p2, env, ns) { None }
-            else {
-                match find_global_in_module(p2, ns, name, 0) {
-                    None => None,
-                    Some(g) => {
-                        if !g.is_pub && ns != p2.current {
-                            fail_tc("global ${ns}.${name} is private to module ${ns}")
-                        } else { () };
-                        Some(g)
-                    },
-                }
-            },
-        _ => None,
+    match module_path_of(p2, env, base) {
+        None => None,
+        Some(written) => {
+            let ns = resolve_module(written);
+            match find_global_in_module(p2, ns, name, 0) {
+                None => None,
+                Some(g) => {
+                    if !g.is_pub && g.module != p2.current {
+                        fail_tc("global ${ns}.${name} is private to module ${ns}")
+                    } else { () };
+                    Some(g)
+                },
+            }
+        },
     }
 
 let has_value_binding (p2: Program2) (env: TyEnv) (name: String): Bool =
@@ -3141,19 +3152,9 @@ let qualified_module_fn_ref
     (base: parser.PExpr)
     (name: String): Option[FnSig]
 = {
-    let path = match base {
-        EIdent(ns, _) => Some(ns),
-        _ => module_path_of(p2, env, base)
-    };
-    match path {
+    match module_path_of(p2, env, base) {
         None => None,
-        Some(ns) => match find_module_sig(p2, ns, name) {
-            None => None,
-            Some(sig) => {
-                check_visible(p2, sig, sig.module, name);
-                Some(sig)
-            },
-        },
+        Some(ns) => find_module_sig(p2, ns, name),
     }
 }
 
@@ -3284,7 +3285,7 @@ let unbound_associated_namespace (p2: Program2) (ns: String): Bool =
 // already correct, and adding the duplicate `use` produces the same
 // error again.
 let no_member_message (p2: Program2) (ns: String) (name: String): String = {
-    let near = near_member_names(p2, ns, name);
+    let near = near_member_names(p2, resolve_module(ns), name);
     if Array.is_empty(near) { "`${ns}` has no `${name}`" }
     else {
         "`${ns}` has no `${name}`. Did you mean ".concat(join_alternatives(near, 0, "")).concat("?")
@@ -3332,51 +3333,8 @@ let join_alternatives (names: Array[String]) (i: Int) (acc: String): String =
         join_alternatives(names, i + 1, acc.concat(sep).concat(quoted))
     }
 
-// --- Package-qualified module names ----------------------------------
-//
-// A dependency's modules are `pkg.module` (see `dep_module_name`), so
-// two packages shipping a `json` cannot collide. That leaves one thing
-// to arrange: INSIDE a package, its own modules must still be reachable
-// by their bare names, or a library would read one way built alone and
-// another way consumed. That is the same standalone-versus-consumed
-// trap the library layout rule was written for.
-//
-// It needs no per-file bookkeeping. The module being checked is
-// `p2.current`, and its package is whatever sits before the first dot,
-// so resolving `compat` from inside `semver.compat` can simply also try
-// `semver.compat`.
-pub let package_of (module_name: String): String =
-    match String.index_of(module_name, ".") {
-        None => "",
-        Some(i) => String.slice(module_name, 0, i),
-    }
-
-// `ns` as written, then `ns` read as a module of the CURRENT package.
-// In that order, so a module named outright always wins over one
-// reached implicitly.
-let module_candidates (p2: Program2) (ns: String): Array[String] = {
-    let pkg = package_of(p2.current);
-    let base = if String.is_empty(pkg) { [ns] } else { [ns, pkg.concat(".").concat(ns)] };
-    // A `use` binding in THIS FILE comes first. It is the only one the
-    // author asked for by name, so it wins over a module that merely
-    // happens to be called `ns`.
-    match use_target(ns) {
-        None => base,
-        Some(target) => Array.concat([target], base),
-    }
-}
-
 let find_module_sig (p2: Program2) (ns: String) (name: String): Option[FnSig] =
-    find_module_sig_at(p2, module_candidates(p2, ns), name, 0)
-
-let find_module_sig_at (p2: Program2) (cands: Array[String]) (name: String) (i: Int): Option[FnSig] =
-    if i >= cands.len() { None }
-    else {
-        match find_sig_in(p2.sigs, cands[i], name, 0) {
-            Some(sig) => Some(sig),
-            None => find_module_sig_at(p2, cands, name, i + 1),
-        }
-    }
+    find_visible_sig_in(p2, resolve_module(ns), name)
 
 // The module a dotted base names, or `None` when the expression is a
 // value rather than a path. `parsec.json.parse(x)` has to reach module
@@ -3386,7 +3344,7 @@ let module_path_of (p2: Program2) (env: TyEnv) (base: parser.PExpr): Option[Stri
     match enum_path_name(base) {
         None => None,
         Some(dotted) => match String.index_of(dotted, ".") {
-            None => None,
+            None => if has_value_binding(p2, env, dotted) { None } else { Some(dotted) },
             Some(i) => {
                 let head = String.slice(dotted, 0, i);
                 if has_value_binding(p2, env, head) { None }
@@ -3763,18 +3721,15 @@ let infer_call_shapes
                                     // `lexer.tokenize` and `parser.tokenize` were
                                     // the same function.
                                     None => match find_module_sig(p2, ns, method_name) {
-                                        Some(sig) => {
-                                            check_visible(p2, sig, ns, method_name);
-                                            infer_fn_call_expected(
-                                                p2,
-                                                state,
-                                                env,
-                                                acc,
-                                                sig,
-                                                args,
-                                                expected
-                                            )
-                                        },
+                                        Some(sig) => infer_fn_call_expected(
+                                            p2,
+                                            state,
+                                            env,
+                                            acc,
+                                            sig,
+                                            args,
+                                            expected
+                                        ),
                                         // `Shade.Light(x)` -- a payload variant
                                         // said with its enum. After the function
                                         // lookups, so a declared `Ns.name` still
@@ -3801,7 +3756,7 @@ let infer_call_shapes
                                             // unbound name, and report "add
                                             // `use Os;`" to a file whose first
                                             // line is `use Os;`. See issue #38.
-                                            None => if module_in_program(p2, ns) {
+                                            None => if module_in_program(p2, resolve_module(ns)) {
                                                 {
                                                     fail_tc(no_member_message(p2, ns, method_name));
                                                     ir_unsupported(
@@ -3846,11 +3801,8 @@ let infer_call_shapes
             // a method call, which is what `module_path_of` decides.
             _ => match module_path_of(p2, env, base) {
                 Some(ns) => match find_module_sig(p2, ns, method_name) {
-                    Some(sig) => {
-                        check_visible(p2, sig, ns, method_name);
-                        infer_fn_call_expected(p2, state, env, acc, sig, args, expected)
-                    },
-                    None => if module_in_program(p2, ns) {
+                    Some(sig) => infer_fn_call_expected(p2, state, env, acc, sig, args, expected),
+                    None => if module_in_program(p2, resolve_module(ns)) {
                         {
                             fail_tc(no_member_message(p2, ns, method_name));
                             ir_unsupported(acc, state, "no ${method_name} in ${ns}")
@@ -4379,8 +4331,8 @@ let find_sig_for_method (p2: Program2) (base_ty: ITy) (qualified: String): Optio
     match find_sig(p2, qualified) {
         Some(sig) => Some(sig),
         None => match base_ty {
-            ITStruct(name, _) => find_sig_in(p2.sigs, module_of_qualified(name), qualified, 0),
-            ITEnum(name, _) => find_sig_in(p2.sigs, module_of_qualified(name), qualified, 0),
+            ITStruct(name, _) => find_visible_sig_in(p2, module_of_qualified(name), qualified),
+            ITEnum(name, _) => find_visible_sig_in(p2, module_of_qualified(name), qualified),
             _ => None,
         },
     }
@@ -4879,6 +4831,7 @@ let fail_callback_return
             JsonEntry { key: "actual", value: JsonString(actual) },
         ]),
         fix: None,
+        related: [],
     })
 }
 
@@ -5138,14 +5091,14 @@ pub let builtin_methods (): Array[BuiltinMethod] = [
         recv: "Ref",
         name: "get",
         detail: "get(): T",
-        doc: "The value currently in the cell.",
+        doc: "Reads the current value in one synchronized operation. The returned value stays valid across later writes. Nested references keep their identity.",
         recv_ty: "Ref[T]"
     },
     BuiltinMethod {
         recv: "Ref",
         name: "set",
         detail: "set(value: T): Unit",
-        doc: "Replaces the value in the cell. This is the one way to mutate shared state, and a `Ref` is what a `spawn`ed task can share.",
+        doc: "Replaces the value in one synchronized operation. Spawned tasks can share the same cell. A separate get followed by set is not an atomic update.",
         recv_ty: "Ref[T]"
     },
     BuiltinMethod {
@@ -6703,7 +6656,8 @@ let check_exhaustive
                                 missing,
                                 source_arms[source_arms.len() - 1],
                                 close
-                            )
+                            ),
+                            []
                         )
                     }
                 },

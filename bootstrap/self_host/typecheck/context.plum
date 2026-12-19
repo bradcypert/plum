@@ -152,6 +152,7 @@ let fail_type_at_current (code: String) (msg: String) (data: JsonValue): Unit =
         location: type_error_location(current_err_offset(()), None),
         data: data,
         fix: None,
+        related: [],
     })
 
 let type_error_location (start: Int) (end: Option[Int]): Option[diagnostic.Location] = {
@@ -171,7 +172,8 @@ let fail_type_in_range
     (data: JsonValue)
     (start: Int)
     (end: Int)
-    (fix: Option[diagnostic.Fix]): Unit
+    (fix: Option[diagnostic.Fix])
+    (related: Array[diagnostic.RelatedLocation]): Unit
 = {
     let terminal = type_error_location(current_err_offset(()), None);
     let location = if start >= 0 && end > start { type_error_location(start, Some(end)) } else {
@@ -183,7 +185,8 @@ let fail_type_in_range
             message: msg,
             location: location,
             data: data,
-            fix: fix
+            fix: fix,
+            related: related
         },
         terminal
     )
@@ -232,12 +235,64 @@ let USES: Ref[Array[UseBinding]] = ref([])
 
 pub let set_uses (us: Array[UseBinding]): Unit = USES.set(us)
 
-// Declaration passes run before body checking establishes a source file.
-// Aliases need that file for lookup even in programs without native records.
-let needs_decl_path (ctx: TyContext): Bool = has_native_records(ctx) || !Array.is_empty(USES.get())
+// A dotted module name alone says nothing about package ownership.
+// Index dependency sources once so each file sees its own project's
+// module paths even when a consumer ships modules with the same names.
+struct PackageScope {
+    owners: Map[String, String],
+    qualified: Map[String, String],
+    declared: Map[String, Bool]
+}
 
-// What `ns` is bound to in the file being checked, if anything.
-pub let use_target (ns: String): Option[String] = use_target_at(USES.get(), err_path(()), ns, 0)
+let package_scope (items: Array[parser.ItemNode]): PackageScope = {
+    let mut owners: Map[String, String] = Map.new(());
+    let mut qualified: Map[String, String] = Map.new(());
+    let mut declared: Map[String, Bool] = Map.new(());
+    for item in items {
+        if !Map.contains(declared, item.module) {
+            declared = Map.insert(declared, item.module, true);
+        };
+        match item.origin {
+            None => (),
+            Some(origin) => if !Map.contains(owners, item.path) {
+                owners = Map.insert(owners, item.path, origin.package_name);
+                let key = origin.package_name.concat(".").concat(origin.local_name);
+                qualified = Map.insert(qualified, key, item.module);
+            },
+        }
+    };
+    PackageScope {
+        owners: owners,
+        qualified: qualified,
+        declared: declared
+    }
+}
+
+let PACKAGES: Ref[PackageScope] = ref(package_scope([]))
+
+// Declaration passes run before body checking establishes a source file.
+let needs_decl_path (ctx: TyContext): Bool =
+    has_native_records(ctx) || !Array.is_empty(USES.get()) || Map.len(PACKAGES.get().owners) > 0
+
+// Resolve a namespace before looking up any member. An alias or a
+// package-local module still wins when it lacks the requested member.
+let resolve_module (ns: String): String = {
+    let file = err_path(());
+    let written = Option.unwrap_or(use_target_at(USES.get(), file, ns, 0), ns);
+    let scope = PACKAGES.get();
+    let local = match Map.get(scope.owners, file) {
+        None => None,
+        Some(pkg) => Map.get(scope.qualified, pkg.concat(".").concat(written)),
+    };
+    match local {
+        Some(target) => target,
+        // A real module at this path wins over an expanded spelling.
+        // For example, core.core may name a nested module or explicitly
+        // qualify the core/ directory of package core.
+        None => if Map.contains(scope.declared, written) { written }
+        else { Option.unwrap_or(Map.get(scope.qualified, written), written) },
+    }
+}
 
 let use_target_at (uses: Array[UseBinding]) (file: String) (ns: String) (i: Int): Option[String] =
     if i >= uses.len() { None }
@@ -255,10 +310,9 @@ pub let rewrite_type_path (name: String): String = {
     if i < 0 { name }
     else {
         let ns = String.slice(name, 0, i);
-        match use_target(ns) {
-            None => name,
-            Some(target) => target.concat(String.slice(name, i, String.char_len(name))),
-        }
+        let target = resolve_module(ns);
+        if target == ns { name }
+        else { target.concat(String.slice(name, i, String.char_len(name))) }
     }
 }
 
@@ -334,6 +388,7 @@ pub let build_context (program: parser.ProgramNode): TyContext = {
     let saved = ERR.get();
     let names_only = collect_names_acc(program.items, 0, builtin_context(()));
     // Fields and variant payloads need the same bindings as signatures and bodies.
+    PACKAGES.set(package_scope(program.items));
     set_uses(collect_uses(program.items, 0, []));
     let out = if Array.is_empty(names_only.native_records) { builtin_context(()) }
     else {
