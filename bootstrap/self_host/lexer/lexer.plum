@@ -1220,13 +1220,13 @@ pub let relex (source: String): String = relex_at(source, "<source>")
 
 // Ordered, in-bounds token spans and trivia gaps cover the input exactly.
 pub let relex_at (source: String) (path: String): String = {
-    let fragment = prepare_fragment(source);
+    let bytes = source.as_bytes();
     let ctx = LexContext {
         source: source,
         path: path,
-        base: fragment.offset
+        base: 0
     };
-    let error = check_coverage(fragment, ctx, source.as_bytes());
+    let error = check_byte_coverage(bytes, bytes.len(), ctx, 0, 0, "");
     if error != "" { panic_raw(error) };
     source
 }
@@ -1237,62 +1237,12 @@ let non_trivia_gap = -2
 
 let span_past_source = -3
 
-let checked_span_end
-    (bytes: Bytes)
-    (at: Int)
-    (offset: Int)
-    (start: Int)
-    (end: Int): Int
-=
-    if start < offset || end < start { invalid_span }
-    else {
-        let first = advance_trivia(bytes, at, start - offset);
-        if first < 0 { non_trivia_gap }
-        else {
-            let after = advance_source_units(bytes, first, end - start);
-            if after < 0 { span_past_source } else { after }
-        }
-    }
-
 let span_error (i: Int) (code: Int): String =
     if code == invalid_span { "token ${i} has an invalid span" }
     else if code == non_trivia_gap {
         "token ${i} has non-trivia before it: a token boundary is wrong"
     }
     else { "token ${i} ends past the source" }
-
-let check_coverage (fragment: LexFragment) (ctx: LexContext) (bytes: Bytes): String = {
-    let chars = fragment.chars;
-    let size = chars.len();
-    let prefix = fragment.offset;
-    let mut pos = 0;
-    let mut offset = 0;
-    let mut at = 0;
-    let mut done = false;
-    let mut error = "";
-    for i in 0..(size + 1) {
-        if !done {
-            let start = skip_ws_and_comments(chars, pos);
-            let end = lex_token_end(ctx, chars, start);
-            // Keep lexing after a coverage error so lexer diagnostics
-            // still take precedence, as in the buffered scan.
-            if error == "" {
-                let after = checked_span_end(bytes, at, offset, prefix + start, prefix + end);
-                if after < 0 {
-                    error = span_error(i, after);
-                } else {
-                    at = after;
-                };
-            };
-            pos = end;
-            offset = prefix + end;
-            done = start == size;
-        };
-    };
-    if error != "" { error }
-    else if at != bytes.len() { "token spans do not cover the source" }
-    else { "" }
-}
 
 // --- Source positions ---
 
@@ -1859,24 +1809,14 @@ pub let test_source_positions_with_grouped_continuations (): Unit = {
 
 pub let test_lossless_token_span_checks (): Unit = {
     let source = "let x = \"é\" // 😀\r\n";
-    let spans = tokenize_spanned(source);
     let bytes = source.as_bytes();
     assert_eq(relex(source), source);
-    let first_end = checked_span_end(bytes, 0, 0, 0, spans.ends[0]);
-    assert_eq(first_end, 3);
-    assert_eq(checked_span_end(bytes, 2, 2, spans.starts[1], spans.ends[1]), non_trivia_gap);
-    assert_eq(checked_span_end(bytes, first_end, spans.ends[0], 1, spans.ends[1]), invalid_span);
-    let eof = spans.ends.len() - 1;
-    assert_eq(
-        checked_span_end(
-            bytes,
-            bytes.len(),
-            spans.ends[eof],
-            spans.starts[eof],
-            spans.ends[eof] + 1
-        ),
-        span_past_source
-    );
+    let size = bytes.len();
+    assert_eq(checked_byte_span_end(bytes, size, 0, 0, 3), 3);
+    assert_eq(checked_byte_span_end(bytes, size, 2, 4, 5), non_trivia_gap);
+    assert_eq(checked_byte_span_end(bytes, size, 3, 1, 5), invalid_span);
+    assert_eq(checked_byte_span_end(bytes, size, size, size, size + 1), span_past_source);
+    assert_eq(checked_byte_span_end("é".as_bytes(), 2, 0, 0, 1), span_past_source);
     let comment = "//é".as_bytes();
     assert_eq(advance_trivia(comment, 0, 2), -1);
     assert_eq(advance_trivia(comment, 0, 3), comment.len());
