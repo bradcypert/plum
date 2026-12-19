@@ -1,0 +1,23 @@
+extern "C" { fn on_ref_drop(h: Int); fn ref_drops() -> Int; }
+
+handle Token { on_drop: on_ref_drop }
+
+let slot: Ref[Option[Token]] = ref(None)
+
+extern "C" let is_empty_slot (): Bool = match slot.get() {
+    None => true,
+    Some(_) => false,
+}
+
+let install (): Unit = slot.set(Some(unsafe { Token.from_raw(42) }))
+
+let main (): Unit = {
+    for i in 0..100 {
+        install();
+        slot.set(slot.get());
+        assert_eq(unsafe { ref_drops() }, i);
+        slot.set(None);
+        assert_eq(unsafe { ref_drops() }, i + 1);
+    };
+    println("reentrant cleanup ok");
+}

@@ -26,6 +26,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// Ref cells keep their two-word layout. All aliases use the same stripe.
+// Stripes live for the process lifetime, including detached task cleanup.
+// Only the payload transfer and a non-allocating retain run under a lock.
+enum { PLUM_REF_STRIPES = 256 };
+static pthread_mutex_t ref_stripes[PLUM_REF_STRIPES];
+static pthread_once_t ref_once = PTHREAD_ONCE_INIT;
+
+static void init_ref_stripes(void) {
+    for (size_t i = 0; i < PLUM_REF_STRIPES; ++i) {
+        if (pthread_mutex_init(&ref_stripes[i], NULL) != 0) abort();
+    }
+}
+
+static pthread_mutex_t *ref_stripe(const void *cell) {
+    uintptr_t key = (uintptr_t)cell >> 3;
+    key ^= key >> 8;
+    key ^= key >> 16;
+    return &ref_stripes[key % PLUM_REF_STRIPES];
+}
+
+void plum_ref_lock(const void *cell) {
+    if (pthread_once(&ref_once, init_ref_stripes) != 0) abort();
+    if (pthread_mutex_lock(ref_stripe(cell)) != 0) abort();
+}
+
+void plum_ref_unlock(const void *cell) {
+    if (pthread_mutex_unlock(ref_stripe(cell)) != 0) abort();
+}
+
 // --- Threads ---
 
 // `refs` is 2 at birth: one for the running thread, one for the Plum

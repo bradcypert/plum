@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check native failures and generated ownership paths with deterministic faults."""
 import os
+import platform
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -84,6 +86,43 @@ let main (): Unit = {
         else:
             assert not result.stderr, result
         print(f"thread generated panic: trace={traced}: ok", flush=True)
+    # Inspect the focused fixture, which exercises both scalar and heap slots.
+    # Every critical section must be a load with optional retain or a swap.
+    project = ROOT / "bootstrap/exec_corpus/ref_synchronized"
+    for mode in ([], ["--release"]):
+        ir = run([PLUM, "emit-llvm", project, *mode], capture_output=True, text=True).stdout
+        lines = ir.splitlines()
+        kinds = set()
+        locks = 0
+        for i, line in enumerate(lines):
+            if "call void @plum_ref_lock(" not in line:
+                continue
+            locks += 1
+            lock = line.split("),")[0].strip()
+            load = re.search(r"(%\w+) = load (ptr|i64), ptr (%\w+)", lines[i+1])
+            assert load, lines[i:i+5]
+            old, ty, slot = load.groups()
+            write = lines[i+2].strip().startswith("store ")
+            kinds.add((ty, write))
+            if write:
+                assert f", ptr {slot}" in lines[i+2]
+            elif ty == "ptr":
+                assert f"call void @plum_rc_inc(ptr {old})" in lines[i+2]
+            end = i + (3 if write or ty == "ptr" else 2)
+            assert lock.replace("_lock(", "_unlock(") in lines[end], lines[i:i+6]
+            if write and ty == "ptr":
+                assert f"(ptr {old})" in lines[end+1] and "rel." in lines[end+1]
+        assert locks == ir.count("call void @plum_ref_unlock(") and len(kinds) == 4
+        exe = work / "ref.exe"
+        run([PLUM, "build", project, *mode, "-o", exe])
+        run([exe])
+
+    # Hosted C exports permit reentry on the main thread on this target.
+    if sys.platform == "linux" and platform.machine() == "x86_64":
+        exe = work / "ref-drop"
+        run([PLUM, "build", "bootstrap/ref-drop", "--native-deps", "none", "-o", exe])
+        run([exe])
+
     objects = []
     for source in sorted((ROOT / "native_stdlib").glob("*.c")):
         if source.name in ("thread_shim.c", "tls_shim.c"):

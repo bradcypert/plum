@@ -9709,27 +9709,28 @@ overwrites is unaffected (still flat at 5MB over 2M writes).
 
 ### Thread boundary
 
-`Ref` is rejected from crossing `spawn`/`channel`, matching the
-interpreter's `to_portable` exactly, and it is the sharpest case in that
-family because BOTH available crossing mechanisms are wrong rather than
-just one: a deep copy silently splits one shared cell into two
-independent ones — precisely the semantics `Ref` exists to provide, so a
-silent and invisible bug — while the verbatim pointer copy that
-`Sender`/`Receiver` legitimately get would leave two threads racing on a
-non-atomic refcount. Real cross-thread shared mutation needs atomics and
-a lock, still deliberately deferred.
+The hosted compiler shares a Ref by identity across tasks. A live cell
+owns one payload. Each get and set is linearizable. A read followed by a
+write can still lose updates when another task intervenes.
 
-Both holes are closed: a directly `Ref`-typed capture by
-`crosses_thread_boundary`, and a `Ref` hidden inside a struct field by
-the whole-program `check_no_closure_or_task_fields` — which only started
-meaning anything the same day, once dead-function elimination stopped
-the prelude's unreachable `spawn` from holding its gate permanently open.
+The thread shim maps stable cell addresses onto 256 process-lifetime
+mutexes initialized once. Collisions serialize unrelated operations.
+Construction precedes publication and final destruction requires the
+last cell owner, so only accesses to an already shared slot need the
+stripe. The cell stays alive through unlock. Core-only programs have
+no task runtime and require no pthread symbols.
 
-The spawn-rejection message now explains the reason specific to the type
-it rejected. It previously told every case that "a task handle is tied to
-the thread that created it, so there's nothing meaningful to deep-copy",
-which for a `Ref` is not merely unhelpful but false — deep-copying a
-`Ref` would be entirely meaningful, and wrong.
+A get linearizes at the load. It retains a heap result under the stripe,
+so replacement cannot retire that owner before the reader has acquired
+its own. Set evaluates the incoming owner before locking, transfers the
+old slot owner into a temporary and linearizes at the store. The setter
+unlocks before releasing the old owner. This covers self-assignment and
+lets cleanup observe the published value without taking a nested lock.
+A snapshot preserves ownership of the value, including any aliases of
+nested mutable cells. See Perceus §2.7.3 and issues #279 and #701.
+
+This protocol does not grant exclusive access to an array returned by
+get. Existing Array.set uniqueness rules continue to apply.
 
 ### `==` is identity
 

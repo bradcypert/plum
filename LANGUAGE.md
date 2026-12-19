@@ -710,6 +710,13 @@ compile error pointing at the call.
 type argument written out, because there is nothing else in the expression to
 infer it from.
 
+Spawned tasks can share a `Ref[T]`. Each `get` and `set` takes effect at a
+single point during the call. A value read before a replacement remains
+valid afterward. Nested references keep their identity. Two tasks calling
+`counter.set(counter.get() + 1)` can both read the same old value and
+lose an increment. To serialize a compound update, send requests to one
+task that owns the state.
+
 `tx.send(value)` returns `Ok(())` when queued, or `Err(value)` when every
 receiver has been dropped. The error returns ownership of the unsent value.
 `rx.recv()` returns `Some(value)` or, once all senders have been dropped and

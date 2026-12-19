@@ -8591,6 +8591,13 @@ let cg_ref_new (p: CgProgram) (env: Array[CgSlot]) (n: Int) (inner: typecheck.TE
     }
 }
 
+// Only hosted code can spawn tasks. Keep the core runtime free of pthreads.
+let cg_ref_lock (cell: String): String =
+    if CORE_RUNTIME.get() { "" } else { "  call void @plum_ref_lock(ptr ${cell})\n" }
+
+let cg_ref_unlock (cell: String): String =
+    if CORE_RUNTIME.get() { "" } else { "  call void @plum_ref_unlock(ptr ${cell})\n" }
+
 // `r.get()`: borrow the cell, load the value, and RETAIN it — the
 // caller receives an owned value while the cell keeps its own
 // reference. Same shape as `cg_field_read`, for the same reason.
@@ -8603,9 +8610,11 @@ let cg_ref_get (p: CgProgram) (env: Array[CgSlot]) (n: Int) (base: typecheck.TEx
             let code = b.code
                 .concat("  ").concat(vp).concat(" = getelementptr i8, ptr ").concat(b.val)
                 .concat(", i64 8\n")
+                .concat(cg_ref_lock(b.val))
                 .concat("  ").concat(out).concat(" = load ").concat(cg_llvm_ty(inner))
                 .concat(", ptr ").concat(vp).concat("\n")
                 .concat(cg_inc(inner, out))
+                .concat(cg_ref_unlock(b.val))
                 .concat(b.drop);
             Emit {
                 code: code,
@@ -8640,11 +8649,14 @@ let cg_ref_set
     let code = b.code.concat(v.code)
         .concat("  ").concat(vp).concat(" = getelementptr i8, ptr ").concat(b.val)
         .concat(", i64 8\n")
+        .concat(cg_ref_lock(b.val))
         .concat("  ").concat(old).concat(" = load ").concat(cg_llvm_ty(v.ty)).concat(", ptr ")
         .concat(vp).concat("\n")
-        .concat(cg_dec(cg_concrete(p, typecheck.texpr_ty(p.subst, value)), old))
         .concat("  store ").concat(cg_llvm_ty(v.ty)).concat(" ").concat(v.val).concat(", ptr ")
         .concat(vp).concat("\n")
+        .concat(cg_ref_unlock(b.val))
+        // The temporary now owns the displaced value. Cleanup can reenter Ref.
+        .concat(cg_dec(cg_concrete(p, typecheck.texpr_ty(p.subst, value)), old))
         .concat(b.drop);
     Emit {
         code: code,
