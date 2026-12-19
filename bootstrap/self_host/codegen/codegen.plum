@@ -5124,6 +5124,7 @@ let cg_method_call
     else if method_name == "len" { cg_len(p, env, n, base) }
     else if method_name == "push" { cg_array_push(p, env, n, base, args[0], ty) }
     else if method_name == "remove" { cg_array_remove(p, env, n, base, args[0], ty, false) }
+    else if method_name == "set_at" { cg_ref_set_at(p, env, n, base, args[0], args[1]) }
     else if method_name == "set" && args.len() == 2 {
         cg_array_set(p, env, n, base, args[0], args[1], ty)
     }
@@ -8656,6 +8657,53 @@ let cg_ref_set
         val: "0",
         ty: CgUnit,
         n: v.n + 2,
+    }
+}
+
+// The helper returns with the stripe held and the current array private.
+// Only the typed element swap may occur before the unlock. The old slot
+// becomes an owned temporary, even when the incoming value aliases it.
+let cg_ref_set_at
+    (p: CgProgram)
+    (env: Array[CgSlot])
+    (n: Int)
+    (base: typecheck.TExpr)
+    (idx: typecheck.TExpr)
+    (value: typecheck.TExpr): Emit
+= {
+    let b = cg_borrow_across(p, env, n, base, [idx, value]);
+    let i = cg_expr(p, env, b.n, idx);
+    let v = cg_expr(p, env, i.n, value);
+    let elem = cg_concrete(p, typecheck.texpr_ty(p.subst, value));
+    let arr = ITStruct("Array", [elem]);
+    let slot = cg_reg(v.n);
+    let retired = cg_reg(v.n + 1);
+    let current = cg_reg(v.n + 2);
+    let ep = cg_elem_ptr_reg(v.n + 3);
+    let old = cg_reg(v.n + 6);
+    let ty = cg_llvm_ty(v.ty);
+    let heap = if cg_is_heap(v.ty) { "1" } else { "0" };
+    let code = b.code.concat(i.code).concat(v.code)
+        .concat("  ${slot} = getelementptr i8, ptr ${b.val}, i64 8\n")
+        .concat("  ${retired} = call ptr @plum_ref_array_prepare(ptr ${b.val}, ptr ${slot}, ")
+        .concat("i64 ${i.val}, i1 ${heap}, ptr ${cg_rel_sym(arr)})\n")
+        .concat("  ${current} = load ptr, ptr ${slot}\n")
+        .concat(cg_elem_ptr_lines(current, i.val, v.n + 3))
+        .concat("  ${old} = load ${ty}, ptr ${ep}\n")
+        .concat("  store ${ty} ${v.val}, ptr ${ep}\n")
+        .concat(cg_ref_unlock(b.val))
+        // Copied path returns both the pin and the displaced cell owner.
+        // Unique path returns null, which generated releases accept.
+        .concat(cg_dec(arr, retired)).concat(cg_dec(arr, retired))
+        .concat(cg_dec(elem, old)).concat(b.drop);
+    Emit {
+        code: code,
+        allocas: b.allocas.concat(i.allocas).concat(v.allocas),
+        releases: b.releases.concat(i.releases).concat(v.releases),
+        globals: b.globals.concat(i.globals).concat(v.globals),
+        val: "0",
+        ty: CgUnit,
+        n: v.n + 7,
     }
 }
 

@@ -1,0 +1,101 @@
+use Memory;
+
+let traffic (): Int = match Memory.snapshot() {
+    Some(s) => s.allocated_bytes,
+    None => -1,
+}
+
+let exercise[T] (n: Int) (initial: T) (replacement: T): Unit = {
+    let mut xs: Array[T] = [];
+    for i in 0..n {
+        xs = xs.push(initial);
+    };
+    let cell = ref(xs);
+    let alias = cell;
+    let before = traffic();
+    for i in 0..256 {
+        Ref.set_at(cell, i, replacement);
+    };
+    let after = traffic();
+    if before >= 0 {
+        assert(after - before < 1024);
+    };
+    assert_eq(alias.get()[0], replacement);
+    assert_eq(alias.get()[255], replacement);
+    assert_eq(cell.get()[256], initial);
+    let saved = cell.get();
+    let other = ref(saved);
+    let start = traffic();
+    alias.set_at(0, initial);
+    let copied = traffic();
+    if start >= 0 {
+        assert(copied - start >= n);
+    };
+    for i in 0..256 {
+        cell.set_at(i, initial);
+    };
+    let finish = traffic();
+    if copied >= 0 {
+        assert(finish - copied < 1024);
+    };
+    assert_eq(saved[0], replacement);
+    assert_eq(other.get()[255], replacement);
+    assert_eq(cell.get()[0], initial);
+}
+
+let writes (bank: Ref[Array[Int]]) (index: Int): Unit = {
+    for i in 0..1000 {
+        bank.set_at(index, i);
+    };
+}
+
+let main (): Unit = {
+    let zero: U8 = 0;
+    let byte: U8 = 255;
+    for n in [4096, 65536] {
+        exercise(n, zero, byte);
+        exercise(n, ["a".repeat(100)], ["b".repeat(100)]);
+    };
+    let refs = ref([ref(1), ref(2)]);
+    refs.set_at(1, refs.get()[0]);
+    refs.get()[0].set(3);
+    assert_eq(refs.get()[1].get(), 3);
+    let r = ref([1, 2]);
+    let saved = r.get();
+    r.set(r.get().set(0, {
+        r.set([8, 9]);
+        7
+    }));
+    assert_eq(r.get(), [7, 2]);
+    assert_eq(saved, [1, 2]);
+    let count = ref(0);
+    Ref.set_at(
+        {
+            count.set(count.get() + 1);
+            r
+        },
+        {
+            count.set(count.get() + 2);
+            0
+        },
+        {
+            assert_eq(count.get(), 3);
+            count.set(count.get() + 4);
+            r.set([8, 9]);
+            7
+        }
+    );
+    assert_eq(count.get(), 7);
+    assert_eq(r.get(), [7, 9]);
+    let left = spawn { writes(r, 0) };
+    let right = spawn { writes(r, 1) };
+    for i in 0..1000 {
+        let view = r.get();
+        let first = view[0];
+        assert_eq(view[0], first);
+    };
+    left.join();
+    right.join();
+    assert_eq(r.get(), [999, 999]);
+    println("Ref.set_at ok");
+}

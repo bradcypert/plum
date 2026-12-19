@@ -498,6 +498,7 @@ Every declaration, linked to the page that documents it.
 
 - [`let Ref.get (self: Ref[T]): T`](prelude.Ref.md#Ref.get)
 - [`let Ref.set (self: Ref[T]) (value: T): Unit`](prelude.Ref.md#Ref.set)
+- [`let Ref.set_at (self: Ref[Array[T]]) (i: Int) (value: T): Unit`](prelude.Ref.md#Ref.set_at)
 
 ### [prelude.Result](prelude.Result.md)
 

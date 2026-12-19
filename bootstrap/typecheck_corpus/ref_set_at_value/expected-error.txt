@@ -1,0 +1,2 @@
+error: `Ref.set_at` expects `Int` for argument 3, but this argument is `Bool`
+main.plum:1:45

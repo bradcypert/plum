@@ -1,0 +1,1 @@
+let main (): Unit = Ref.set_at(ref([1]), 0)

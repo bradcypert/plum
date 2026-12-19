@@ -4,10 +4,14 @@ handle Token { on_drop: on_ref_drop }
 
 let slot: Ref[Option[Token]] = ref(None)
 
-extern "C" let is_empty_slot (): Bool = match slot.get() {
+let bank: Ref[Array[Option[Token]]] = ref([None])
+
+let empty (value: Option[Token]): Bool = match value {
     None => true,
     Some(_) => false,
 }
+
+extern "C" let is_empty_slot (): Bool = empty(slot.get()) && empty(bank.get()[0])
 
 let install (): Unit = slot.set(Some(unsafe { Token.from_raw(42) }))
 
@@ -18,6 +22,13 @@ let main (): Unit = {
         assert_eq(unsafe { ref_drops() }, i);
         slot.set(None);
         assert_eq(unsafe { ref_drops() }, i + 1);
+    };
+    for i in 0..100 {
+        bank.set_at(0, Some(unsafe { Token.from_raw(42) }));
+        bank.set_at(0, bank.get()[0]);
+        assert_eq(unsafe { ref_drops() }, 100 + i);
+        bank.set_at(0, None);
+        assert_eq(unsafe { ref_drops() }, 101 + i);
     };
     println("reentrant cleanup ok");
 }

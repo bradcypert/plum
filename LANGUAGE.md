@@ -717,6 +717,20 @@ valid afterward. Nested references keep their identity. Two tasks calling
 lose an increment. To serialize a compound update, send requests to one
 task that owns the state.
 
+For a `Ref[Array[T]]`, `bank.set_at(i, value)` updates one element in a
+single synchronized operation. The receiver, index and replacement run
+once, left to right, before the operation selects the current array.
+An invalid index raises the usual array bounds error. A previously
+read array keeps its old contents.
+
+```plum fragment
+let bank = ref([1, 2]);
+let saved = bank.get();
+Ref.set_at(bank, 0, 9);
+assert_eq(saved, [1, 2]);
+assert_eq(bank.get(), [9, 2]);
+```
+
 `tx.send(value)` returns `Ok(())` when queued, or `Err(value)` when every
 receiver has been dropped. The error returns ownership of the unsent value.
 `rx.recv()` returns `Some(value)` or, once all senders have been dropped and

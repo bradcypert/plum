@@ -3710,6 +3710,10 @@ let infer_call_shapes
                                     method_name,
                                     args
                                 )
+                            } else if ns == "Ref" && method_name == "set_at" {
+                                require_call_arity("Ref.set_at", 3, args.len());
+                                let br = infer_expr(p2, state, env, acc, args[0].value);
+                                infer_array_set(p2, env, args[0], br, args[1], args[2], true)
                             } else if builtin_ns_method(ns, method_name) && args.len() >= 1 {
                                 infer_method_call_expected(
                                     p2,
@@ -5223,6 +5227,13 @@ pub let builtin_methods (): Array[BuiltinMethod] = [
         recv_ty: "Ref[T]"
     },
     BuiltinMethod {
+        recv: "Ref",
+        name: "set_at",
+        detail: "set_at(i: Int) (value: T): Unit",
+        doc: "Atomically replaces one element of the current array. Evaluates the cell, index and value once in order before accessing the array. Preserves saved snapshots. An out-of-range index is a runtime error.",
+        recv_ty: "Ref[Array[T]]"
+    },
+    BuiltinMethod {
         recv: "Sender",
         name: "send",
         detail: "send(value: T): Result[Unit, T]",
@@ -5576,7 +5587,8 @@ let infer_method_call_expected
         } else if method_name == "push" && args.len() == 1 {
             infer_array_push(p2, state, env, acc, receiver, args[0], expected)
         } else if method_name == "set" && args.len() == 2 {
-            infer_array_set(p2, state, env, acc, receiver, args[0], args[1])
+            let br = infer_expr(p2, state, env, acc, receiver.value);
+            infer_array_set(p2, env, receiver, br, args[0], args[1], false)
         } else if method_name == "get" && Array.is_empty(args) {
             // `r.get()` on a `Ref[T]` yields `T`. The receiver is unified
             // against `Ref[fresh]` rather than inspected, so it works even
@@ -5618,6 +5630,22 @@ let infer_method_call_expected
             let br = infer_expr(p2, state, env, acc, receiver.value);
             let base_ty = subst_apply(br.subst, br.ty);
             match base_ty {
+                ITRef(_) => if method_name == "set_at" {
+                    require_call_arity(".set_at", 2, args.len());
+                    infer_array_set(p2, env, receiver, br, args[0], args[1], true)
+                } else {
+                    infer_namespaced_method_expected(
+                        p2,
+                        br.state,
+                        env,
+                        br.subst,
+                        base_ty,
+                        receiver,
+                        method_name,
+                        args,
+                        expected
+                    )
+                },
                 ITRawPtr(k) => infer_raw_pointer_method(p2, env, br, k, method_name, args),
                 ITStruct(struct_name, gen_args) => match find_struct(p2.ctx, struct_name) {
                     Some(info) => match infer_struct_field(p2, br, info, gen_args, method_name) {
@@ -5779,31 +5807,28 @@ let infer_array_push
 
 let infer_array_set
     (p2: Program2)
-    (state: FreshState)
     (env: TyEnv)
-    (acc: Subst)
     (receiver: parser.CallArgument)
+    (br: InferResult)
     (index: parser.CallArgument)
-    (value: parser.CallArgument): InferResult
+    (value: parser.CallArgument)
+    (through_ref: Bool): InferResult
 = {
-    let br = infer_expr(p2, state, env, acc, receiver.value);
+    let name = if through_ref { "set_at" } else { "set" };
+    let callee = if through_ref { "Ref.set_at" } else { "Array.set" };
     let elem_fresh = fresh(br.state);
-    let s1 = check_builtin_argument(
-        "Array.set",
-        0,
-        receiver,
-        br,
-        ITStruct("Array", [elem_fresh.ty])
-    );
+    let arr = ITStruct("Array", [elem_fresh.ty]);
+    let want = if through_ref { ITRef(arr) } else { arr };
+    let s1 = check_builtin_argument(callee, 0, receiver, br, want);
     let ir = infer_expr(p2, elem_fresh.state, env, s1, index.value);
-    let s2 = check_builtin_argument("Array.set", 1, index, ir, ITInt);
+    let s2 = check_builtin_argument(callee, 1, index, ir, ITInt);
     let vr = infer_expected_value(p2, ir.state, env, s2, value.value, elem_fresh.ty, true);
-    let s3 = check_builtin_argument("Array.set", 2, value, vr, elem_fresh.ty);
+    let s3 = check_builtin_argument(callee, 2, value, vr, elem_fresh.ty);
     ir_leaf(
-        ITStruct("Array", [subst_apply(s3, elem_fresh.ty)]),
+        if through_ref { ITUnit } else { subst_apply(s3, arr) },
         s3,
         vr.state,
-        TMethodCall("set", br.texpr, [ir.texpr, vr.texpr])
+        TMethodCall(name, br.texpr, [ir.texpr, vr.texpr])
     )
 }
 
