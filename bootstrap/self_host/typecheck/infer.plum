@@ -5084,13 +5084,9 @@ pub struct BuiltinMethod {
     arity: Int
 }
 
-// Whether `Ns.name(x, ..)` is accepted as `x.name(..)`. Task.join uses
-// the method spelling only.
+// Whether `Ns.name(x, ..)` is accepted as `x.name(..)`.
 pub let builtin_ns_method (ns: String) (name: String): Bool =
-    ns != "Task"
-        && Option.is_some(
-            builtin_method_arity(builtin_methods(), canonical_primitive_name(ns), name, 0)
-        )
+    Option.is_some(builtin_method_arity(BUILTIN_METHODS, canonical_primitive_name(ns), name, 0))
 
 let builtin_method_arity
     (ms: Array[BuiltinMethod])
@@ -5102,15 +5098,20 @@ let builtin_method_arity
     else if ms[i].recv == ns && ms[i].name == name { Some(ms[i].arity) }
     else { builtin_method_arity(ms, ns, name, i + 1) }
 
-let require_builtin_method_arity (ns: String) (name: String) (args: parser.Arguments): Unit =
-    match builtin_method_arity(builtin_methods(), canonical_primitive_name(ns), name, 0) {
+let require_builtin_method_arity (ns: String) (name: String) (args: parser.Arguments): Unit = {
+    // Task.join is a dot-only primitive. The inventory also defines the
+    // associated functions exposed in the generated standard library docs.
+    let arity = if ns == "Task" && name == "join" { Some(0) }
+    else { builtin_method_arity(BUILTIN_METHODS, canonical_primitive_name(ns), name, 0) };
+    match arity {
         Some(arity) => require_call_arity("${ns}.${name}", arity + 1, args),
         None => (),
     }
+}
 
-pub let builtin_methods (): Array[BuiltinMethod] = BUILTIN_METHODS
+let BUILTIN_METHODS: Array[BuiltinMethod] = builtin_methods()
 
-let BUILTIN_METHODS: Array[BuiltinMethod] = [
+pub let builtin_methods (): Array[BuiltinMethod] = [
     BuiltinMethod {
         recv: "",
         name: "hash",
@@ -5333,14 +5334,6 @@ let BUILTIN_METHODS: Array[BuiltinMethod] = [
         detail: "recv(): Option[T]",
         doc: "Returns Some(value), blocking until a value arrives or every sender is dropped. Queued values are delivered before None; subsequent receives also return None.",
         recv_ty: "Receiver[T]",
-        arity: 0
-    },
-    BuiltinMethod {
-        recv: "Task",
-        name: "join",
-        detail: "join(): T",
-        doc: "Waits for the task to finish and returns its value.",
-        recv_ty: "Task[T]",
         arity: 0
     },
     BuiltinMethod {
