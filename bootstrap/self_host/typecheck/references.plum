@@ -3,6 +3,7 @@
 use parser;
 use lexer;
 use treefs;
+use diagnostic;
 
 pub struct Reference {
     pub path: String,
@@ -57,10 +58,9 @@ pub let add_reference
         }))
     } else { () }
 
-// Embedded compiler sources have offsets but no navigable editor file.
 let reference_source_path (path: String): Bool =
     (REFERENCE_PATH.get() == "" || REFERENCE_PATH.get() == path)
-        && path != "" && path != "<prelude>" && path != "<stdlib-modules>" && path != "<builtins>"
+        && diagnostic.navigable_source_path(path)
 
 let note_local_reference (path: String) (name: String) (off: Int) (binding: Int): Unit =
     if REFERENCES_ON.get() && binding >= 0 {
@@ -163,7 +163,7 @@ let note_expression_reference
             if symbol != "" { add_reference(path, off, name, symbol, false) }
         },
         EField(_, _, _) => note_value_reference(path, source, typed),
-        ECall(callee, _) => match callee {
+        ECall(callee, _, _) => match callee {
             EIdent(name, _) => if Option.is_none(tyenv_lookup(env, name)) {
                 note_value_reference(path, callee, typed)
             },
@@ -326,7 +326,7 @@ let note_type_qualifier
 = {
     let base = match source {
         EField(base, _, _) => Some(base),
-        ECall(EField(base, _, _), _) => Some(base),
+        ECall(EField(base, _, _), _, _) => Some(base),
         _ => None,
     };
     match base {

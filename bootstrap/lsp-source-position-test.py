@@ -19,6 +19,13 @@ Client = snapshot.Client
 uri = snapshot.uri
 
 
+def diagnostic_position(source, offset):
+    prefix = source[:offset]
+    line = prefix.count("\n")
+    col = len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
+    return {"line": line, "character": col}
+
+
 def check(compiler):
     with tempfile.TemporaryDirectory(prefix="plum-source-positions-") as directory:
         root = Path(directory)
@@ -191,20 +198,20 @@ def check_argument_diagnostics(compiler):
     with tempfile.TemporaryDirectory(prefix="plum-argument-diagnostics-") as directory:
         root = Path(directory)
         project, scratch = root / "project", root / "scratch"
-        library = project / "library"
+        library = root / "dependency" / "library"
+        project.mkdir()
         library.mkdir(parents=True)
         scratch.mkdir()
         path, declaration = project / "main.plum", library / "main.plum"
         library_source = 'pub let same[T] (first: T) (second: T): T = first\r\n'
         clean = "let main (): Unit = ()\n"
+        (project / "plum.pkg").write_text(
+            'Package { name: "app", deps: [Dep { name: "library", path: "../dependency" }] }'
+        )
+        (library.parent / "plum.pkg").write_text('Package { name: "library" }')
         declaration.write_bytes(library_source.encode())
         path.write_text(clean)
         client = Client(compiler, scratch)
-
-        def position(source, offset):
-            prefix = source[:offset]
-            return {"line": prefix.count("\n"),
-                    "character": len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}
 
         cases = (
             ('let repeat (n: Int): Int = n\r\n'
@@ -215,6 +222,9 @@ def check_argument_diagnostics(compiler):
             ('let repeat (n: Int) (count: Int): Int = n\n'
              'let demo (): (Int) -> Int = repeat("three")\n',
              '"three"', "n: Int", path, 1, "Int", "String"),
+            ('let repeat (n: Int) (count: Int): Int = n\n'
+             'let demo (): Int = repeat(1)("three")\n',
+             '"three"', "count: Int", path, 1, "Int", "String"),
             ('let repeat (n: Int): Int = n\nlet demo (): Int = "three" |> repeat(_)\n',
              '"three"', "n: Int", path, 1, "Int", "String"),
             ('let demo (f: (Int) -> Int): Int = f("three")\n',
@@ -224,11 +234,20 @@ def check_argument_diagnostics(compiler):
             ('struct Box { value: Int }\nlet Box.plus (b: Box) (n: Int): Int = b.value + n\n'
              'let demo (box: Box): Int = box.plus("three")\n',
              '"three"', "n: Int", path, 2, "Int", "String"),
+            ('struct Box { value: Int }\nlet Box.plus (b: Int) (n: Int): Int = b + n\n'
+             'let demo (): Int = (Box { value: 42 }).plus(1)\n',
+             '(Box { value: 42 })', "b: Int", path, 1, "Int", "Box"),
             ('extern "C" { fn native(value: Int) -> Int; }\n'
              'let demo (): Int = unsafe { native("three") }\n',
              '"three"', "value: Int", path, 1, "Int", "String"),
             ('let demo (): String = "abc".replace("a", 42)\n',
              '42', None, None, 3, "String", "Int"),
+            ('let demo (r: Ref[Int]): Unit = r.set("three")\n',
+             '"three"', None, None, 2, "Int", "String"),
+            ('let demo (): Int = Array.fold([1], "bad", |a, b| a + b)\n',
+             '"bad"', None, None, 2, "Int", "String"),
+            ('let take (values: Array[U8]): Int = 0\nlet demo (): Int = take(["bad"])\n',
+             '["bad"]', "values: Array[U8]", path, 1, "Array[U8]", "Array[String]"),
         )
         try:
             client.request("initialize", {"capabilities": {
@@ -245,7 +264,8 @@ def check_argument_diagnostics(compiler):
                 [editor] = report["diagnostics"]
                 assert editor["code"] == "ARGUMENT_TYPE_MISMATCH", editor
                 assert editor["data"] == {"argument": index, "expected": expected, "actual": actual}, editor
-                assert editor["range"] == {"start": position(source, start), "end": position(source, end)}, editor
+                assert editor["range"] == {"start": diagnostic_position(source, start),
+                                           "end": diagnostic_position(source, end)}, editor
                 assert path.read_text() == clean
 
                 path.write_bytes(source.encode())
@@ -269,8 +289,8 @@ def check_argument_diagnostics(compiler):
                     assert editor["relatedInformation"] == [{
                         "message": "Parameter declared here",
                         "location": {"uri": uri(target), "range": {
-                            "start": position(defining_source, param_start),
-                            "end": position(defining_source, param_end),
+                            "start": diagnostic_position(defining_source, param_start),
+                            "end": diagnostic_position(defining_source, param_end),
                         }},
                     }], editor
 
@@ -322,25 +342,21 @@ def check_type_diagnostics(compiler):
             for source, code, data, message, expression in cases:
                 start = source.index(expression)
                 end = start + len(expression)
-                def position(offset):
-                    prefix = source[:offset]
-                    line = prefix.count("\n")
-                    col = len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
-                    return {"line": line, "character": col}
-
                 client.notify("didChange", path, source)
                 client.request("textDocument/formatting")
                 report = client.notifications[-1]["params"]
                 assert report["uri"] == uri(path), report
                 [editor] = report["diagnostics"]
                 assert (editor.get("code"), editor.get("data"), editor["message"]) == (code, data, message), editor
-                assert editor["range"] == {"start": position(start), "end": position(end)}, editor
+                assert editor["range"] == {"start": diagnostic_position(source, start),
+                                           "end": diagnostic_position(source, end)}, editor
                 assert path.read_text() == clean
                 if code == "RETURN_TYPE_MISMATCH":
                     declared = source.index("Int")
                     assert editor["relatedInformation"] == [{
                         "location": {"uri": uri(path), "range": {
-                            "start": position(declared), "end": position(declared + len("Int")),
+                            "start": diagnostic_position(source, declared),
+                            "end": diagnostic_position(source, declared + len("Int")),
                         }},
                         "message": "Return type declared here",
                     }], editor
@@ -617,9 +633,6 @@ def check_syntax_diagnostics(compiler):
             for source, token, code, message in cases:
                 start = source.index(token) if token else len(source)
                 end = start + len(token)
-                prefix = source[:start]
-                line = prefix.count("\n")
-                col = len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2
                 client.notify("didChange", path, source)
                 client.request("textDocument/formatting")
                 published = client.notifications[-1]["params"]
@@ -627,8 +640,8 @@ def check_syntax_diagnostics(compiler):
                 [diagnostic] = published["diagnostics"]
                 assert diagnostic.get("code") == code and message in diagnostic["message"], diagnostic
                 assert diagnostic["range"] == {
-                    "start": {"line": line, "character": col},
-                    "end": {"line": line, "character": col + len(token)},
+                    "start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end),
                 }, diagnostic
                 assert path.read_bytes() == clean.encode()
 

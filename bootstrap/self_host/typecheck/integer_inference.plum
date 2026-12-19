@@ -19,7 +19,18 @@ let infer_expected
     (env: TyEnv)
     (acc: Subst)
     (e: parser.PExpr)
-    (expected0: ITy): InferResult
+    (expected: ITy): InferResult
+=
+    infer_expected_value(p2, state, env, acc, e, expected, false)
+
+let infer_expected_value
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (e: parser.PExpr)
+    (expected0: ITy)
+    (report_at_call: Bool): InferResult
 = {
     let expected = subst_apply(acc, expected0);
     if !has_fixed_ty(expected) { infer_expr(p2, state, env, acc, e) }
@@ -52,7 +63,15 @@ let infer_expected
             EUnsafe(block) => {
                 let was = UNSAFE.get();
                 UNSAFE.set(true);
-                let r = infer_expected_block(p2, state, env, acc, block, expected);
+                let r = infer_expected_block_value(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    block,
+                    expected,
+                    report_at_call
+                );
                 UNSAFE.set(was);
                 r
             },
@@ -68,7 +87,15 @@ let infer_expected
                 && Option.is_some(integer_kind(expected)) {
                     infer_binary_expected(p2, state, env, acc, op, lhs, rhs, Some(expected))
                 } else { infer_expr(p2, state, env, acc, e) },
-            EBlock(block) => infer_expected_block(p2, state, env, acc, block, expected),
+            EBlock(block) => infer_expected_block_value(
+                p2,
+                state,
+                env,
+                acc,
+                block,
+                expected,
+                report_at_call
+            ),
             EIf(cond, yes, no) => infer_if_expected(
                 p2,
                 state,
@@ -92,33 +119,42 @@ let infer_expected
             ),
             EArray(elems) => match expected {
                 ITStruct("Array", args) => {
+                    let check_at_call = report_at_call && !Array.is_empty(elems);
+                    let elements = if check_at_call { ContextualElements(elems) } else {
+                        LiteralElements(elems)
+                    };
                     let r = infer_call_args(
                         p2,
                         state,
                         env,
                         acc,
-                        LiteralElements(elems),
+                        elements,
                         Array.map(elems, |elem| args[0]),
                         0,
                         []
                     );
-                    ir_leaf(expected, r.subst, r.state, TArrayLit(r.texprs))
+                    if check_at_call {
+                        let actual = unify_all_same(Array.map(r.texprs, |item| item.ty), r.subst);
+                        ir_leaf(
+                            ITStruct("Array", [actual.ty]),
+                            actual.subst,
+                            r.state,
+                            TArrayLit(r.texprs)
+                        )
+                    } else { ir_leaf(expected, r.subst, r.state, TArrayLit(r.texprs)) }
                 },
                 _ => infer_expr(p2, state, env, acc, e),
             },
             ETuple(elems) => match expected {
                 ITTuple(tys) => if tys.len() == elems.len() {
-                    let r = infer_call_args(
-                        p2,
-                        state,
-                        env,
-                        acc,
-                        LiteralElements(elems),
-                        tys,
-                        0,
-                        []
-                    );
-                    ir_leaf(expected, r.subst, r.state, TTupleLit(r.texprs))
+                    let elements = if report_at_call { ContextualElements(elems) } else {
+                        LiteralElements(elems)
+                    };
+                    let r = infer_call_args(p2, state, env, acc, elements, tys, 0, []);
+                    let actual = if report_at_call { ITTuple(Array.map(r.texprs, |item| item.ty)) } else {
+                        expected
+                    };
+                    ir_leaf(actual, r.subst, r.state, TTupleLit(r.texprs))
                 } else { infer_expr(p2, state, env, acc, e) },
                 _ => infer_expr(p2, state, env, acc, e),
             },
@@ -127,9 +163,18 @@ let infer_expected
                     infer_closure(p2, state, env, acc, params, body, scope, ptys, Some(ret)),
                 _ => infer_expr(p2, state, env, acc, e),
             },
-            ECall(callee, args) => {
+            ECall(callee, args, receiver) => {
                 let path = err_path(());
-                let r = infer_call_expected(p2, state, env, acc, callee, args, Some(expected));
+                let r = infer_call_expected(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    callee,
+                    args,
+                    receiver,
+                    Some(expected)
+                );
                 if REFERENCES_ON.get() {
                     note_expression_reference(p2, path, env, e, r.texpr);
                 };
@@ -157,12 +202,23 @@ let infer_expected_block
     (acc: Subst)
     (block: parser.PBlock)
     (expected: ITy): InferResult
+=
+    infer_expected_block_value(p2, state, env, acc, block, expected, false)
+
+let infer_expected_block_value
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (block: parser.PBlock)
+    (expected: ITy)
+    (report_at_call: Bool): InferResult
 = {
     let r = infer_stmts(p2, state, env, acc, block, 0, []);
     match block.tail {
         Some(t) => {
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
-            let tr = infer_expected(p2, r.state, r.env, r.subst, t, expected);
+            let tr = infer_expected_value(p2, r.state, r.env, r.subst, t, expected, report_at_call);
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
                 tail: Some(tr.texpr),

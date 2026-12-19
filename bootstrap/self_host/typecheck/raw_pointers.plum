@@ -46,7 +46,7 @@ let infer_raw_pointer_constructor
     let pointee = resolve_raw_pointee(p2.ctx, p2.current, p2.generics, targs[0]);
     let want = ITInteger(IntegerU64);
     let address = infer_expected(p2, state, env, acc, args[0].value, want);
-    let s = constrain_operand(address.subst, address.ty, want, "RawPtr.from_address: ");
+    let s = check_builtin_argument("RawPtr.from_address", 0, args[0], address, want);
     ir_leaf(
         raw_pointer_type(pointee),
         s,
@@ -101,7 +101,7 @@ let infer_raw_pointer_method
         require_call_arity(full, 1, args.len());
         require_raw_pointer_unsafe(full);
         let value = infer_expected(p2, base.state, env, base.subst, args[0].value, ITInt);
-        let s = constrain_operand(value.subst, value.ty, ITInt, "${full}: ");
+        let s = check_builtin_argument(full, 1, args[0], value, ITInt);
         ir_leaf(
             ITRawPtr(pointee),
             s,
@@ -114,7 +114,7 @@ let infer_raw_pointer_method
         let kind = raw_scalar_access_kind(pointee, full);
         let want = if kind == IntegerI64 { ITInt } else { ITInteger(kind) };
         let value = infer_expected(p2, base.state, env, base.subst, args[0].value, want);
-        let s = constrain_operand(value.subst, value.ty, want, "${full}: ");
+        let s = check_builtin_argument(full, 1, args[0], value, want);
         ir_leaf(
             ITUnit,
             s,

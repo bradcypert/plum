@@ -4,6 +4,7 @@ use parser;
 enum ParameterSource {
     PlumParameters(String, Array[parser.ParamNode]),
     ExternParameters(String, Array[parser.ExternParamNode]),
+    RemainingParameters(ParameterSource, Int),
 }
 
 struct ParameterDeclaration {
@@ -48,14 +49,14 @@ let parameter_declaration
                 span: param.span
             })
         },
+        Some(RemainingParameters(original, supplied)) =>
+            parameter_declaration(Some(original), supplied + index),
         _ => None,
     }
 
 let parameter_note (declaration: Option[ParameterDeclaration]): Array[diagnostic.RelatedLocation] =
     match declaration {
-        // Embedded declarations have no source file for an editor to open.
-        Some(param) if param.path != ""
-            && !(param.path.starts_with("<") && param.path.ends_with(">")) =>
+        Some(param) if diagnostic.navigable_source_path(param.path) =>
             match param.span {
                 Some(span) => [
                     diagnostic.RelatedLocation {

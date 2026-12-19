@@ -104,7 +104,8 @@ pub enum PExpr {
     EPipe(CallArgument, PExpr),
     // The offset points at the member name after the dot.
     EField(PExpr, String, Int),
-    ECall(PExpr, Array[CallArgument]),
+    // The optional span covers the receiver in dot syntax.
+    ECall(PExpr, Array[CallArgument], Option[ExprSpan]),
     EGenericInst(PExpr, Array[Ty]),
     EIndex(PExpr, PExpr),
     EBlock(PBlock),
@@ -1161,7 +1162,11 @@ let contract_check_call (callee: String) (base_msg: String) (clause: ContractCla
         Some(m) => base_msg.concat(": ").concat(m),
         None => base_msg
     };
-    ECall(EIdent(callee, 0 - 1), [unlocated_argument(clause.cond), unlocated_argument(EStr(msg))])
+    ECall(
+        EIdent(callee, 0 - 1),
+        [unlocated_argument(clause.cond), unlocated_argument(EStr(msg))],
+        None
+    )
 }
 
 // --- Params ---
@@ -1888,9 +1893,10 @@ let note_offsets (s: Int) (e: Int): Unit =
 
 let note_span (pos: Int) (next_pos: Int): Unit =
     if SPANS_ON.get() {
-        let s = offset_at(pos);
-        let e = end_offset_at(next_pos - 1);
-        if s >= 0 && e > s { push_span(ExprSpan { start: s, end: e }) } else { () }
+        match source_span(pos, next_pos) {
+            Some(span) => push_span(span),
+            None => (),
+        }
     } else { () }
 
 // A level of the chain that combined nothing returns its operand
@@ -2027,10 +2033,10 @@ let parse_pipe_rest
 // -- `f(a, b, x)` -- unless a `_` placeholder claims the position.
 pub let desugar_pipe (lhs: CallArgument) (rhs: PExpr): PExpr =
     match rhs {
-        ECall(callee, args) => ECall(callee, splice_pipe_args(args, lhs)),
+        ECall(callee, args, receiver) => ECall(callee, splice_pipe_args(args, lhs), receiver),
         // No argument list to search for a placeholder in, so this is
         // always just `rhs(lhs)`.
-        other => ECall(other, [lhs]),
+        other => ECall(other, [lhs], None),
     }
 
 // The exact shape a bare `_` argument ALREADY parses to -- the identity
@@ -2259,7 +2265,7 @@ let parse_unary (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): ExprResult =
 
 let parse_postfix (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): ExprResult = {
     let base = parse_primary(tokens, pos, ns);
-    spanned(pos, parse_postfix_from(tokens, base.next_pos, base.value, ns))
+    spanned(pos, parse_postfix_from(tokens, pos, base.next_pos, base.value, ns))
 }
 
 // --- Compile-time builtins: `@name(...)` ---
@@ -2351,12 +2357,19 @@ let parsed_field (base: PExpr) (name: String) (pos: Int): PExpr = {
     EField(base, name, offset_at(pos))
 }
 
-let parse_postfix_from (tokens: Array[lexer.Token]) (pos: Int) (expr: PExpr) (ns: Bool): ExprResult =
+let parse_postfix_from
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (pos: Int)
+    (expr: PExpr)
+    (ns: Bool): ExprResult
+=
     match tokens[pos] {
         TokDot => {
             let name_tok = expect_ident(tokens, pos + 1);
             parse_postfix_from(
                 tokens,
+                start,
                 name_tok.next_pos,
                 parsed_field(expr, name_tok.name, pos + 1),
                 ns
@@ -2364,16 +2377,33 @@ let parse_postfix_from (tokens: Array[lexer.Token]) (pos: Int) (expr: PExpr) (ns
         },
         TokLParen => {
             let args_r = parse_arguments(tokens, pos);
-            parse_postfix_from(tokens, args_r.next_pos, ECall(expr, args_r.value), ns)
+            let receiver = match expr {
+                EField(_, _, member) if pos - 2 > start && member == offset_at(pos - 1) =>
+                    source_span(start, pos - 2),
+                _ => None,
+            };
+            parse_postfix_from(
+                tokens,
+                start,
+                args_r.next_pos,
+                ECall(expr, args_r.value, receiver),
+                ns
+            )
         },
         TokLBracket => {
             if next_bracket_is_generic(tokens, pos + 1) {
                 let args_r = parse_generic_args(tokens, pos);
-                parse_postfix_from(tokens, args_r.next_pos, EGenericInst(expr, args_r.value), ns)
+                parse_postfix_from(
+                    tokens,
+                    start,
+                    args_r.next_pos,
+                    EGenericInst(expr, args_r.value),
+                    ns
+                )
             } else {
                 let index_r = parse_expr(tokens, pos + 1);
                 let close_pos = expect(tokens, index_r.next_pos, TokRBracket, "']'");
-                parse_postfix_from(tokens, close_pos, EIndex(expr, index_r.value), ns)
+                parse_postfix_from(tokens, start, close_pos, EIndex(expr, index_r.value), ns)
             }
         },
         _ => ExprResult { value: expr, next_pos: pos },
@@ -2422,7 +2452,7 @@ let parse_argument_list_acc
 // parser.rs::parse_argument`'s own doc comment for the full "why."
 let parse_argument (tokens: Array[lexer.Token]) (pos: Int): ExprResult =
     if check(tokens, pos, TokUnderscore) {
-        let chain_r = parse_postfix_from(tokens, pos + 1, EIdent("_", 0 - 1), false);
+        let chain_r = parse_postfix_from(tokens, pos, pos + 1, EIdent("_", 0 - 1), false);
         let synthetic = ExprSpan { start: 0 - 1, end: 0 - 1 };
         ExprResult {
             value: EClosure([ParamIdent("_", 0 - 1)], chain_r.value, synthetic),
@@ -2522,10 +2552,14 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
                 EStr("")
             }
         };
-        let stringified = ECall(EField(inner, "to_string", 0 - 1), []);
+        let stringified = ECall(EField(inner, "to_string", 0 - 1), [], None);
         let acc2 = match acc {
             None => stringified,
-            Some(prev) => ECall(EField(prev, "concat", 0 - 1), [unlocated_argument(stringified)])
+            Some(prev) => ECall(
+                EField(prev, "concat", 0 - 1),
+                [unlocated_argument(stringified)],
+                None
+            )
         };
         let lit = match parts[i + 1] {
             PieceLiteral(s) => s,
@@ -2535,7 +2569,7 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
             }
         };
         let acc3 = if lit == "" { acc2 } else {
-            ECall(EField(acc2, "concat", 0 - 1), [unlocated_argument(EStr(lit))])
+            ECall(EField(acc2, "concat", 0 - 1), [unlocated_argument(EStr(lit))], None)
         };
         desugar_interp_str_acc(parts, i + 2, Some(acc3))
     }
@@ -3272,7 +3306,7 @@ let render_expr (e: PExpr): String = match e {
     EBinary(op, lhs, rhs) => sexpr([op_symbol(op), render_expr(lhs), render_expr(rhs)]),
     EPipe(lhs, rhs) => sexpr(["|>", render_expr(lhs.value), render_expr(rhs)]),
     EField(base, name, _) => "(field ${render_expr(base)} ${name})",
-    ECall(callee, args) => sexpr(
+    ECall(callee, args, _) => sexpr(
         Array.concat(["call", render_expr(callee)], Array.map(args, |arg| render_expr(arg.value)))
     ),
     EGenericInst(callee, args) => sexpr(
