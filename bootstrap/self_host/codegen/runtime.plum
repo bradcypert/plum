@@ -204,6 +204,8 @@ pub let cg_runtime (heap: Bool): String = cg_lines([
     "; backend emits its own pthread calls as IR; this backend reaches",
     "; the same primitives through a shim, exactly as it does for",
     "; directories and processes.",
+    "declare void @plum_ref_lock(ptr)",
+    "declare void @plum_ref_unlock(ptr)",
     "declare i64 @thread_spawn(ptr, ptr, ptr)",
     "declare ptr @thread_join(i64)",
     "declare void @thread_fail(i64) noreturn",
