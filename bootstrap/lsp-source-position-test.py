@@ -327,7 +327,9 @@ def check_call_arity_diagnostics(compiler):
         double = "let double (n: Int): Int = n * 2\r\n"
         add = "let add (first: Int) (second: Int): Int = first + second\r\n"
         clean = (add + "let unit (): Int = 1\r\n"
-                 "let partial (): (Int) -> Int = add(unit())\r\n")
+                 "let partial (): (Int) -> Int = add(unit())\r\n"
+                 "let lookup (m: Map[Int, Int]): (Int) -> Option[Int] = m.get()\r\n"
+                 "let join_with (xs: Array[String]): (String) -> String = xs.join()\r\n")
         path.write_bytes(clean.encode())
         cases = (
             (double + 'let demo (): Int = { let label = "😀"; double(1, 2 + 3) }\r\n',
@@ -346,7 +348,12 @@ def check_call_arity_diagnostics(compiler):
             ('let demo (): Int = "abc".hash(42)\n', "42", 0, 1, None),
             ('let demo (): String = "a".concat()\n', ")", 2, 1, None),
             ('let demo (): String = String.concat()\n', ")", 2, 0, None),
+            ('let demo (): CStr = String.as_cstr("a", 42)\n', "42", 1, 2, None),
             ("let demo (r: Ref[Int]): Int = r.get(9)\n", "9", 1, 2, None),
+            ("let demo (r: Ref[Int]): Unit = r.set(1, 2)\n", "2", 1, 2, None),
+            ("let demo (r: Ref[Int]): Unit = Ref.set(r, 1, 2)\n", "2", 2, 3, None),
+            ("let demo (xs: Array[Int]): Array[Int] = xs.set(0)\n", ")", 2, 1, None),
+            ("let demo (t: Task[Int]): Int = t.join(9)\n", "9", 1, 2, None),
             ("let demo () = channel[Int](42)\n", "42", 0, 1, None),
         )
         client = Client(compiler, scratch)

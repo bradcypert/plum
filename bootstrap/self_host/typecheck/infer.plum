@@ -3715,6 +3715,7 @@ let infer_call_shapes
                                     args
                                 )
                             } else if builtin_ns_method(ns, method_name) && args.values.len() >= 1 {
+                                require_builtin_method_arity(ns, method_name, args);
                                 infer_method_call_expected(
                                     p2,
                                     state,
@@ -3812,11 +3813,13 @@ let infer_call_shapes
                                                         "no ${method_name} in ${ns}"
                                                     )
                                                 } else {
-                                                    require_builtin_method_arity(
-                                                        ns,
-                                                        method_name,
-                                                        args
-                                                    );
+                                                    if builtin_ns_method(ns, method_name) {
+                                                        require_builtin_method_arity(
+                                                            ns,
+                                                            method_name,
+                                                            args
+                                                        )
+                                                    };
                                                     infer_method_call_expected(
                                                         p2,
                                                         state,
@@ -4475,7 +4478,16 @@ let infer_namespaced_method_expected
                                 expected
                             )
                         } else {
-                            require_builtin_method_arity(ns, method_name, supplied);
+                            // A qualified user type can have the same short name
+                            // as a builtin without implementing its methods.
+                            let builtin_receiver = match base_ty {
+                                ITStruct(name, _) => name == ns,
+                                ITEnum(_, _) => false,
+                                _ => true,
+                            };
+                            if builtin_receiver {
+                                require_builtin_method_arity(ns, method_name, supplied)
+                            };
                             fail_tc(no_method_message(base_ty, method_name));
                             ir_unsupported(acc, state, "unsupported method call")
                         },
@@ -5061,10 +5073,13 @@ pub struct BuiltinMethod {
     arity: Int
 }
 
-// Whether `Ns.name` names one of the methods below -- which is what
-// makes `Ns.name(x, ..)` mean `x.name(..)`.
+// Whether `Ns.name(x, ..)` is accepted as `x.name(..)`. Task.join uses
+// the method spelling only.
 pub let builtin_ns_method (ns: String) (name: String): Bool =
-    Option.is_some(builtin_method_arity(builtin_methods(), canonical_primitive_name(ns), name, 0))
+    ns != "Task"
+        && Option.is_some(
+            builtin_method_arity(builtin_methods(), canonical_primitive_name(ns), name, 0)
+        )
 
 let builtin_method_arity
     (ms: Array[BuiltinMethod])
@@ -5305,6 +5320,14 @@ pub let builtin_methods (): Array[BuiltinMethod] = [
         detail: "recv(): Option[T]",
         doc: "Returns Some(value), blocking until a value arrives or every sender is dropped. Queued values are delivered before None; subsequent receives also return None.",
         recv_ty: "Receiver[T]",
+        arity: 0
+    },
+    BuiltinMethod {
+        recv: "Task",
+        name: "join",
+        detail: "join(): T",
+        doc: "Waits for the task to finish and returns its value.",
+        recv_ty: "Task[T]",
         arity: 0
     },
     BuiltinMethod {
@@ -5554,20 +5577,32 @@ let infer_method_call_expected
                 TChannelRecv(r.texpr)
             )
         } else if method_name == "join" && Array.is_empty(args.values) {
-            // `t.join()` -- wait for the task and take its value. Recognised
-            // by SHAPE, matching the real compiler's own precedent: a struct
-            // with an unrelated zero-argument field called `join` would
-            // collide, an accepted and documented narrowness there too.
             let r = infer_expr(p2, state, env, acc, receiver.value);
-            let ef = fresh(r.state);
-            let s1 = match unify(subst_apply(r.subst, r.ty), ITStruct("Task", [ef.ty])) {
-                Ok(x) => subst_compose(x, r.subst),
-                Err(e) => {
-                    fail_tc(".join() requires a Task: ".concat(e));
-                    r.subst
+            let bt = subst_apply(r.subst, r.ty);
+            match bt {
+                ITStruct("Array", _) => infer_namespaced_method_expected(
+                    p2,
+                    r.state,
+                    env,
+                    r.subst,
+                    bt,
+                    receiver,
+                    method_name,
+                    args,
+                    expected
+                ),
+                _ => {
+                    let ef = fresh(r.state);
+                    let s1 = match unify(bt, ITStruct("Task", [ef.ty])) {
+                        Ok(x) => subst_compose(x, r.subst),
+                        Err(e) => {
+                            fail_tc(".join() requires a Task: ".concat(e));
+                            r.subst
+                        },
+                    };
+                    ir_leaf(subst_apply(s1, ef.ty), s1, ef.state, TTaskJoin(r.texpr))
                 },
-            };
-            ir_leaf(subst_apply(s1, ef.ty), s1, ef.state, TTaskJoin(r.texpr))
+            }
         } else if method_name == "as_cstr" {
             require_call_arity(".as_cstr", 0, args);
             // Retain/transfer the String or Bytes cell as an owned CStr. Embedded
@@ -5658,49 +5693,51 @@ let infer_method_call_expected
             }
         } else if method_name == "push" && args.values.len() == 1 {
             infer_array_push(p2, state, env, acc, receiver, args.values[0], expected)
-        } else if method_name == "set" && args.values.len() == 2 {
-            infer_array_set(p2, state, env, acc, receiver, args.values[0], args.values[1])
+        } else if method_name == "set" && (args.values.len() == 1 || args.values.len() == 2) {
+            let r = infer_expr(p2, state, env, acc, receiver.value);
+            // Prefer the known receiver over arity when they disagree.
+            // For unresolved receivers, keep inferring from the call shape.
+            let array_set = match subst_apply(r.subst, r.ty) {
+                ITRef(_) => false,
+                ITStruct("Array", _) => true,
+                _ => args.values.len() == 2,
+            };
+            if array_set {
+                require_call_arity(".set", 2, args);
+                infer_array_set(p2, env, r, receiver, args.values[0], args.values[1])
+            } else {
+                require_call_arity(".set", 1, args);
+                infer_ref_set(p2, env, r, args.values[0])
+            }
         } else if method_name == "get" && Array.is_empty(args.values) {
             // `r.get()` on a `Ref[T]` yields `T`. The receiver is unified
             // against `Ref[fresh]` rather than inspected, so it works even
             // when the receiver's type is not yet resolved.
             let r = infer_expr(p2, state, env, acc, receiver.value);
+            let bt = subst_apply(r.subst, r.ty);
             let inner = fresh(r.state);
-            let s1 = match unify(subst_apply(r.subst, r.ty), ITRef(inner.ty)) {
-                Ok(s) => subst_compose(s, r.subst),
-                Err(e) => {
-                    fail_tc(".get() receiver: ".concat(e));
-                    r.subst
+            match unify(bt, ITRef(inner.ty)) {
+                Ok(s) => {
+                    let s1 = subst_compose(s, r.subst);
+                    ir_leaf(
+                        subst_apply(s1, inner.ty),
+                        s1,
+                        inner.state,
+                        TMethodCall("get", r.texpr, [])
+                    )
                 },
-            };
-            ir_leaf(subst_apply(s1, inner.ty), s1, inner.state, TMethodCall("get", r.texpr, []))
-        } else if method_name == "set" && args.values.len() == 1 {
-            // `r.set(v)` on a `Ref[T]`. Distinguished from `Array.set`
-            // above purely by ARITY -- the array form takes an index too.
-            let r = infer_expr(p2, state, env, acc, receiver.value);
-            let want = match subst_apply(r.subst, r.ty) {
-                ITRef(t) => t,
-                _ => ITUnit
-            };
-            let vr = infer_expected_value(
-                p2,
-                r.state,
-                env,
-                r.subst,
-                args.values[0].value,
-                want,
-                true
-            );
-            let s1 = match subst_apply(vr.subst, r.ty) {
-                ITRef(inner) => check_builtin_argument("Ref.set", 1, args.values[0], vr, inner),
-                receiver => constrain_operand(
-                    vr.subst,
+                Err(_) => infer_namespaced_method_expected(
+                    p2,
+                    inner.state,
+                    env,
+                    r.subst,
+                    bt,
                     receiver,
-                    ITRef(subst_apply(vr.subst, vr.ty)),
-                    ".set() receiver: "
+                    method_name,
+                    args,
+                    expected
                 ),
-            };
-            ir_leaf(ITUnit, s1, vr.state, TMethodCall("set", r.texpr, [vr.texpr]))
+            }
         } else {
             // Struct-field closure call — the record-of-closures dispatch
             // pattern (`reader.read(x)`, DESIGN.md's "interfaces via
@@ -5871,14 +5908,12 @@ let infer_array_push
 
 let infer_array_set
     (p2: Program2)
-    (state: FreshState)
     (env: TyEnv)
-    (acc: Subst)
+    (br: InferResult)
     (receiver: parser.CallArgument)
     (index: parser.CallArgument)
     (value: parser.CallArgument): InferResult
 = {
-    let br = infer_expr(p2, state, env, acc, receiver.value);
     let elem_fresh = fresh(br.state);
     let s1 = check_builtin_argument(
         "Array.set",
@@ -5897,6 +5932,29 @@ let infer_array_set
         vr.state,
         TMethodCall("set", br.texpr, [ir.texpr, vr.texpr])
     )
+}
+
+let infer_ref_set
+    (p2: Program2)
+    (env: TyEnv)
+    (r: InferResult)
+    (value: parser.CallArgument): InferResult
+= {
+    let want = match subst_apply(r.subst, r.ty) {
+        ITRef(t) => t,
+        _ => ITUnit,
+    };
+    let vr = infer_expected_value(p2, r.state, env, r.subst, value.value, want, true);
+    let s1 = match subst_apply(vr.subst, r.ty) {
+        ITRef(inner) => check_builtin_argument("Ref.set", 1, value, vr, inner),
+        receiver => constrain_operand(
+            vr.subst,
+            receiver,
+            ITRef(subst_apply(vr.subst, vr.ty)),
+            ".set() receiver: "
+        ),
+    };
+    ir_leaf(ITUnit, s1, vr.state, TMethodCall("set", r.texpr, [vr.texpr]))
 }
 
 let infer_block
