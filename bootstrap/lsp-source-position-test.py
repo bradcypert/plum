@@ -560,6 +560,20 @@ def check_symbol_metadata(compiler):
             internal = editor_command(compiler, args)
             assert "symbol" not in public, public
             assert symbols[name] and internal == dict(public, symbol=symbols[name]), (name, internal)
+
+        # Discovery joins paths using native separators. Keep the alternate
+        # spelling raw so this also exercises path matching on Unix.
+        alternate = native_path(root) + "/.//main.plum"
+        for command in ("query", "locals", "members", "references"):
+            col = line.index("p.x") + (3 if command == "members" else 1)
+            args = [command, native_path(root), native_path(source), "3", str(col)]
+            if command == "references":
+                args.append("true")
+            expected = editor_command(compiler, args)
+            assert expected, command
+            args[2] = alternate
+            actual = editor_command(compiler, args)
+            assert actual == expected, (command, actual, expected)
     print("query and definition symbols stay in the editor protocol: ok")
 
 

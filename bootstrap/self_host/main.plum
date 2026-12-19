@@ -5764,6 +5764,10 @@ let check_project_json (path: String): Unit =
         },
     }
 
+let is_position_command (cmd: String) (argc: Int): Bool =
+    if cmd == "references" { argc >= 6 }
+    else { argc >= 5 && (cmd == "query" || cmd == "locals" || cmd == "members") }
+
 let main (): Unit = {
     buildcache.configure_profile(());
     let native_args = args();
@@ -5863,40 +5867,21 @@ let main (): Unit = {
         link_freestanding(argv);
     } else if argv.len() < 2 {
         usage(());
-    } else if argv[0] == "references" && argv.len() >= 6 {
-        cmd_references(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1),
-            argv[5] == "true"
-        );
-    } else if argv[0] == "query" && argv.len() >= 5 {
-        cmd_query(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1),
-            lsp_request
-        );
+    } else if is_position_command(argv[0], argv.len()) {
+        // Source discovery joins paths with native separators. Give every
+        // position lookup the same logical spelling, including on Windows.
+        let dir = source_absolute(argv[1]);
+        let path = source_absolute(argv[2]);
+        let line = Result.unwrap_or(String.parse_int(argv[3]), 1);
+        let col = Result.unwrap_or(String.parse_int(argv[4]), 1);
+        if argv[0] == "query" { cmd_query(dir, path, line, col, lsp_request) }
+        else if argv[0] == "locals" { cmd_locals(dir, path, line, col) }
+        else if argv[0] == "members" { cmd_members(dir, path, line, col) }
+        else { cmd_references(dir, path, line, col, argv[5] == "true") }
     } else if argv[0] == "defs" {
         cmd_defs(argv[1], lsp_request);
     } else if argv[0] == "complete" {
         cmd_complete(argv[1]);
-    } else if argv[0] == "locals" && argv.len() >= 5 {
-        cmd_locals(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1)
-        );
-    } else if argv[0] == "members" && argv.len() >= 5 {
-        cmd_members(
-            argv[1],
-            argv[2],
-            Result.unwrap_or(String.parse_int(argv[3]), 1),
-            Result.unwrap_or(String.parse_int(argv[4]), 1)
-        );
     } else if argv[0] == "new" {
         cmd_new(argv[1]);
     } else if argv[0] == "__check_diagnostics" {
