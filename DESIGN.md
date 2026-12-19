@@ -172,16 +172,12 @@ Equality (`==`) is IDENTITY (`Rc::ptr_eq`), matching how `Task`/
 cells holding equal contents are NOT `==`, which is genuinely what
 makes `Ref` useful for aliasing in the first place.
 
-**Concurrency boundary — Revised (2026-10-15).** Heap reference counts
-are atomic because ordinary values can be retained and released on
-different threads through `spawn` captures and channel payloads. This
-makes cell lifetime management safe across those boundaries without
-changing the one-word count in each cell. It does not synchronize the
-contents of a mutable `Ref[T]`: concurrent `get`/`set` operations still
-need a separate synchronization design. The current checker accepts
-`Ref` captures, so that boundary remains an open correctness issue
-(#279); atomic reference counts must not be presented as making shared
-mutation race-free.
+**Hosted concurrency boundary.** Tasks share a `Ref[T]` by identity.
+Atomic reference counts protect cell lifetime across task captures and
+channel transfers. The live cell owns one payload. A separate striped
+mutex protects the slot and makes each `get` and `set` linearizable.
+A read followed by a write remains two operations. See “Thread boundary”
+below for the ownership transfer and cleanup order.
 
 **A real, pre-existing bug caught and fixed while testing, not Ref-
 specific:** `struct Counter { value: Ref[Int] }` (a builtin opaque type
@@ -5601,17 +5597,12 @@ stdio JSON-RPC is what catches gaps in when that logic actually runs.
   13 above for the full root-cause writeup and fix detail.
   `array_sort_by`/`array_zip`/`array_sum_int`/`array_sum_float` are
   now shipped, unblocked by both fixes.
-- `Ref[T]`'s naming, construction (`ref(v)`), `.get()`/`.set()`,
-  representation (`Rc<RefCell<Value>>`, outside the toy heap/FBIP
-  entirely), pattern-matching interaction (none — not directly
-  matchable), and concurrency-boundary behavior (a reported error, not
-  a silent deep-copy) are all now Decided (see "Mutability and cycles"
-  above). Still open: cycle collection strategy (deliberately deferred,
-  see "Cycle collection" above — a `Ref` that reference-cycles with
-  itself/another `Ref` currently just leaks, by design, until that's
-  revisited), and whether `Ref` should ever get real cross-thread
-  sharing (would need `Arc`/`Mutex`, a genuinely different
-  representation — not a small extension of the current one).
+- Construct a `Ref[T]` with `ref(v)` and use `.get()` and `.set()` to
+  access the payload. Match on the returned value. The original interpreter
+  used `Rc<RefCell<Value>>`. Hosted tasks now share the same cell by
+  identity, with synchronized access to its one owned payload. Cycle
+  collection remains deferred. A cycle through one or more cells can
+  still leak (see “Cycle collection” above).
 - `Array[T]`'s v1 scope, `for x in arr` iteration, the `.pop()`/
   `.set()`/`.remove()`/`.map()`/`.filter()`/`.fold()` operations,
   builtin-type parameter/return annotations, and `.push()`/`.pop()`/

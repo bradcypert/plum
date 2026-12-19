@@ -42,7 +42,32 @@ let observe (cell: Ref[Array[Int]]): Unit = {
     };
 }
 
+// thread-smoke also runs this fixture with all cells on one stripe.
+// Waiting on a channel in a set operand must leave the stripe free.
+let collision (): Unit = {
+    let left = ref(pair(0));
+    let right = ref(pair(1));
+    let (signal, ready) = channel[Int]();
+    let (reply, wait) = channel[Int]();
+    let writer = spawn {
+        left.set({
+            signal.send(1);
+            assert_eq(wait.recv(), Some(2));
+            pair(2)
+        });
+        replace(left, 10);
+    };
+    assert_eq(ready.recv(), Some(1));
+    right.set(pair(2));
+    reply.send(right.get()[0]);
+    replace(right, 3000);
+    writer.join();
+    assert_eq(left.get(), pair(2009));
+    assert_eq(right.get(), pair(4999));
+}
+
 let main (): Unit = {
+    collision();
     snapshot();
     let cell = ref(pair(0));
     let a = spawn { replace(cell, 1) };

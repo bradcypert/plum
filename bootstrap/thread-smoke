@@ -98,18 +98,21 @@ let main (): Unit = {
             if "call void @plum_ref_lock(" not in line:
                 continue
             locks += 1
-            lock = line.split("),")[0].strip()
+            lock = re.search(r"@plum_ref_lock\(ptr (%\w+)\)", line)
+            assert lock, line
             load = re.search(r"(%\w+) = load (ptr|i64), ptr (%\w+)", lines[i+1])
             assert load, lines[i:i+5]
             old, ty, slot = load.groups()
             write = lines[i+2].strip().startswith("store ")
             kinds.add((ty, write))
             if write:
-                assert f", ptr {slot}" in lines[i+2]
+                store = re.search(r", ptr (%\w+)(?=,|$)", lines[i+2])
+                assert store and store[1] == slot, lines[i:i+4]
             elif ty == "ptr":
                 assert f"call void @plum_rc_inc(ptr {old})" in lines[i+2]
             end = i + (3 if write or ty == "ptr" else 2)
-            assert lock.replace("_lock(", "_unlock(") in lines[end], lines[i:i+6]
+            unlock = re.search(r"@plum_ref_unlock\(ptr (%\w+)\)", lines[end])
+            assert unlock and unlock[1] == lock[1], lines[i:i+6]
             if write and ty == "ptr":
                 assert f"(ptr {old})" in lines[end+1] and "rel." in lines[end+1]
         assert locks == ir.count("call void @plum_ref_unlock(") and len(kinds) == 4
@@ -130,6 +133,17 @@ let main (): Unit = {
         obj = str(work / (source.stem + ".o"))
         run(["clang", *flags, "-c", str(source), "-o", obj])
         objects.append(obj)
+    # Re-link the release fixture with a single stripe so both independent
+    # cells must collide regardless of allocator placement or address layout.
+    shim = (ROOT / "native_stdlib/thread_shim.c").read_text()
+    one = shim.replace("PLUM_REF_STRIPES = 256", "PLUM_REF_STRIPES = 1")
+    assert one != shim
+    (work / "one.c").write_text(one)
+    (work / "refs.ll").write_text(ir)
+    run(["clang", *flags, str(work / "refs.ll"), str(work / "one.c"),
+         *objects, *libraries, "-o", str(work / "collision.exe")])
+    run([work / "collision.exe"])
+
     probe = str(work / "probe.o")
     run(["clang", *flags, "-c", "bootstrap/thread-test.c", "-o", probe])
     objects.append(probe)
