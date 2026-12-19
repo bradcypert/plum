@@ -1,2 +1,2 @@
-error: argument 0: Bytes != String
-main.plum:14:5
+error: `takes_text` expects `String` for `s`, but this argument is `Bytes`
+main.plum:14:24

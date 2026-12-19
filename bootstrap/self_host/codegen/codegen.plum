@@ -2342,12 +2342,6 @@ let cg_binary
             cg_fail("'..' is only supported as a 'for' iterand");
             cg_unit_emit(n)
         },
-        // Unreachable: the checker desugars `|>` into a call, so no
-        // `TBinary(BPipe, ..)` ever reaches codegen.
-        BPipe => {
-            cg_fail("internal: un-desugared '|>'");
-            cg_unit_emit(n)
-        },
         _ => cg_strict_binary(p, env, n, op, lhs, rhs, ty),
     }
 
@@ -2753,10 +2747,6 @@ let cg_binary_op_text (op: parser.BOp) (t: CgTy): String = {
         },
         BRange => {
             cg_fail("'..' isn't an operator here");
-            "add"
-        },
-        BPipe => {
-            cg_fail("internal: un-desugared '|>'");
             "add"
         },
     }

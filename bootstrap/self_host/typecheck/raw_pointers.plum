@@ -34,7 +34,7 @@ let infer_raw_pointer_constructor
     (env: TyEnv)
     (acc: Subst)
     (targs: Array[parser.Ty])
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 = {
     if targs.len() != 1 {
         fail_tc(
@@ -45,7 +45,7 @@ let infer_raw_pointer_constructor
     require_raw_pointer_unsafe("RawPtr.from_address");
     let pointee = resolve_raw_pointee(p2.ctx, p2.current, p2.generics, targs[0]);
     let want = ITInteger(IntegerU64);
-    let address = infer_expected(p2, state, env, acc, args[0], want);
+    let address = infer_expected(p2, state, env, acc, args[0].value, want);
     let s = constrain_operand(address.subst, address.ty, want, "RawPtr.from_address: ");
     ir_leaf(
         raw_pointer_type(pointee),
@@ -71,7 +71,7 @@ let infer_raw_pointer_method
     (base: InferResult)
     (pointee: RawPointee)
     (name: String)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 = {
     let full = "RawPtr.${name}";
     if name == "is_null" {
@@ -100,7 +100,7 @@ let infer_raw_pointer_method
     } else if name == "offset_bytes" {
         require_call_arity(full, 1, args.len());
         require_raw_pointer_unsafe(full);
-        let value = infer_expected(p2, base.state, env, base.subst, args[0], ITInt);
+        let value = infer_expected(p2, base.state, env, base.subst, args[0].value, ITInt);
         let s = constrain_operand(value.subst, value.ty, ITInt, "${full}: ");
         ir_leaf(
             ITRawPtr(pointee),
@@ -113,7 +113,7 @@ let infer_raw_pointer_method
         require_raw_pointer_unsafe(full);
         let kind = raw_scalar_access_kind(pointee, full);
         let want = if kind == IntegerI64 { ITInt } else { ITInteger(kind) };
-        let value = infer_expected(p2, base.state, env, base.subst, args[0], want);
+        let value = infer_expected(p2, base.state, env, base.subst, args[0].value, want);
         let s = constrain_operand(value.subst, value.ty, want, "${full}: ");
         ir_leaf(
             ITUnit,
@@ -126,7 +126,7 @@ let infer_raw_pointer_method
         require_raw_pointer_unsafe(full);
         match pointee {
             RecordPointee(record) => {
-                let field = native_field_layout(p2.ctx, p2.current, record, args[0]);
+                let field = native_field_layout(p2.ctx, p2.current, record, args[0].value);
                 let offset = TExpr { ty: ITInt, node: TInt(field.offset) };
                 ir_leaf(
                     ITRawPtr(field.pointee),

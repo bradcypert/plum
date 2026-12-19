@@ -262,6 +262,7 @@ pub struct FnSig {
     pub module: String,
     pub generics: Array[String],
     pub params: Array[ITy],
+    parameter_source: Option[ParameterSource],
     ret: FnReturn,
     pub is_extern: Bool,
     pub is_pub: Bool
@@ -339,6 +340,7 @@ let handle_sigs (module_name: String) (decl: parser.HandleDeclNode) (is_pub: Boo
             module: module_name,
             generics: [],
             params: [ITInt],
+            parameter_source: None,
             ret: KnownReturn(ty),
             is_extern: true,
             is_pub: is_pub
@@ -348,6 +350,7 @@ let handle_sigs (module_name: String) (decl: parser.HandleDeclNode) (is_pub: Boo
             module: module_name,
             generics: [],
             params: [ty],
+            parameter_source: None,
             ret: KnownReturn(ITInt),
             is_extern: true,
             is_pub: is_pub
@@ -358,6 +361,7 @@ let handle_sigs (module_name: String) (decl: parser.HandleDeclNode) (is_pub: Boo
 let extern_sigs
     (ctx: TyContext)
     (viewer: String)
+    (path: String)
     (fns: Array[parser.ExternFnNode])
     (i: Int)
     (acc: Array[FnSig]): Array[FnSig]
@@ -390,11 +394,12 @@ let extern_sigs
             ),
             _ => ()
         };
-        extern_sigs(ctx, viewer, fns, i + 1, acc.push(FnSig {
+        extern_sigs(ctx, viewer, path, fns, i + 1, acc.push(FnSig {
             name: fns[i].name,
             module: "",
             generics: [],
             params: params,
+            parameter_source: Some(ExternParameters(path, fns[i].params)),
             ret: KnownReturn(ret),
             is_extern: true,
             is_pub: true
@@ -556,6 +561,7 @@ let collect_sigs_acc
                             module: items[i].module,
                             generics: generic_names,
                             params: params,
+                            parameter_source: Some(PlumParameters(items[i].path, def.params)),
                             ret: ret,
                             is_extern: false,
                             is_pub: items[i].is_pub
@@ -575,7 +581,7 @@ let collect_sigs_acc
                 };
                 // An import elsewhere in the program must never change which
                 // types this declaration can name.
-                let externs = extern_sigs(ctx, items[i].module, block.fns, 0, []);
+                let externs = extern_sigs(ctx, items[i].module, items[i].path, block.fns, 0, []);
                 ERR.set(saved);
                 collect_sigs_acc(ctx, items, i + 1, Array.concat(sigs, externs), globals)
             },
@@ -620,7 +626,7 @@ let resolve_param_ty
             fail_tc("parameter ${name} needs an explicit type annotation");
             ITUnit
         },
-        ParamPatternTy(pattern, ann) => match ann {
+        ParamPatternTy(pattern, ann, _) => match ann {
             Some(t) => resolve_ann_seen(ctx, viewer, in_scope, t),
             None => match pattern {
                 PTuple(elems) => if Array.is_empty(elems) { ITUnit } else {
@@ -720,6 +726,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: ["T"],
             params: [arr_of(tp("T")), tp("T")],
+            parameter_source: None,
             ret: KnownReturn(arr_of(tp("T"))),
             is_extern: false,
             is_pub: true
@@ -733,6 +740,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: [],
             params: [ITStr],
+            parameter_source: None,
             ret: KnownReturn(arr_of(ITStr)),
             is_extern: false,
             is_pub: true
@@ -744,6 +752,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: [],
             params: [ITStr],
+            parameter_source: None,
             ret: KnownReturn(ITUnit),
             is_extern: false,
             is_pub: true
@@ -759,6 +768,7 @@ let builtin_sig (name: String): Option[FnSig] =
             module: "",
             generics: [],
             params: [],
+            parameter_source: None,
             ret: KnownReturn(arr_of(ITStr)),
             is_extern: false,
             is_pub: true
@@ -821,7 +831,7 @@ let find_sig_in (sigs: Array[FnSig]) (module_name: String) (name: String) (i: In
 let bind_param (env: TyEnv) (p: parser.ParamNode) (ty: ITy): TyEnv =
     match p {
         ParamIdent(name, off) => bind_local(env, name, ty, off),
-        ParamPatternTy(pattern, _) => match pattern {
+        ParamPatternTy(pattern, _, _) => match pattern {
             PIdent(name, off) => bind_local(env, name, ty, off),
             PTuple(elems) => if Array.is_empty(elems) { env } else {
                 {
@@ -1451,6 +1461,7 @@ let check_fn_typed (p20: Program2) (def: parser.LetDefNode) (module_name: String
         module: module_name,
         generics: [],
         params: [],
+        parameter_source: None,
         ret: KnownReturn(ITUnit),
         is_extern: false,
         is_pub: true
@@ -1610,7 +1621,7 @@ let typed_params
     else {
         let param = TParam {
             name: match params[i] {
-                ParamPatternTy(PTuple(_), _) => "(unit${i})",
+                ParamPatternTy(PTuple(_), _, _) => "(unit${i})",
                 p => parameter_name(p),
             },
             ty: subst_apply(subst, tys[i])
@@ -1620,7 +1631,7 @@ let typed_params
 
 let parameter_name (param: parser.ParamNode): String = match param {
     ParamIdent(name, _) => name,
-    ParamPatternTy(PIdent(name, _), _) => name,
+    ParamPatternTy(PIdent(name, _), _, _) => name,
     _ => {
         fail_tc("expected a named parameter");
         ""
@@ -1814,7 +1825,7 @@ let infer_expr_inner
         EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner),
         // Desugared, not inferred directly: `|>` has no type of its
         // own, it just rearranges a call (parser.plum::desugar_pipe).
-        EBinary(BPipe, lhs, rhs) => infer_expr(p2, state, env, acc, parser.desugar_pipe(lhs, rhs)),
+        EPipe(lhs, rhs) => infer_expr(p2, state, env, acc, parser.desugar_pipe(lhs, rhs)),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, _) => infer_field(p2, state, env, acc, base, name),
         ECall(callee, args) => infer_call(p2, state, env, acc, callee, args),
@@ -1919,9 +1930,9 @@ let infer_expr_for_return
                 state,
                 env,
                 acc,
-                args[0],
-                args[1],
-                args[2],
+                args[0].value,
+                args[1].value,
+                args[2].value,
                 Some(expected)
             ),
         _ => infer_expected(p2, state, env, acc, e, expected),
@@ -2936,7 +2947,6 @@ let op_name (op: parser.BOp): String = match op {
     BAnd => "&&",
     BOr => "||",
     BRange => "..",
-    BPipe => "|>",
     BBitAnd => "&",
     BBitOr => "|",
     BBitXor => "^",
@@ -2972,11 +2982,6 @@ let binary_result_ty (op: parser.BOp) (operand_ty: ITy): ITy =
         BRange => {
             fail_tc("'..' is only supported as a `for` iterand");
             operand_ty
-        },
-        // Unreachable: `infer_expr` desugars `|>` before it gets here.
-        BPipe => {
-            fail_tc("internal: un-desugared '|>'");
-            ITUnit
         },
     }
 
@@ -3520,7 +3525,11 @@ let unify_variant_args_acc (payload: Array[ITy]) (args: Array[ITy]) (i: Int) (ac
 // callee named `channel` with one type argument and no value
 // arguments). It is the one place explicit type arguments mean
 // anything in either compiler.
-let channel_elem_ty (p2: Program2) (callee: parser.PExpr) (args: Array[parser.PExpr]): Option[ITy] =
+let channel_elem_ty
+    (p2: Program2)
+    (callee: parser.PExpr)
+    (args: Array[parser.CallArgument]): Option[ITy]
+=
     if !Array.is_empty(args) { None }
     else {
         match callee {
@@ -3543,7 +3552,7 @@ let infer_call
     (env: TyEnv)
     (acc: Subst)
     (callee: parser.PExpr)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 =
     infer_call_expected(p2, state, env, acc, callee, args, None)
 
@@ -3553,7 +3562,7 @@ let infer_call_expected
     (env: TyEnv)
     (acc: Subst)
     (callee: parser.PExpr)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 =
     match raw_pointer_constructor(callee) {
@@ -3578,7 +3587,7 @@ let infer_call_shapes
     (env: TyEnv)
     (acc: Subst)
     (callee: parser.PExpr)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 =
     match callee {
@@ -3593,6 +3602,7 @@ let infer_call_shapes
                     ty,
                     args,
                     TExpr { ty: ty, node: TIdent(name) },
+                    None,
                     expected
                 )
             },
@@ -3688,7 +3698,7 @@ let infer_call_shapes
                                     state,
                                     env,
                                     acc,
-                                    args[0],
+                                    args[0].value,
                                     method_name,
                                     Array.slice(args, 1, args.len()),
                                     expected
@@ -3863,6 +3873,7 @@ let infer_call_shapes
                 subst_apply(r.subst, r.ty),
                 args,
                 r.texpr,
+                Some(PlumParameters(err_path(()), params)),
                 expected
             )
         },
@@ -3876,6 +3887,7 @@ let infer_call_shapes
                 subst_apply(r.subst, r.ty),
                 args,
                 r.texpr,
+                None,
                 expected
             )
         },
@@ -3895,7 +3907,7 @@ let infer_array_ns_call
     (env: TyEnv)
     (acc: Subst)
     (fn_name: String)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 =
     infer_array_ns_call_expected(p2, state, env, acc, fn_name, args, None)
 
@@ -3905,20 +3917,29 @@ let infer_array_ns_call_expected
     (env: TyEnv)
     (acc: Subst)
     (fn_name: String)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 = {
     // Method syntax reaches here with the receiver prepended, so both
     // spellings share the same signature and validation.
     if fn_name == "map" {
         require_call_arity("Array.map", 2, args.len());
-        infer_array_map_expected(p2, state, env, acc, args[0], args[1], expected)
+        infer_array_map_expected(p2, state, env, acc, args[0].value, args[1].value, expected)
     } else if fn_name == "filter" {
         require_call_arity("Array.filter", 2, args.len());
-        infer_array_filter(p2, state, env, acc, args[0], args[1])
+        infer_array_filter(p2, state, env, acc, args[0].value, args[1].value)
     } else if fn_name == "fold" {
         require_call_arity("Array.fold", 3, args.len());
-        infer_array_fold_expected(p2, state, env, acc, args[0], args[1], args[2], expected)
+        infer_array_fold_expected(
+            p2,
+            state,
+            env,
+            acc,
+            args[0].value,
+            args[1].value,
+            args[2].value,
+            expected
+        )
     }
     else {
         {
@@ -4154,14 +4175,24 @@ let infer_partial_closure_call
     (acc: Subst)
     (ptys: Array[ITy])
     (ret: ITy)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (callee_texpr: TExpr)
+    (parameter_source: Option[ParameterSource])
     (expected: Option[ITy]): InferResult
 = {
     let supplied = Array.slice(ptys, 0, args.len());
     let residual = Array.slice(ptys, args.len(), ptys.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, ret), expected);
-    let ar = infer_call_args(p2, state, env, seeded, args, supplied, 0, [], "");
+    let ar = infer_call_args(
+        p2,
+        state,
+        env,
+        seeded,
+        CallArguments(args, "", parameter_source),
+        supplied,
+        0,
+        []
+    );
     let names = partial_param_names(residual.len(), 0, []);
     let res_tys = Array.map(residual, |t| subst_apply(ar.subst, t));
     let ret_ty = subst_apply(ar.subst, ret);
@@ -4198,8 +4229,9 @@ let infer_closure_call
     (env: TyEnv)
     (acc: Subst)
     (fn_ty: ITy)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (callee_texpr: TExpr)
+    (parameter_source: Option[ParameterSource])
     (expected: Option[ITy]): InferResult
 = {
     match subst_apply(acc, fn_ty) {
@@ -4214,12 +4246,33 @@ let infer_closure_call
                     ret,
                     args,
                     callee_texpr,
+                    parameter_source,
                     expected
                 )
             } else {
-                infer_closure_call_exact(p2, state, env, acc, fn_ty, args, callee_texpr, expected)
+                infer_closure_call_exact(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    fn_ty,
+                    args,
+                    callee_texpr,
+                    parameter_source,
+                    expected
+                )
             },
-        _ => infer_closure_call_exact(p2, state, env, acc, fn_ty, args, callee_texpr, expected),
+        _ => infer_closure_call_exact(
+            p2,
+            state,
+            env,
+            acc,
+            fn_ty,
+            args,
+            callee_texpr,
+            parameter_source,
+            expected
+        ),
     }
 }
 
@@ -4229,8 +4282,9 @@ let infer_closure_call_exact
     (env: TyEnv)
     (acc: Subst)
     (fn_ty: ITy)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (callee_texpr: TExpr)
+    (parameter_source: Option[ParameterSource])
     (expected: Option[ITy]): InferResult
 = {
     let fr = fresh_list(state, args.len());
@@ -4248,11 +4302,10 @@ let infer_closure_call_exact
         retf.state,
         env,
         seeded,
-        args,
+        CallArguments(args, "", parameter_source),
         Array.map(fr.tys, |t| subst_apply(seeded, t)),
         0,
-        [],
-        ""
+        []
     );
     ir_leaf(
         subst_apply(ar.subst, retf.ty),
@@ -4345,7 +4398,7 @@ let infer_namespaced_method
     (base_ty: ITy)
     (base: parser.PExpr)
     (method_name: String)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 =
     infer_namespaced_method_expected(p2, state, env, acc, base_ty, base, method_name, args, None)
 
@@ -4357,7 +4410,7 @@ let infer_namespaced_method_expected
     (base_ty: ITy)
     (base: parser.PExpr)
     (method_name: String)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 =
     match ity_namespace(base_ty) {
@@ -4374,7 +4427,7 @@ let infer_namespaced_method_expected
                     env,
                     acc,
                     sig,
-                    Array.concat([base], args),
+                    Array.concat([parser.unlocated_argument(base)], args),
                     expected
                 ),
                 // A declaration wins over a builtin of the same name,
@@ -4386,7 +4439,7 @@ let infer_namespaced_method_expected
                         env,
                         acc,
                         sig,
-                        Array.concat([base], args),
+                        Array.concat([parser.unlocated_argument(base)], args),
                         expected
                     ),
                     // `Array.map`/`filter`/`fold` have no `FnSig` to
@@ -4406,7 +4459,7 @@ let infer_namespaced_method_expected
                                 env,
                                 acc,
                                 method_name,
-                                Array.concat([base], args),
+                                Array.concat([parser.unlocated_argument(base)], args),
                                 expected
                             )
                         } else {
@@ -4424,7 +4477,7 @@ let infer_named_call
     (env: TyEnv)
     (acc: Subst)
     (name: String)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 =
     if name == "println" { infer_println_call(p2, state, env, acc, args) }
@@ -4447,7 +4500,7 @@ let infer_named_call
                         Some(ITRef(t)) => Some(t),
                         _ => None
                     };
-                    let r = infer_optional_expected(p2, state, env, acc, args[0], inner);
+                    let r = infer_optional_expected(p2, state, env, acc, args[0].value, inner);
                     ir_leaf(ITRef(subst_apply(r.subst, r.ty)), r.subst, r.state, TRefNew(r.texpr))
                 } else {
                     if lexer.is_capitalized(name) {
@@ -4483,10 +4536,10 @@ let infer_println_call
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 = {
     require_call_arity("println", 1, args.len());
-    let r = infer_expr(p2, state, env, acc, args[0]);
+    let r = infer_expr(p2, state, env, acc, args[0].value);
     ir_leaf(ITUnit, r.subst, r.state, TPrintln(r.texpr))
 }
 
@@ -4525,7 +4578,7 @@ let infer_partial_call
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 =
     infer_partial_call_expected(p2, state, env, acc, sig, args, None)
 
@@ -4535,7 +4588,7 @@ let infer_partial_call_expected
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 = {
     // Ordinary function types cannot preserve an unsafe-call obligation.
@@ -4552,7 +4605,16 @@ let infer_partial_call_expected
     let supplied = Array.slice(inst_params, 0, args.len());
     let residual = Array.slice(inst_params, args.len(), inst_params.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, inst_ret), expected);
-    let ar = infer_call_args(p2, fr.state, env, seeded, args, supplied, 0, [], sig.name);
+    let ar = infer_call_args(
+        p2,
+        fr.state,
+        env,
+        seeded,
+        CallArguments(args, sig.name, sig.parameter_source),
+        supplied,
+        0,
+        []
+    );
     let names = partial_param_names(residual.len(), 0, []);
     let res_tys = Array.map(residual, |t| subst_apply(ar.subst, t));
     let ret_ty = subst_apply(ar.subst, inst_ret);
@@ -4672,7 +4734,7 @@ let infer_fn_call
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 =
     infer_fn_call_expected(p2, state, env, acc, sig, args, None)
 
@@ -4682,7 +4744,7 @@ let infer_fn_call_expected
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 = {
     if is_explicit_unsafe_call(sig) && !UNSAFE.get() {
@@ -4700,7 +4762,16 @@ let infer_fn_call_expected
         if !UNSAFE.get() {
             fail_tc("calling extern function '${sig.name}' requires an 'unsafe' block")
         };
-        let ar = infer_call_args(p2, state, env, acc, args, sig.params, 0, [], sig.name);
+        let ar = infer_call_args(
+            p2,
+            state,
+            env,
+            acc,
+            CallArguments(args, sig.name, sig.parameter_source),
+            sig.params,
+            0,
+            []
+        );
         ir_leaf(function_return(p2, sig), ar.subst, ar.state, TExternCall(sig.name, ar.texprs))
     } else if Array.is_empty(args) && sig.params.len() == 1 && is_unit_ty(sig.params[0]) {
         // `f()` where `f` was declared `let f (): T`. That declaration
@@ -4717,7 +4788,15 @@ let infer_fn_call_expected
         // deliberately does not swallow.
         // Use the ordinary call path so generic return types are
         // instantiated and recorded for monomorphization as usual.
-        infer_fn_call_expected(p2, state, env, acc, sig, [ETuple([])], expected)
+        infer_fn_call_expected(
+            p2,
+            state,
+            env,
+            acc,
+            sig,
+            [parser.unlocated_argument(ETuple([]))],
+            expected
+        )
     } else {
         if !Array.is_empty(args) && args.len() < sig.params.len() {
             infer_partial_call_expected(p2, state, env, acc, sig, args, expected)
@@ -4734,7 +4813,16 @@ let infer_fn_call_expected
             );
             let inst_ret = instantiate_template(sig.generics, fr.tys, function_return(p2, sig));
             let seeded = seed_expected_result(acc, inst_ret, expected);
-            let ar = infer_call_args(p2, fr.state, env, seeded, args, inst_params, 0, [], sig.name);
+            let ar = infer_call_args(
+                p2,
+                fr.state,
+                env,
+                seeded,
+                CallArguments(args, sig.name, sig.parameter_source),
+                inst_params,
+                0,
+                []
+            );
             ir_leaf(
                 subst_apply(ar.subst, inst_ret),
                 ar.subst,
@@ -4751,18 +4839,28 @@ struct CallArgsResult {
     texprs: Array[TExpr]
 }
 
+// Expected array and tuple elements use the same inference, without
+// presenting their errors as function argument diagnostics.
+enum ArgumentList {
+    CallArguments(Array[parser.CallArgument], String, Option[ParameterSource]),
+    LiteralElements(Array[parser.PExpr]),
+}
+
 let infer_call_args
     (p2: Program2)
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (args: Array[parser.PExpr])
+    (args: ArgumentList)
     (param_tys: Array[ITy])
     (i: Int)
-    (texprs: Array[TExpr])
-    (callee: String): CallArgsResult
-=
-    if i >= args.len() || i >= param_tys.len() {
+    (texprs: Array[TExpr]): CallArgsResult
+= {
+    let count = match args {
+        CallArguments(items, _, _) => items.len(),
+        LiteralElements(items) => items.len(),
+    };
+    if i >= count || i >= param_tys.len() {
         CallArgsResult {
             subst: acc,
             state: state,
@@ -4770,6 +4868,10 @@ let infer_call_args
         }
     }
     else {
+        let arg = match args {
+            CallArguments(items, _, _) => items[i].value,
+            LiteralElements(items) => items[i],
+        };
         // A CLOSURE argument is inferred against the parameter type it
         // is about to be checked against, not in isolation. Inferring
         // it in isolation gives its parameters disconnected fresh
@@ -4788,9 +4890,9 @@ let infer_call_args
         // just hid it (see `plum_types::Infer::infer_call_with_callee`).
         let seeded = match subst_apply(acc, param_tys[i]) {
             ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
-                infer_expected(p2, state, env, acc, args[i], ITFunction(ptys, ret))
-            } else { infer_closure_seeded(p2, state, env, acc, args[i], ptys) },
-            want => infer_expected(p2, state, env, acc, args[i], want),
+                infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
+            } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
+            want => infer_expected(p2, state, env, acc, arg, want),
         };
         let r = seeded;
         let actual = subst_apply(r.subst, r.ty);
@@ -4798,15 +4900,23 @@ let infer_call_args
         let s2 = match unify(actual, expected) {
             Ok(s) => subst_compose(s, r.subst),
             Err(e) => {
-                match callback_return_mismatch(actual, expected) {
-                    Some(returns) => fail_callback_return(args[i], callee, i, returns),
-                    None => fail_tc("argument ${i}: ${e}"),
+                let callback = callback_return_mismatch(actual, expected);
+                match args {
+                    CallArguments(items, callee, source) => match callback {
+                        Some(returns) => fail_callback_return(arg, callee, i, returns),
+                        None => fail_argument_type(items[i], callee, source, i, expected, actual),
+                    },
+                    LiteralElements(_) => match callback {
+                        Some(returns) => fail_callback_return(arg, "", i, returns),
+                        None => fail_tc("argument ${i}: ${e}"),
+                    },
                 };
                 r.subst
             },
         };
-        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr), callee)
+        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
     }
+}
 
 let fail_callback_return
     (arg: parser.PExpr)
@@ -4825,11 +4935,7 @@ let fail_callback_return
         code: "CALLBACK_RETURN_TYPE_MISMATCH",
         message: "${requirement} a callback that returns ${want}, but this callback returns `${actual}`",
         location: argument_location(arg),
-        data: JsonObject([
-            JsonEntry { key: "argument", value: JsonNumber((index + 1).to_float()) },
-            JsonEntry { key: "expected", value: JsonString(expected) },
-            JsonEntry { key: "actual", value: JsonString(actual) },
-        ]),
+        data: argument_type_data(index, expected, actual),
         fix: None,
         related: [],
     })
@@ -5159,7 +5265,7 @@ let infer_method_call
     (acc: Subst)
     (base: parser.PExpr)
     (method_name: String)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 =
     infer_method_call_expected(p2, state, env, acc, base, method_name, args, None)
 
@@ -5170,7 +5276,7 @@ let infer_method_call_expected
     (acc: Subst)
     (base: parser.PExpr)
     (method_name: String)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
 =
     if method_name == "hash" {
@@ -5207,14 +5313,8 @@ let infer_method_call_expected
             ),
             Ok(s0) => {
                 let s1 = subst_compose(s0, br.subst);
-                let ar = infer_expr(p2, br.state, env, s1, args[0]);
-                let s2 = match unify(subst_apply(ar.subst, ar.ty), ITStr) {
-                    Ok(s) => subst_compose(s, ar.subst),
-                    Err(e) => {
-                        fail_tc(".concat() argument: ".concat(e));
-                        ar.subst
-                    }
-                };
+                let ar = infer_expr(p2, br.state, env, s1, args[0].value);
+                let s2 = check_builtin_argument("String.concat", 1, args[0], ar, ITStr);
                 ir_leaf(ITStr, s2, ar.state, TMethodCall("concat", br.texpr, [ar.texpr]))
             },
         }
@@ -5251,14 +5351,8 @@ let infer_method_call_expected
             ),
             Ok(s0) => {
                 let s1 = subst_compose(s0, br.subst);
-                let ar = infer_expr(p2, br.state, env, s1, args[0]);
-                let s2 = match unify(subst_apply(ar.subst, ar.ty), ITStr) {
-                    Ok(s) => subst_compose(s, ar.subst),
-                    Err(e) => {
-                        fail_tc(".${method_name}() argument: ${e}");
-                        ar.subst
-                    }
-                };
+                let ar = infer_expr(p2, br.state, env, s1, args[0].value);
+                let s2 = check_builtin_argument("String.${method_name}", 1, args[0], ar, ITStr);
                 ir_leaf(ITBool, s2, ar.state, TMethodCall(method_name, br.texpr, [ar.texpr]))
             },
         }
@@ -5272,14 +5366,8 @@ let infer_method_call_expected
                 br.subst
             }
         };
-        let ar = infer_expr(p2, br.state, env, s1, args[0]);
-        let s2 = match unify(subst_apply(ar.subst, ar.ty), ITStr) {
-            Ok(s) => subst_compose(s, ar.subst),
-            Err(e) => {
-                fail_tc(".split() argument: ".concat(e));
-                ar.subst
-            }
-        };
+        let ar = infer_expr(p2, br.state, env, s1, args[0].value);
+        let s2 = check_builtin_argument("String.split", 1, args[0], ar, ITStr);
         ir_leaf(arr_of(ITStr), s2, ar.state, TMethodCall("split", br.texpr, [ar.texpr]))
     } else if (method_name == "to_upper" || method_name == "to_lower" || method_name == "trim")
         && Array.is_empty(args) {
@@ -5304,22 +5392,10 @@ let infer_method_call_expected
                     br.subst
                 }
             };
-            let a1 = infer_expr(p2, br.state, env, s1, args[0]);
-            let s2 = match unify(subst_apply(a1.subst, a1.ty), ITStr) {
-                Ok(s) => subst_compose(s, a1.subst),
-                Err(e) => {
-                    fail_tc(".replace() pattern: ".concat(e));
-                    a1.subst
-                }
-            };
-            let a2 = infer_expr(p2, a1.state, env, s2, args[1]);
-            let s3 = match unify(subst_apply(a2.subst, a2.ty), ITStr) {
-                Ok(s) => subst_compose(s, a2.subst),
-                Err(e) => {
-                    fail_tc(".replace() replacement: ".concat(e));
-                    a2.subst
-                }
-            };
+            let a1 = infer_expr(p2, br.state, env, s1, args[0].value);
+            let s2 = check_builtin_argument("String.replace", 1, args[0], a1, ITStr);
+            let a2 = infer_expr(p2, a1.state, env, s2, args[1].value);
+            let s3 = check_builtin_argument("String.replace", 2, args[1], a2, ITStr);
             ir_leaf(ITStr, s3, a2.state, TMethodCall("replace", br.texpr, [a1.texpr, a2.texpr]))
         } else if method_name == "to_float" && Array.is_empty(args) {
             // `Int.to_float()` — a compiler primitive (`ir::Expr::ToFloat`),
@@ -5360,14 +5436,8 @@ let infer_method_call_expected
                     r.subst
                 },
             };
-            let vr = infer_expr(p2, ef.state, env, s1, args[0]);
-            let s2 = match unify(subst_apply(vr.subst, vr.ty), subst_apply(vr.subst, ef.ty)) {
-                Ok(x) => subst_compose(x, vr.subst),
-                Err(e) => {
-                    fail_tc(".send() value: ".concat(e));
-                    vr.subst
-                },
-            };
+            let vr = infer_expr(p2, ef.state, env, s1, args[0].value);
+            let s2 = check_builtin_argument("Sender.send", 1, args[0], vr, ef.ty);
             ir_leaf(
                 ITEnum(
                     parser.qualify_type(parser.PRELUDE_MODULE(), "Result"),
@@ -5489,14 +5559,8 @@ let infer_method_call_expected
                 ),
                 Ok(s0) => {
                     let s1 = subst_compose(s0, br.subst);
-                    let ir = infer_expr(p2, ef.state, env, s1, args[0]);
-                    let s2 = match unify(subst_apply(ir.subst, ir.ty), ITInt) {
-                        Ok(s) => subst_compose(s, ir.subst),
-                        Err(e) => {
-                            fail_tc(".remove() index: ".concat(e));
-                            ir.subst
-                        },
-                    };
+                    let ir = infer_expr(p2, ef.state, env, s1, args[0].value);
+                    let s2 = check_builtin_argument("Array.remove", 1, args[0], ir, ITInt);
                     ir_leaf(
                         subst_apply(s2, ITStruct("Array", [ef.ty])),
                         s2,
@@ -5531,7 +5595,7 @@ let infer_method_call_expected
                 ITRef(t) => t,
                 _ => ITUnit
             };
-            let vr = infer_expected(p2, r.state, env, r.subst, args[0], want);
+            let vr = infer_expected(p2, r.state, env, r.subst, args[0].value, want);
             let s1 = match unify(subst_apply(vr.subst, r.ty), ITRef(subst_apply(vr.subst, vr.ty))) {
                 Ok(s) => subst_compose(s, vr.subst),
                 Err(e) => {
@@ -5559,6 +5623,7 @@ let infer_method_call_expected
                             field.ty,
                             args,
                             field.texpr,
+                            None,
                             expected
                         ),
                         // No such FIELD -- so try a namespaced function.
@@ -5675,7 +5740,7 @@ let infer_array_push
     (env: TyEnv)
     (acc: Subst)
     (base: parser.PExpr)
-    (value_expr: parser.PExpr)
+    (value: parser.CallArgument)
     (expected: Option[ITy]): InferResult
 = {
     let br = infer_optional_expected(p2, state, env, acc, base, expected);
@@ -5688,14 +5753,8 @@ let infer_array_push
         }
     };
     let seeded = seed_expected_result(s1, ITStruct("Array", [elem_fresh.ty]), expected);
-    let vr = infer_expected(p2, elem_fresh.state, env, seeded, value_expr, elem_fresh.ty);
-    let s2 = match unify(subst_apply(vr.subst, vr.ty), subst_apply(vr.subst, elem_fresh.ty)) {
-        Ok(s) => subst_compose(s, vr.subst),
-        Err(e) => {
-            fail_tc(".push() argument: ".concat(e));
-            vr.subst
-        }
-    };
+    let vr = infer_expected(p2, elem_fresh.state, env, seeded, value.value, elem_fresh.ty);
+    let s2 = check_builtin_argument("Array.push", 1, value, vr, elem_fresh.ty);
     ir_leaf(
         ITStruct("Array", [subst_apply(s2, elem_fresh.ty)]),
         s2,
@@ -5710,8 +5769,8 @@ let infer_array_set
     (env: TyEnv)
     (acc: Subst)
     (base: parser.PExpr)
-    (idx_expr: parser.PExpr)
-    (value_expr: parser.PExpr): InferResult
+    (index: parser.CallArgument)
+    (value: parser.CallArgument): InferResult
 = {
     let br = infer_expr(p2, state, env, acc, base);
     let elem_fresh = fresh(br.state);
@@ -5722,22 +5781,10 @@ let infer_array_set
             br.subst
         }
     };
-    let ir = infer_expr(p2, elem_fresh.state, env, s1, idx_expr);
-    let s2 = match unify(subst_apply(ir.subst, ir.ty), ITInt) {
-        Ok(s) => subst_compose(s, ir.subst),
-        Err(e) => {
-            fail_tc(".set() index: ".concat(e));
-            ir.subst
-        }
-    };
-    let vr = infer_expected(p2, ir.state, env, s2, value_expr, elem_fresh.ty);
-    let s3 = match unify(subst_apply(vr.subst, vr.ty), subst_apply(vr.subst, elem_fresh.ty)) {
-        Ok(s) => subst_compose(s, vr.subst),
-        Err(e) => {
-            fail_tc(".set() value: ".concat(e));
-            vr.subst
-        }
-    };
+    let ir = infer_expr(p2, elem_fresh.state, env, s1, index.value);
+    let s2 = check_builtin_argument("Array.set", 1, index, ir, ITInt);
+    let vr = infer_expected(p2, ir.state, env, s2, value.value, elem_fresh.ty);
+    let s3 = check_builtin_argument("Array.set", 2, value, vr, elem_fresh.ty);
     ir_leaf(
         ITStruct("Array", [subst_apply(s3, elem_fresh.ty)]),
         s3,

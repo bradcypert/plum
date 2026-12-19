@@ -157,10 +157,14 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
             expand_expr(x, l, false);
             expand_expr(x, r, false);
         },
+        EPipe(l, r) => {
+            expand_expr(x, l.value, false);
+            expand_expr(x, r, false);
+        },
         EField(b, _, _) => expand_expr(x, b, false),
         ECall(callee, args) => {
             expand_expr(x, callee, false);
-            expand_exprs(x, args);
+            for arg in args { expand_expr(x, arg.value, false) };
         },
         EGenericInst(b, _) => expand_expr(x, b, false),
         EIndex(b, i) => {

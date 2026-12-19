@@ -56,7 +56,7 @@ let infer_expected
                 UNSAFE.set(was);
                 r
             },
-            EBinary(BPipe, lhs, rhs) => infer_expected(
+            EPipe(lhs, rhs) => infer_expected(
                 p2,
                 state,
                 env,
@@ -97,11 +97,10 @@ let infer_expected
                         state,
                         env,
                         acc,
-                        elems,
+                        LiteralElements(elems),
                         Array.map(elems, |elem| args[0]),
                         0,
-                        [],
-                        ""
+                        []
                     );
                     ir_leaf(expected, r.subst, r.state, TArrayLit(r.texprs))
                 },
@@ -109,7 +108,16 @@ let infer_expected
             },
             ETuple(elems) => match expected {
                 ITTuple(tys) => if tys.len() == elems.len() {
-                    let r = infer_call_args(p2, state, env, acc, elems, tys, 0, [], "");
+                    let r = infer_call_args(
+                        p2,
+                        state,
+                        env,
+                        acc,
+                        LiteralElements(elems),
+                        tys,
+                        0,
+                        []
+                    );
                     ir_leaf(expected, r.subst, r.state, TTupleLit(r.texprs))
                 } else { infer_expr(p2, state, env, acc, e) },
                 _ => infer_expr(p2, state, env, acc, e),
@@ -310,7 +318,7 @@ let infer_variant_call_expected
     (env: TyEnv)
     (acc: Subst)
     (tag: String)
-    (args: Array[parser.PExpr])
+    (args: Array[parser.CallArgument])
     (v: VariantLookup)
     (expected: Option[ITy]): InferResult
 = {
@@ -322,7 +330,16 @@ let infer_variant_call_expected
     if payload.len() != args.len() {
         fail_tc("variant expects a different number of arguments");
     };
-    let ar = infer_call_args(p2, fr.state, env, seeded, args, payload, 0, [], "");
+    let ar = infer_call_args(
+        p2,
+        fr.state,
+        env,
+        seeded,
+        CallArguments(args, tag, None),
+        payload,
+        0,
+        []
+    );
     ir_leaf(
         subst_apply(ar.subst, ret),
         ar.subst,

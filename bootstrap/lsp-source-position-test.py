@@ -166,7 +166,8 @@ def check(compiler):
             client.notify("didChange", path, wrong_parameter)
             client.request("textDocument/formatting")
             [parameter_error] = client.notifications[-1]["params"]["diagnostics"]
-            assert parameter_error["code"] == "TYPE_ERROR", parameter_error
+            assert parameter_error["code"] == "ARGUMENT_TYPE_MISMATCH", parameter_error
+            assert parameter_error["data"]["argument"] == 1, parameter_error
 
             path.write_bytes(generic.replace(': String = "bad"', ': Bool = true').encode())
             assert check_report(compiler, path, 0) == {"schema": 1, "diagnostics": []}
@@ -181,8 +182,109 @@ def check(compiler):
                 client.proc.wait()
     check_syntax_diagnostics(compiler)
     check_type_diagnostics(compiler)
+    check_argument_diagnostics(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
+
+
+def check_argument_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-argument-diagnostics-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        library = project / "library"
+        library.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", library / "main.plum"
+        library_source = 'pub let same[T] (first: T) (second: T): T = first\r\n'
+        clean = "let main (): Unit = ()\n"
+        declaration.write_bytes(library_source.encode())
+        path.write_text(clean)
+        client = Client(compiler, scratch)
+
+        def position(source, offset):
+            prefix = source[:offset]
+            return {"line": prefix.count("\n"),
+                    "character": len(prefix.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}
+
+        cases = (
+            ('let repeat (n: Int): Int = n\r\n'
+             'let demo (): Int = { let emoji = "😀"; repeat("three".concat("!")) }\r\n',
+             '"three".concat("!")', "n: Int", path, 1, "Int", "String"),
+            ('use library as lib;\r\nlet demo (): Int = lib.same(1, "bad")\r\n',
+             '"bad"', "second: T", declaration, 2, "Int", "String"),
+            ('let repeat (n: Int) (count: Int): Int = n\n'
+             'let demo (): (Int) -> Int = repeat("three")\n',
+             '"three"', "n: Int", path, 1, "Int", "String"),
+            ('let repeat (n: Int): Int = n\nlet demo (): Int = "three" |> repeat(_)\n',
+             '"three"', "n: Int", path, 1, "Int", "String"),
+            ('let demo (f: (Int) -> Int): Int = f("three")\n',
+             '"three"', None, None, 1, "Int", "String"),
+            ('let demo (): Int = (|amount| amount + 1)("three")\n',
+             '"three"', "amount", path, 1, "Int", "String"),
+            ('struct Box { value: Int }\nlet Box.plus (b: Box) (n: Int): Int = b.value + n\n'
+             'let demo (box: Box): Int = box.plus("three")\n',
+             '"three"', "n: Int", path, 2, "Int", "String"),
+            ('extern "C" { fn native(value: Int) -> Int; }\n'
+             'let demo (): Int = unsafe { native("three") }\n',
+             '"three"', "value: Int", path, 1, "Int", "String"),
+            ('let demo (): String = "abc".replace("a", 42)\n',
+             '42', None, None, 3, "String", "Int"),
+        )
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            for source, argument, parameter, target, index, expected, actual in cases:
+                start = source.index(argument)
+                end = start + len(argument)
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert editor["code"] == "ARGUMENT_TYPE_MISMATCH", editor
+                assert editor["data"] == {"argument": index, "expected": expected, "actual": actual}, editor
+                assert editor["range"] == {"start": position(source, start), "end": position(source, end)}, editor
+                assert path.read_text() == clean
+
+                path.write_bytes(source.encode())
+                [worker] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_text(clean)
+                for field in ("code", "message", "data"):
+                    assert editor[field] == worker[field], worker
+                assert (worker["location"]["start"], worker["location"]["end"]) == (start, end), worker
+
+                if parameter is None:
+                    assert "related" not in worker and "relatedInformation" not in editor, (worker, editor)
+                else:
+                    defining_source = source if target == path else library_source
+                    param_start = defining_source.index(parameter)
+                    param_end = param_start + len(parameter)
+                    [note] = worker["related"]
+                    location = note["location"]
+                    actual_path = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                    assert actual_path.endswith(b"/" + target.relative_to(root).as_posix().encode()), note
+                    assert (location["start"], location["end"]) == (param_start, param_end), note
+                    assert editor["relatedInformation"] == [{
+                        "message": "Parameter declared here",
+                        "location": {"uri": uri(target), "range": {
+                            "start": position(defining_source, param_start),
+                            "end": position(defining_source, param_end),
+                        }},
+                    }], editor
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
 
 
 def check_type_diagnostics(compiler):
