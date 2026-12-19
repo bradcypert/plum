@@ -190,6 +190,7 @@ def check(compiler):
     check_syntax_diagnostics(compiler)
     check_type_diagnostics(compiler)
     check_argument_diagnostics(compiler)
+    check_call_arity_diagnostics(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -300,6 +301,85 @@ def check_argument_diagnostics(compiler):
                         "location": {"uri": uri(target), "range": {
                             "start": diagnostic_position(defining_source, param_start),
                             "end": diagnostic_position(defining_source, param_end),
+                        }},
+                    }], editor
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_call_arity_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-call-arity-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        double = "let double (n: Int): Int = n * 2\r\n"
+        add = "let add (first: Int) (second: Int): Int = first + second\r\n"
+        clean = (add + "let unit (): Int = 1\r\n"
+                 "let partial (): (Int) -> Int = add(unit())\r\n")
+        path.write_bytes(clean.encode())
+        cases = (
+            (double + 'let demo (): Int = { let label = "😀"; double(1, 2 + 3) }\r\n',
+             "2 + 3", 1, 2, None),
+            (add + "let demo (): Int = add()\r\n", ")", 2, 0, "first: Int"),
+            ("let demo (values: Array[Int]): Array[Int] = values.map()\n", ")", 2, 1, None),
+            ('extern "C" { fn foreign(a: Int, b: Int) -> Int; }\n'
+             'let demo (): Int = unsafe { foreign(1) }\n', ")", 2, 1, "b: Int"),
+            ("let demo (apply: (Int) -> Int): Int = apply()\n", ")", 1, 0, None),
+            ("enum State { Ready(Int) }\nlet demo (): State = Ready()\n", ")", 1, 0, None),
+            ('let demo (): Unit = 42 |> println("extra")\n', "42", 1, 2, None),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            for source, highlighted, expected, actual, parameter in cases:
+                start = source.rindex(highlighted)
+                end = start + len(highlighted)
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                [editor] = client.notifications[-1]["params"]["diagnostics"]
+                assert editor["code"] == "CALL_ARITY_MISMATCH", editor
+                assert editor["data"] == {"expected": expected, "actual": actual}, editor
+                assert editor["range"] == {"start": diagnostic_position(source, start),
+                                           "end": diagnostic_position(source, end)}, editor
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(path), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for field in ("code", "data", "message"):
+                    assert report[field] == editor[field], report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), report
+                if parameter is None:
+                    assert "related" not in report and "relatedInformation" not in editor
+                else:
+                    param_start = source.index(parameter)
+                    param_end = param_start + len(parameter)
+                    [related] = report["related"]
+                    assert related["location"] == {"pathHex": location["pathHex"],
+                                                    "start": param_start, "end": param_end}, related
+                    assert editor["relatedInformation"] == [{
+                        "message": "Parameter declared here",
+                        "location": {"uri": uri(path), "range": {
+                            "start": diagnostic_position(source, param_start),
+                            "end": diagnostic_position(source, param_end),
                         }},
                     }], editor
 

@@ -104,8 +104,7 @@ pub enum PExpr {
     EPipe(CallArgument, PExpr, Option[ExprSpan]),
     // The offset points at the member name after the dot.
     EField(PExpr, String, Int),
-    // The optional span covers the receiver in dot syntax.
-    ECall(PExpr, Array[CallArgument], Option[ExprSpan]),
+    ECall(PExpr, Arguments),
     EGenericInst(PExpr, Array[Ty]),
     EIndex(PExpr, PExpr),
     EBlock(PBlock),
@@ -126,6 +125,19 @@ pub struct CallArgument {
 }
 
 pub let unlocated_argument (value: PExpr): CallArgument = CallArgument { value: value, span: None }
+
+pub struct Arguments {
+    pub values: Array[CallArgument],
+    // The right parenthesis, or -1 for a call synthesized without one.
+    pub close: Int,
+    pub receiver: Option[ExprSpan]
+}
+
+pub let synthetic_arguments (values: Array[CallArgument]): Arguments = Arguments {
+    values: values,
+    close: -1,
+    receiver: None
+}
 
 // `starts` is one character offset per entry in `stmts`, parallel to it
 // -- the same shape, and for the same reason, as the lexer's token
@@ -1164,8 +1176,7 @@ let contract_check_call (callee: String) (base_msg: String) (clause: ContractCla
     };
     ECall(
         EIdent(callee, 0 - 1),
-        [unlocated_argument(clause.cond), unlocated_argument(EStr(msg))],
-        None
+        synthetic_arguments([unlocated_argument(clause.cond), unlocated_argument(EStr(msg))])
     )
 }
 
@@ -2036,10 +2047,17 @@ let parse_pipe_rest
 // -- `f(a, b, x)` -- unless a `_` placeholder claims the position.
 pub let desugar_pipe (lhs: CallArgument) (rhs: PExpr) (receiver: Option[ExprSpan]): PExpr =
     match rhs {
-        ECall(callee, args, receiver) => ECall(callee, splice_pipe_args(args, lhs), receiver),
+        ECall(callee, args) => ECall(
+            callee,
+            Arguments { values: splice_pipe_args(args.values, lhs), ..args }
+        ),
         // No argument list to search for a placeholder in, so this is
         // always just `rhs(lhs)`.
-        other => ECall(other, [lhs], receiver),
+        other => ECall(other, Arguments {
+            values: [lhs],
+            close: -1,
+            receiver: receiver
+        }),
     }
 
 // The exact shape a bare `_` argument ALREADY parses to -- the identity
@@ -2385,7 +2403,11 @@ let parse_postfix_from
                 tokens,
                 start,
                 args_r.next_pos,
-                ECall(expr, args_r.value, receiver),
+                ECall(expr, Arguments {
+                    values: args_r.value,
+                    close: offset_at(args_r.next_pos - 1),
+                    receiver: receiver
+                }),
                 ns
             )
         },
@@ -2575,13 +2597,12 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
                 EStr("")
             }
         };
-        let stringified = ECall(EField(inner, "to_string", 0 - 1), [], None);
+        let stringified = ECall(EField(inner, "to_string", 0 - 1), synthetic_arguments([]));
         let acc2 = match acc {
             None => stringified,
             Some(prev) => ECall(
                 EField(prev, "concat", 0 - 1),
-                [unlocated_argument(stringified)],
-                None
+                synthetic_arguments([unlocated_argument(stringified)])
             )
         };
         let lit = match parts[i + 1] {
@@ -2592,7 +2613,10 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
             }
         };
         let acc3 = if lit == "" { acc2 } else {
-            ECall(EField(acc2, "concat", 0 - 1), [unlocated_argument(EStr(lit))], None)
+            ECall(
+                EField(acc2, "concat", 0 - 1),
+                synthetic_arguments([unlocated_argument(EStr(lit))])
+            )
         };
         desugar_interp_str_acc(parts, i + 2, Some(acc3))
     }
@@ -3329,8 +3353,11 @@ let render_expr (e: PExpr): String = match e {
     EBinary(op, lhs, rhs) => sexpr([op_symbol(op), render_expr(lhs), render_expr(rhs)]),
     EPipe(lhs, rhs, _) => sexpr(["|>", render_expr(lhs.value), render_expr(rhs)]),
     EField(base, name, _) => "(field ${render_expr(base)} ${name})",
-    ECall(callee, args, _) => sexpr(
-        Array.concat(["call", render_expr(callee)], Array.map(args, |arg| render_expr(arg.value)))
+    ECall(callee, args) => sexpr(
+        Array.concat(
+            ["call", render_expr(callee)],
+            Array.map(args.values, |arg| render_expr(arg.value))
+        )
     ),
     EGenericInst(callee, args) => sexpr(
         Array.concat(["generic", render_expr(callee)], Array.map(args, |t| render_type(t)))

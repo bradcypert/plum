@@ -95,13 +95,40 @@ let fail_argument_type
     fail_type_diagnostic(diagnostic.Diagnostic {
         code: "ARGUMENT_TYPE_MISMATCH",
         message: "${want}, but this argument is `${actual}`",
-        location: match arg.span {
-            Some(span) => type_error_location(span.start, Some(span.end)),
-            None => argument_location(arg.value),
-        },
+        location: call_argument_location(arg),
         data: argument_type_data(index, expected, actual),
         fix: None,
         related: parameter_note(declaration)
+    })
+}
+
+let call_argument_location (arg: parser.CallArgument): Option[diagnostic.Location] =
+    match arg.span {
+        Some(span) => type_error_location(span.start, Some(span.end)),
+        None => argument_location(arg.value),
+    }
+
+let fail_call_arity
+    (message: String)
+    (expected: Int)
+    (args: parser.Arguments)
+    (source: Option[ParameterSource]): Unit
+= {
+    let actual = args.values.len();
+    let missing = actual < expected;
+    let location = if !missing { call_argument_location(args.values[expected]) }
+    else if args.close >= 0 { type_error_location(args.close, Some(args.close + 1)) }
+    else { type_error_location(current_err_offset(()), None) };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "CALL_ARITY_MISMATCH",
+        message: message,
+        location: location,
+        data: JsonObject([
+            JsonEntry { key: "expected", value: JsonNumber(expected.to_float()) },
+            JsonEntry { key: "actual", value: JsonNumber(actual.to_float()) },
+        ]),
+        fix: None,
+        related: if missing { parameter_note(parameter_declaration(source, actual)) } else { [] }
     })
 }
 

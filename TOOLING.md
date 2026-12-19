@@ -35,6 +35,9 @@ Return-type mismatches include `data.expected` and `data.actual`.
 `ARGUMENT_TYPE_MISMATCH` includes `data.expected`, `data.actual`, and
 `data.argument`, the one-based position in the called signature. That
 position includes a method receiver when it supplies the first parameter.
+`CALL_ARITY_MISMATCH` includes the expected and actual argument counts in
+`data.expected` and `data.actual`. An implicit receiver contributes to the
+count when the method is checked against a signature that includes it.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
@@ -124,6 +127,9 @@ return type alongside a return-type mismatch and the first occurrence of
 a duplicate manifest key alongside the duplicate.
 For an argument type mismatch, the editor underlines the argument and can
 link to the corresponding parameter when its declaration is available.
+An argument-count error points to the first extra argument or the closing
+parenthesis of a call with missing arguments. When the parameter declaration
+is available, the diagnostic links to the first missing parameter.
 
 For a non-exhaustive match, choose **Add missing match arms** from your
 editor's quick fixes. Plum inserts each missing variant with wildcards

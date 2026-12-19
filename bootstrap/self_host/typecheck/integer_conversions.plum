@@ -21,9 +21,9 @@ let infer_integer_conversion
     (namespace: String)
     (namespace_offset: Int)
     (name: String)
-    (args: Array[parser.CallArgument]): InferResult
+    (args: parser.Arguments): InferResult
 = {
-    require_call_arity("${namespace}.${name}", 1, args.len());
+    require_call_arity("${namespace}.${name}", 1, args);
     let dest_ty = match integer_named(namespace) {
         Some(t) => t,
         None => ITUnit
@@ -33,7 +33,7 @@ let infer_integer_conversion
         Some(k) => k,
         None => IntegerI64
     };
-    let value = infer_expr(p2, state, env, acc, args[0].value);
+    let value = infer_expr(p2, state, env, acc, args.values[0].value);
     let source_ty = subst_apply(value.subst, value.ty);
     let source = match integer_kind(source_ty) {
         Some(k) => k,

@@ -97,8 +97,8 @@ let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit]
         EBinary(_, l, r) => expr_edits(chars, r, expr_edits(chars, l, acc)),
         EPipe(l, r, _) => expr_edits(chars, r, expr_edits(chars, l.value, acc)),
         EField(b, _, _) => expr_edits(chars, b, acc),
-        ECall(callee, args, _) => Array.fold(
-            args,
+        ECall(callee, args) => Array.fold(
+            args.values,
             expr_edits(chars, callee, acc),
             |edits, arg| expr_edits(chars, arg.value, edits)
         ),

@@ -1834,7 +1834,7 @@ let infer_expr_inner
         ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, _) => infer_field(p2, state, env, acc, base, name),
-        ECall(callee, args, receiver) => infer_call(p2, state, env, acc, callee, args, receiver),
+        ECall(callee, args) => infer_call(p2, state, env, acc, callee, args),
         EBlock(block) => infer_block(p2, state, env, acc, block),
         EIf(cond, then_branch, else_branch) => infer_if(
             p2,
@@ -1929,16 +1929,16 @@ let infer_expr_for_return
     (expected: ITy): InferResult
 =
     match e {
-        ECall(EField(EIdent("Array", _), "fold", _), args, _)
-            if args.len() == 3 && !has_value_binding(p2, env, "Array") =>
+        ECall(EField(EIdent("Array", _), "fold", _), args)
+            if args.values.len() == 3 && !has_value_binding(p2, env, "Array") =>
             infer_array_fold_expected(
                 p2,
                 state,
                 env,
                 acc,
-                args[0],
-                args[1],
-                args[2],
+                args.values[0],
+                args.values[1],
+                args.values[2],
                 Some(expected)
             ),
         _ => infer_expected(p2, state, env, acc, e, expected),
@@ -2055,9 +2055,23 @@ let infer_ident
             // already work, which is why the workaround (writing
             // `|n| double(n)` by hand) always did.
             None => match find_sig(p2, name) {
-                Some(sig) => infer_partial_call(p2, state, env, acc, sig, []),
+                Some(sig) => infer_partial_call(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    sig,
+                    parser.synthetic_arguments([])
+                ),
                 None => match builtin_sig(name) {
-                    Some(sig) => infer_partial_call(p2, state, env, acc, sig, []),
+                    Some(sig) => infer_partial_call(
+                        p2,
+                        state,
+                        env,
+                        acc,
+                        sig,
+                        parser.synthetic_arguments([])
+                    ),
                     None => if lexer.is_capitalized(name) {
                         infer_variant_ref(p2, state, acc, name)
                     } else {
@@ -3032,7 +3046,7 @@ let infer_field
         fail_tc("NativeLayout queries require a direct call and cannot be used as function values");
     };
     match qualified_fn_ref(p2, env, base, name) {
-        Some(sig) => infer_partial_call(p2, state, env, acc, sig, []),
+        Some(sig) => infer_partial_call(p2, state, env, acc, sig, parser.synthetic_arguments([])),
         None => match qualified_global(p2, env, base, name) {
             Some(g) => {
                 let r = infer_reference_global(p2, state, acc, g);
@@ -3534,9 +3548,9 @@ let unify_variant_args_acc (payload: Array[ITy]) (args: Array[ITy]) (i: Int) (ac
 let channel_elem_ty
     (p2: Program2)
     (callee: parser.PExpr)
-    (args: Array[parser.CallArgument]): Option[ITy]
+    (args: parser.Arguments): Option[ITy]
 =
-    if !Array.is_empty(args) { None }
+    if !Array.is_empty(args.values) { None }
     else {
         match callee {
             EGenericInst(inner, targs) =>
@@ -3558,10 +3572,9 @@ let infer_call
     (env: TyEnv)
     (acc: Subst)
     (callee: parser.PExpr)
-    (args: Array[parser.CallArgument])
-    (receiver_span: Option[parser.ExprSpan]): InferResult
+    (args: parser.Arguments): InferResult
 =
-    infer_call_expected(p2, state, env, acc, callee, args, receiver_span, None)
+    infer_call_expected(p2, state, env, acc, callee, args, None)
 
 let infer_call_expected
     (p2: Program2)
@@ -3569,8 +3582,7 @@ let infer_call_expected
     (env: TyEnv)
     (acc: Subst)
     (callee: parser.PExpr)
-    (args: Array[parser.CallArgument])
-    (receiver_span: Option[parser.ExprSpan])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
     match raw_pointer_constructor(callee) {
@@ -3584,16 +3596,7 @@ let infer_call_expected
                     state,
                     TChannelNew
                 ),
-                None => infer_call_shapes(
-                    p2,
-                    state,
-                    env,
-                    acc,
-                    callee,
-                    args,
-                    receiver_span,
-                    expected
-                ),
+                None => infer_call_shapes(p2, state, env, acc, callee, args, expected),
             },
         }
     }
@@ -3604,8 +3607,7 @@ let infer_call_shapes
     (env: TyEnv)
     (acc: Subst)
     (callee: parser.PExpr)
-    (args: Array[parser.CallArgument])
-    (receiver_span: Option[parser.ExprSpan])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
     match callee {
@@ -3636,7 +3638,7 @@ let infer_call_shapes
                         state,
                         env,
                         acc,
-                        parser.CallArgument { value: base, span: receiver_span },
+                        parser.CallArgument { value: base, span: args.receiver },
                         method_name,
                         args,
                         expected
@@ -3710,15 +3712,18 @@ let infer_call_shapes
                                     method_name,
                                     args
                                 )
-                            } else if builtin_ns_method(ns, method_name) && args.len() >= 1 {
+                            } else if builtin_ns_method(ns, method_name) && args.values.len() >= 1 {
                                 infer_method_call_expected(
                                     p2,
                                     state,
                                     env,
                                     acc,
-                                    args[0],
+                                    args.values[0],
                                     method_name,
-                                    Array.slice(args, 1, args.len()),
+                                    parser.Arguments {
+                                        values: Array.slice(args.values, 1, args.values.len()),
+                                        ..args
+                                    },
                                     expected
                                 )
                             } else {
@@ -3812,7 +3817,7 @@ let infer_call_shapes
                                                         acc,
                                                         parser.CallArgument {
                                                             value: base,
-                                                            span: receiver_span
+                                                            span: args.receiver
                                                         },
                                                         method_name,
                                                         args,
@@ -3855,7 +3860,7 @@ let infer_call_shapes
                                 state,
                                 env,
                                 acc,
-                                parser.CallArgument { value: base, span: receiver_span },
+                                parser.CallArgument { value: base, span: args.receiver },
                                 method_name,
                                 args,
                                 expected
@@ -3868,7 +3873,7 @@ let infer_call_shapes
                     state,
                     env,
                     acc,
-                    parser.CallArgument { value: base, span: receiver_span },
+                    parser.CallArgument { value: base, span: args.receiver },
                     method_name,
                     args,
                     expected
@@ -3883,7 +3888,7 @@ let infer_call_shapes
                 acc,
                 callee,
                 params.len(),
-                args.len(),
+                args.values.len(),
                 expected
             );
             infer_closure_call(
@@ -3923,8 +3928,8 @@ let partial_call_parameter_source
     (supplied: Int): Option[ParameterSource]
 =
     match callee {
-        ECall(inner, args, _) if !Array.is_empty(args) =>
-            partial_call_parameter_source(p2, env, inner, supplied + args.len()),
+        ECall(inner, args) if !Array.is_empty(args.values) =>
+            partial_call_parameter_source(p2, env, inner, supplied + args.values.len()),
         EIdent(name, _) if name != "println" && supplied > 0
             && !Option.is_some(tyenv_lookup(env, name)) =>
             match find_sig(p2, name) {
@@ -3941,10 +3946,17 @@ let partial_call_parameter_source
 // Special calls lower directly to fixed-shape typed nodes instead of
 // going through a FnSig. Validate their whole argument list before any
 // indexing or inference so no source expression can be silently dropped.
-let require_call_arity (name: String) (expected: Int) (actual: Int): Unit =
+let require_call_arity (name: String) (expected: Int) (args: parser.Arguments): Unit = {
+    let actual = args.values.len();
     if actual != expected {
-        fail_tc("${name} expects ${expected.to_string()} argument(s), got ${actual.to_string()}")
+        fail_call_arity(
+            "${name} expects ${expected} argument(s), got ${actual}",
+            expected,
+            args,
+            None
+        )
     }
+}
 
 let infer_array_ns_call_expected
     (p2: Program2)
@@ -3952,20 +3964,29 @@ let infer_array_ns_call_expected
     (env: TyEnv)
     (acc: Subst)
     (fn_name: String)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 = {
     // Method syntax reaches here with the receiver prepended, so both
     // spellings share the same signature and validation.
     if fn_name == "map" {
-        require_call_arity("Array.map", 2, args.len());
-        infer_array_map_expected(p2, state, env, acc, args[0], args[1], expected)
+        require_call_arity("Array.map", 2, args);
+        infer_array_map_expected(p2, state, env, acc, args.values[0], args.values[1], expected)
     } else if fn_name == "filter" {
-        require_call_arity("Array.filter", 2, args.len());
-        infer_array_filter(p2, state, env, acc, args[0], args[1])
+        require_call_arity("Array.filter", 2, args);
+        infer_array_filter(p2, state, env, acc, args.values[0], args.values[1])
     } else if fn_name == "fold" {
-        require_call_arity("Array.fold", 3, args.len());
-        infer_array_fold_expected(p2, state, env, acc, args[0], args[1], args[2], expected)
+        require_call_arity("Array.fold", 3, args);
+        infer_array_fold_expected(
+            p2,
+            state,
+            env,
+            acc,
+            args.values[0],
+            args.values[1],
+            args.values[2],
+            expected
+        )
     }
     else {
         {
@@ -4163,20 +4184,20 @@ let infer_partial_closure_call
     (acc: Subst)
     (ptys: Array[ITy])
     (ret: ITy)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (callee_texpr: TExpr)
     (parameter_source: Option[ParameterSource])
     (expected: Option[ITy]): InferResult
 = {
-    let supplied = Array.slice(ptys, 0, args.len());
-    let residual = Array.slice(ptys, args.len(), ptys.len());
+    let supplied = Array.slice(ptys, 0, args.values.len());
+    let residual = Array.slice(ptys, args.values.len(), ptys.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, ret), expected);
     let ar = infer_call_args(
         p2,
         state,
         env,
         seeded,
-        CallArguments(args, "", parameter_source),
+        CallArguments(args.values, "", parameter_source),
         supplied,
         0,
         []
@@ -4217,14 +4238,14 @@ let infer_closure_call
     (env: TyEnv)
     (acc: Subst)
     (fn_ty: ITy)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (callee_texpr: TExpr)
     (parameter_source: Option[ParameterSource])
     (expected: Option[ITy]): InferResult
 = {
     match subst_apply(acc, fn_ty) {
         ITFunction(ptys, ret) =>
-            if !Array.is_empty(args) && args.len() < ptys.len() {
+            if !Array.is_empty(args.values) && args.values.len() < ptys.len() {
                 infer_partial_closure_call(
                     p2,
                     state,
@@ -4270,12 +4291,22 @@ let infer_closure_call_exact
     (env: TyEnv)
     (acc: Subst)
     (fn_ty: ITy)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (callee_texpr: TExpr)
     (parameter_source: Option[ParameterSource])
     (expected: Option[ITy]): InferResult
 = {
-    let fr = fresh_list(state, args.len());
+    match subst_apply(acc, fn_ty) {
+        ITFunction(params, _) if params.len() != args.values.len() =>
+            fail_call_arity(
+                "call expects ${params.len()} argument(s), found ${args.values.len()}",
+                params.len(),
+                args,
+                parameter_source
+            ),
+        _ => (),
+    };
+    let fr = fresh_list(state, args.values.len());
     let retf = fresh(fr.state);
     let s1 = match unify(subst_apply(acc, fn_ty), ITFunction(fr.tys, retf.ty)) {
         Ok(s) => subst_compose(s, acc),
@@ -4290,7 +4321,7 @@ let infer_closure_call_exact
         retf.state,
         env,
         seeded,
-        CallArguments(args, "", parameter_source),
+        CallArguments(args.values, "", parameter_source),
         Array.map(fr.tys, |t| subst_apply(seeded, t)),
         0,
         []
@@ -4386,7 +4417,7 @@ let infer_namespaced_method
     (base_ty: ITy)
     (receiver: parser.CallArgument)
     (method_name: String)
-    (args: Array[parser.CallArgument]): InferResult
+    (args: parser.Arguments): InferResult
 =
     infer_namespaced_method_expected(
         p2,
@@ -4408,7 +4439,7 @@ let infer_namespaced_method_expected
     (base_ty: ITy)
     (receiver: parser.CallArgument)
     (method_name: String)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
     match ity_namespace(base_ty) {
@@ -4425,7 +4456,7 @@ let infer_namespaced_method_expected
                     env,
                     acc,
                     sig,
-                    Array.concat([receiver], args),
+                    parser.Arguments { values: Array.concat([receiver], args.values), ..args },
                     expected
                 ),
                 // A declaration wins over a builtin of the same name,
@@ -4437,7 +4468,7 @@ let infer_namespaced_method_expected
                         env,
                         acc,
                         sig,
-                        Array.concat([receiver], args),
+                        parser.Arguments { values: Array.concat([receiver], args.values), ..args },
                         expected
                     ),
                     // `Array.map`/`filter`/`fold` have no `FnSig` to
@@ -4457,7 +4488,10 @@ let infer_namespaced_method_expected
                                 env,
                                 acc,
                                 method_name,
-                                Array.concat([receiver], args),
+                                parser.Arguments {
+                                    values: Array.concat([receiver], args.values),
+                                    ..args
+                                },
                                 expected
                             )
                         } else {
@@ -4475,7 +4509,7 @@ let infer_named_call
     (env: TyEnv)
     (acc: Subst)
     (name: String)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
     if name == "println" { infer_println_call(p2, state, env, acc, args) }
@@ -4493,12 +4527,20 @@ let infer_named_call
                 // `ref` still shadows it — the same precedence every
                 // other builtin gets. It can't go in `builtin_sig`
                 // because its result type depends on its argument's.
-                None => if name == "ref" && args.len() == 1 {
+                None => if name == "ref" {
+                    require_call_arity("ref", 1, args);
                     let inner = match expected {
                         Some(ITRef(t)) => Some(t),
                         _ => None
                     };
-                    let r = infer_optional_expected(p2, state, env, acc, args[0].value, inner);
+                    let r = infer_optional_expected(
+                        p2,
+                        state,
+                        env,
+                        acc,
+                        args.values[0].value,
+                        inner
+                    );
                     ir_leaf(ITRef(subst_apply(r.subst, r.ty)), r.subst, r.state, TRefNew(r.texpr))
                 } else {
                     if lexer.is_capitalized(name) {
@@ -4534,10 +4576,10 @@ let infer_println_call
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (args: Array[parser.CallArgument]): InferResult
+    (args: parser.Arguments): InferResult
 = {
-    require_call_arity("println", 1, args.len());
-    let r = infer_expr(p2, state, env, acc, args[0].value);
+    require_call_arity("println", 1, args);
+    let r = infer_expr(p2, state, env, acc, args.values[0].value);
     ir_leaf(ITUnit, r.subst, r.state, TPrintln(r.texpr))
 }
 
@@ -4576,7 +4618,7 @@ let infer_partial_call
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.CallArgument]): InferResult
+    (args: parser.Arguments): InferResult
 =
     infer_partial_call_expected(p2, state, env, acc, sig, args, None)
 
@@ -4586,7 +4628,7 @@ let infer_partial_call_expected
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 = {
     // Ordinary function types cannot preserve an unsafe-call obligation.
@@ -4600,15 +4642,15 @@ let infer_partial_call_expected
     let fr = fresh_list(state, sig.generics.len());
     let inst_params = Array.map(sig.params, |t| instantiate_template(sig.generics, fr.tys, t));
     let inst_ret = instantiate_template(sig.generics, fr.tys, function_return(p2, sig));
-    let supplied = Array.slice(inst_params, 0, args.len());
-    let residual = Array.slice(inst_params, args.len(), inst_params.len());
+    let supplied = Array.slice(inst_params, 0, args.values.len());
+    let residual = Array.slice(inst_params, args.values.len(), inst_params.len());
     let seeded = seed_expected_result(acc, ITFunction(residual, inst_ret), expected);
     let ar = infer_call_args(
         p2,
         fr.state,
         env,
         seeded,
-        CallArguments(args, sig.name, sig.parameter_source),
+        CallArguments(args.values, sig.name, sig.parameter_source),
         supplied,
         0,
         []
@@ -4732,7 +4774,7 @@ let infer_fn_call
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.CallArgument]): InferResult
+    (args: parser.Arguments): InferResult
 =
     infer_fn_call_expected(p2, state, env, acc, sig, args, None)
 
@@ -4742,7 +4784,7 @@ let infer_fn_call_expected
     (env: TyEnv)
     (acc: Subst)
     (sig: FnSig)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 = {
     if is_explicit_unsafe_call(sig) && !UNSAFE.get() {
@@ -4752,9 +4794,12 @@ let infer_fn_call_expected
         // No currying for an extern: there is no closure to build over
         // its remaining parameters, and a partial application would have
         // nothing to compile to.
-        if sig.params.len() != args.len() {
-            fail_tc(
-                "call to extern ${sig.name}: expected ${sig.params.len()} argument(s), found ${args.len()}"
+        if sig.params.len() != args.values.len() {
+            fail_call_arity(
+                "call to extern ${sig.name}: expected ${sig.params.len()} argument(s), found ${args.values.len()}",
+                sig.params.len(),
+                args,
+                sig.parameter_source
             )
         };
         if !UNSAFE.get() {
@@ -4765,13 +4810,13 @@ let infer_fn_call_expected
             state,
             env,
             acc,
-            CallArguments(args, sig.name, sig.parameter_source),
+            CallArguments(args.values, sig.name, sig.parameter_source),
             sig.params,
             0,
             []
         );
         ir_leaf(function_return(p2, sig), ar.subst, ar.state, TExternCall(sig.name, ar.texprs))
-    } else if Array.is_empty(args) && sig.params.len() == 1 && is_unit_ty(sig.params[0]) {
+    } else if Array.is_empty(args.values) && sig.params.len() == 1 && is_unit_ty(sig.params[0]) {
         // `f()` where `f` was declared `let f (): T`. That declaration
         // has ONE parameter -- the empty-tuple pattern -- so the call
         // needs one argument, and the real compiler synthesizes it
@@ -4792,16 +4837,19 @@ let infer_fn_call_expected
             env,
             acc,
             sig,
-            [parser.unlocated_argument(ETuple([]))],
+            parser.Arguments { values: [parser.unlocated_argument(ETuple([]))], ..args },
             expected
         )
     } else {
-        if !Array.is_empty(args) && args.len() < sig.params.len() {
+        if !Array.is_empty(args.values) && args.values.len() < sig.params.len() {
             infer_partial_call_expected(p2, state, env, acc, sig, args, expected)
         } else {
-            if sig.params.len() != args.len() {
-                fail_tc(
-                    "call to ${sig.name}: expected ${sig.params.len()} argument(s), found ${args.len()}"
+            if sig.params.len() != args.values.len() {
+                fail_call_arity(
+                    "call to ${sig.name}: expected ${sig.params.len()} argument(s), found ${args.values.len()}",
+                    sig.params.len(),
+                    args,
+                    sig.parameter_source
                 )
             };
             let fr = fresh_list(state, sig.generics.len());
@@ -4816,7 +4864,7 @@ let infer_fn_call_expected
                 fr.state,
                 env,
                 seeded,
-                CallArguments(args, sig.name, sig.parameter_source),
+                CallArguments(args.values, sig.name, sig.parameter_source),
                 inst_params,
                 0,
                 []
@@ -5280,11 +5328,11 @@ let infer_method_call_expected
     (acc: Subst)
     (receiver: parser.CallArgument)
     (method_name: String)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
     if method_name == "hash" {
-        if args.len() != 0 { fail_tc(".hash() takes no arguments") };
+        if args.values.len() != 0 { fail_tc(".hash() takes no arguments") };
         let r = infer_expr(p2, state, env, acc, receiver.value);
         let t = subst_apply(r.subst, r.ty);
         if Option.is_some(first_unhashable(p2.ctx, t, [])) {
@@ -5292,11 +5340,11 @@ let infer_method_call_expected
         };
         ir_leaf(ITInt, r.subst, r.state, TMethodCall("hash", r.texpr, []))
     } else if method_name == "to_string" {
-        require_call_arity(".to_string", 0, args.len());
+        require_call_arity(".to_string", 0, args);
         let r = infer_expr(p2, state, env, acc, receiver.value);
         reject_unrenderable(p2, subst_apply(r.subst, r.ty));
         ir_leaf(ITStr, r.subst, r.state, TMethodCall("to_string", r.texpr, []))
-    } else if method_name == "concat" && args.len() == 1 {
+    } else if method_name == "concat" && args.values.len() == 1 {
         // String concatenation is a primitive; `Array.concat` is an
         // ordinary declared function. A non-String receiver goes to the
         // namespaced rule rather than failing here -- `a.concat(b)` on
@@ -5317,14 +5365,14 @@ let infer_method_call_expected
             ),
             Ok(s0) => {
                 let s1 = subst_compose(s0, br.subst);
-                let ar = infer_expr(p2, br.state, env, s1, args[0].value);
-                let s2 = check_builtin_argument("String.concat", 1, args[0], ar, ITStr);
+                let ar = infer_expr(p2, br.state, env, s1, args.values[0].value);
+                let s2 = check_builtin_argument("String.concat", 1, args.values[0], ar, ITStr);
                 ir_leaf(ITStr, s2, ar.state, TMethodCall("concat", br.texpr, [ar.texpr]))
             },
         }
     } else if (
         method_name == "ends_with" || method_name == "starts_with" || method_name == "contains"
-    ) && args.len() == 1 {
+    ) && args.values.len() == 1 {
         // Compiler PRIMITIVES lowered straight to IR nodes (`StrEndsWith`
         // and friends), not prelude functions — so they have no entry in
         // `builtin_sig` and are recognised here, alongside the other
@@ -5355,12 +5403,18 @@ let infer_method_call_expected
             ),
             Ok(s0) => {
                 let s1 = subst_compose(s0, br.subst);
-                let ar = infer_expr(p2, br.state, env, s1, args[0].value);
-                let s2 = check_builtin_argument("String.${method_name}", 1, args[0], ar, ITStr);
+                let ar = infer_expr(p2, br.state, env, s1, args.values[0].value);
+                let s2 = check_builtin_argument(
+                    "String.${method_name}",
+                    1,
+                    args.values[0],
+                    ar,
+                    ITStr
+                );
                 ir_leaf(ITBool, s2, ar.state, TMethodCall(method_name, br.texpr, [ar.texpr]))
             },
         }
-    } else if method_name == "split" && args.len() == 1 {
+    } else if method_name == "split" && args.values.len() == 1 {
         // Another compiler primitive, same as `ends_with` above.
         let br = infer_expr(p2, state, env, acc, receiver.value);
         let s1 = match unify(subst_apply(br.subst, br.ty), ITStr) {
@@ -5370,11 +5424,11 @@ let infer_method_call_expected
                 br.subst
             }
         };
-        let ar = infer_expr(p2, br.state, env, s1, args[0].value);
-        let s2 = check_builtin_argument("String.split", 1, args[0], ar, ITStr);
+        let ar = infer_expr(p2, br.state, env, s1, args.values[0].value);
+        let s2 = check_builtin_argument("String.split", 1, args.values[0], ar, ITStr);
         ir_leaf(arr_of(ITStr), s2, ar.state, TMethodCall("split", br.texpr, [ar.texpr]))
     } else if (method_name == "to_upper" || method_name == "to_lower" || method_name == "trim")
-        && Array.is_empty(args) {
+        && Array.is_empty(args.values) {
             // Str -> Str, no arguments. Compiler primitives like
             // `ends_with`/`split` above, recognised by name and arity.
             let br = infer_expr(p2, state, env, acc, receiver.value);
@@ -5386,7 +5440,7 @@ let infer_method_call_expected
                 }
             };
             ir_leaf(ITStr, s1, br.state, TMethodCall(method_name, br.texpr, []))
-        } else if method_name == "replace" && args.len() == 2 {
+        } else if method_name == "replace" && args.values.len() == 2 {
             // Str -> Str -> Str -> Str: haystack, needle, replacement.
             let br = infer_expr(p2, state, env, acc, receiver.value);
             let s1 = match unify(subst_apply(br.subst, br.ty), ITStr) {
@@ -5396,12 +5450,12 @@ let infer_method_call_expected
                     br.subst
                 }
             };
-            let a1 = infer_expr(p2, br.state, env, s1, args[0].value);
-            let s2 = check_builtin_argument("String.replace", 1, args[0], a1, ITStr);
-            let a2 = infer_expr(p2, a1.state, env, s2, args[1].value);
-            let s3 = check_builtin_argument("String.replace", 2, args[1], a2, ITStr);
+            let a1 = infer_expr(p2, br.state, env, s1, args.values[0].value);
+            let s2 = check_builtin_argument("String.replace", 1, args.values[0], a1, ITStr);
+            let a2 = infer_expr(p2, a1.state, env, s2, args.values[1].value);
+            let s3 = check_builtin_argument("String.replace", 2, args.values[1], a2, ITStr);
             ir_leaf(ITStr, s3, a2.state, TMethodCall("replace", br.texpr, [a1.texpr, a2.texpr]))
-        } else if method_name == "to_float" && Array.is_empty(args) {
+        } else if method_name == "to_float" && Array.is_empty(args.values) {
             // `Int.to_float()` — a compiler primitive (`ir::Expr::ToFloat`),
             // like `ends_with`/`split` above, so it has no `builtin_sig`
             // entry and is recognised here by name and arity.
@@ -5414,7 +5468,8 @@ let infer_method_call_expected
                 }
             };
             ir_leaf(ITFloat, s1, r.state, TMethodCall("to_float", r.texpr, []))
-        } else if (method_name == "to_int" || method_name == "round_to_int") && Array.is_empty(args) {
+        } else if (method_name == "to_int" || method_name == "round_to_int")
+        && Array.is_empty(args.values) {
             // Documented saturating Float-to-Int. `to_int` truncates toward
             // zero; `round_to_int` rounds first with the same convention as
             // `Float.round`. NaN becomes 0; overflow saturates. Recognised
@@ -5428,9 +5483,9 @@ let infer_method_call_expected
                 }
             };
             ir_leaf(ITInt, s1, r.state, TMethodCall(method_name, r.texpr, []))
-        } else if method_name == "len" && Array.is_empty(args) {
-            infer_len(p2, state, env, acc, receiver)
-        } else if method_name == "send" && args.len() == 1 {
+        } else if method_name == "len" && Array.is_empty(args.values) {
+            infer_len(p2, state, env, acc, receiver, args)
+        } else if method_name == "send" && args.values.len() == 1 {
             let r = infer_expr(p2, state, env, acc, receiver.value);
             let ef = fresh(r.state);
             let s1 = match unify(subst_apply(r.subst, r.ty), ITStruct("Sender", [ef.ty])) {
@@ -5440,8 +5495,8 @@ let infer_method_call_expected
                     r.subst
                 },
             };
-            let vr = infer_expr(p2, ef.state, env, s1, args[0].value);
-            let s2 = check_builtin_argument("Sender.send", 1, args[0], vr, ef.ty);
+            let vr = infer_expr(p2, ef.state, env, s1, args.values[0].value);
+            let s2 = check_builtin_argument("Sender.send", 1, args.values[0], vr, ef.ty);
             ir_leaf(
                 ITEnum(
                     parser.qualify_type(parser.PRELUDE_MODULE(), "Result"),
@@ -5451,7 +5506,7 @@ let infer_method_call_expected
                 vr.state,
                 TChannelSend(r.texpr, vr.texpr)
             )
-        } else if method_name == "recv" && Array.is_empty(args) {
+        } else if method_name == "recv" && Array.is_empty(args.values) {
             let r = infer_expr(p2, state, env, acc, receiver.value);
             let ef = fresh(r.state);
             let s1 = match unify(subst_apply(r.subst, r.ty), ITStruct("Receiver", [ef.ty])) {
@@ -5470,7 +5525,7 @@ let infer_method_call_expected
                 ef.state,
                 TChannelRecv(r.texpr)
             )
-        } else if method_name == "join" && Array.is_empty(args) {
+        } else if method_name == "join" && Array.is_empty(args.values) {
             // `t.join()` -- wait for the task and take its value. Recognised
             // by SHAPE, matching the real compiler's own precedent: a struct
             // with an unrelated zero-argument field called `join` would
@@ -5486,7 +5541,7 @@ let infer_method_call_expected
             };
             ir_leaf(subst_apply(s1, ef.ty), s1, ef.state, TTaskJoin(r.texpr))
         } else if method_name == "as_cstr" {
-            require_call_arity(".as_cstr", 0, args.len());
+            require_call_arity(".as_cstr", 0, args);
             // Retain/transfer the String or Bytes cell as an owned CStr. Embedded
             // NUL is preserved for length-based binary FFI; C string consumers
             // still stop at the first NUL. Creating this owned view is safe.
@@ -5505,7 +5560,7 @@ let infer_method_call_expected
                     ir_leaf(ITCStr, s1, r.state, TAsCStr(r.texpr))
                 },
             }
-        } else if method_name == "as_string" && Array.is_empty(args) {
+        } else if method_name == "as_string" && Array.is_empty(args.values) {
             // Copy NUL-terminated bytes. CStr owns a Plum cell; RawCStr has only
             // the native caller's lifetime guarantee. Bytes.as_string is the
             // separate, checked UTF-8 conversion returning Result.
@@ -5538,7 +5593,7 @@ let infer_method_call_expected
                     ir_leaf(ITStr, subst_compose(x, r.subst), r.state, TAsString(r.texpr))
                 },
             }
-        } else if method_name == "remove" && args.len() == 1 {
+        } else if method_name == "remove" && args.values.len() == 1 {
             // `xs.remove(i)` -- a new array without element `i`.
             //
             // This comment used to say arity separates it from
@@ -5563,8 +5618,8 @@ let infer_method_call_expected
                 ),
                 Ok(s0) => {
                     let s1 = subst_compose(s0, br.subst);
-                    let ir = infer_expr(p2, ef.state, env, s1, args[0].value);
-                    let s2 = check_builtin_argument("Array.remove", 1, args[0], ir, ITInt);
+                    let ir = infer_expr(p2, ef.state, env, s1, args.values[0].value);
+                    let s2 = check_builtin_argument("Array.remove", 1, args.values[0], ir, ITInt);
                     ir_leaf(
                         subst_apply(s2, ITStruct("Array", [ef.ty])),
                         s2,
@@ -5573,11 +5628,11 @@ let infer_method_call_expected
                     )
                 },
             }
-        } else if method_name == "push" && args.len() == 1 {
-            infer_array_push(p2, state, env, acc, receiver, args[0], expected)
-        } else if method_name == "set" && args.len() == 2 {
-            infer_array_set(p2, state, env, acc, receiver, args[0], args[1])
-        } else if method_name == "get" && Array.is_empty(args) {
+        } else if method_name == "push" && args.values.len() == 1 {
+            infer_array_push(p2, state, env, acc, receiver, args.values[0], expected)
+        } else if method_name == "set" && args.values.len() == 2 {
+            infer_array_set(p2, state, env, acc, receiver, args.values[0], args.values[1])
+        } else if method_name == "get" && Array.is_empty(args.values) {
             // `r.get()` on a `Ref[T]` yields `T`. The receiver is unified
             // against `Ref[fresh]` rather than inspected, so it works even
             // when the receiver's type is not yet resolved.
@@ -5591,7 +5646,7 @@ let infer_method_call_expected
                 },
             };
             ir_leaf(subst_apply(s1, inner.ty), s1, inner.state, TMethodCall("get", r.texpr, []))
-        } else if method_name == "set" && args.len() == 1 {
+        } else if method_name == "set" && args.values.len() == 1 {
             // `r.set(v)` on a `Ref[T]`. Distinguished from `Array.set`
             // above purely by ARITY -- the array form takes an index too.
             let r = infer_expr(p2, state, env, acc, receiver.value);
@@ -5599,9 +5654,17 @@ let infer_method_call_expected
                 ITRef(t) => t,
                 _ => ITUnit
             };
-            let vr = infer_expected_value(p2, r.state, env, r.subst, args[0].value, want, true);
+            let vr = infer_expected_value(
+                p2,
+                r.state,
+                env,
+                r.subst,
+                args.values[0].value,
+                want,
+                true
+            );
             let s1 = match subst_apply(vr.subst, r.ty) {
-                ITRef(inner) => check_builtin_argument("Ref.set", 1, args[0], vr, inner),
+                ITRef(inner) => check_builtin_argument("Ref.set", 1, args.values[0], vr, inner),
                 receiver => constrain_operand(
                     vr.subst,
                     receiver,
@@ -5710,7 +5773,8 @@ let infer_len
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (receiver: parser.CallArgument): InferResult
+    (receiver: parser.CallArgument)
+    (args: parser.Arguments): InferResult
 = {
     let br = infer_expr(p2, state, env, acc, receiver.value);
     let bt = subst_apply(br.subst, br.ty);
@@ -5733,7 +5797,7 @@ let infer_len
                     bt,
                     receiver,
                     "len",
-                    []
+                    args
                 ),
             }
         },
