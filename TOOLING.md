@@ -127,9 +127,11 @@ return type alongside a return-type mismatch and the first occurrence of
 a duplicate manifest key alongside the duplicate.
 For an argument type mismatch, the editor underlines the argument and can
 link to the corresponding parameter when its declaration is available.
-An argument-count error points to the first extra argument or the closing
-parenthesis of a call with missing arguments. When the parameter declaration
-is available, the diagnostic links to the first missing parameter.
+An argument-count error points to the first extra argument. If an argument
+is missing, it points to the argument list's closing parenthesis when
+present. Calls written without an argument list, such as `value |> f`,
+use the enclosing statement's source position. When the parameter
+declaration is available, the diagnostic links to the first missing parameter.
 
 For a non-exhaustive match, choose **Add missing match arms** from your
 editor's quick fixes. Plum inserts each missing variant with wildcards

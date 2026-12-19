@@ -329,7 +329,10 @@ def check_call_arity_diagnostics(compiler):
         clean = (add + "let unit (): Int = 1\r\n"
                  "let partial (): (Int) -> Int = add(unit())\r\n"
                  "let lookup (m: Map[Int, Int]): (Int) -> Option[Int] = m.get()\r\n"
-                 "let join_with (xs: Array[String]): (String) -> String = xs.join()\r\n")
+                 "let join_with (xs: Array[String]): (String) -> String = xs.join()\r\n"
+                 "struct Box { value: Int }\r\n"
+                 "let Box.get (box: Box): Box = box\r\n"
+                 "let chain (box: Box): Box = box" + ".get()" * 24 + "\r\n")
         path.write_bytes(clean.encode())
         cases = (
             (double + 'let demo (): Int = { let label = "😀"; double(1, 2 + 3) }\r\n',

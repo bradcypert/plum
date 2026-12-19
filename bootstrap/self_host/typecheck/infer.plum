@@ -4439,6 +4439,31 @@ let infer_namespaced_method_expected
     (method_name: String)
     (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
+=
+    infer_namespaced_method_with_receiver(
+        p2,
+        state,
+        env,
+        acc,
+        base_ty,
+        receiver,
+        method_name,
+        args,
+        expected,
+        None
+    )
+
+let infer_namespaced_method_with_receiver
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (base_ty: ITy)
+    (receiver: parser.CallArgument)
+    (method_name: String)
+    (args: parser.Arguments)
+    (expected: Option[ITy])
+    (inferred_receiver: Option[InferResult]): InferResult
 = {
     let supplied = parser.Arguments { values: Array.concat([receiver], args.values), ..args };
     match ity_namespace(base_ty) {
@@ -4455,18 +4480,28 @@ let infer_namespaced_method_expected
         Some(ns) => {
             let qualified = ns.concat(".").concat(method_name);
             match find_sig_for_method(p2, base_ty, qualified) {
-                Some(sig) => infer_fn_call_expected(p2, state, env, acc, sig, supplied, expected),
+                Some(sig) => infer_resolved_call(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    sig,
+                    supplied,
+                    expected,
+                    inferred_receiver
+                ),
                 // A declaration wins over a builtin of the same name,
                 // the shadowing order used everywhere else here.
                 None => match builtin_sig(qualified) {
-                    Some(sig) => infer_fn_call_expected(
+                    Some(sig) => infer_resolved_call(
                         p2,
                         state,
                         env,
                         acc,
                         sig,
                         supplied,
-                        expected
+                        expected,
+                        inferred_receiver
                     ),
                     // `Array.map`/`filter`/`fold` have no `FnSig` to
                     // find at all: their types depend on the closure
@@ -4625,7 +4660,7 @@ let infer_partial_call
     (sig: FnSig)
     (args: parser.Arguments): InferResult
 =
-    infer_partial_call_expected(p2, state, env, acc, sig, args, None)
+    infer_partial_call_expected(p2, state, env, acc, sig, args, None, None)
 
 let infer_partial_call_expected
     (p2: Program2)
@@ -4634,7 +4669,8 @@ let infer_partial_call_expected
     (acc: Subst)
     (sig: FnSig)
     (args: parser.Arguments)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (receiver: Option[InferResult]): InferResult
 = {
     // Ordinary function types cannot preserve an unsafe-call obligation.
     // Do not erase it through eta expansion or partial application, even
@@ -4655,7 +4691,7 @@ let infer_partial_call_expected
         fr.state,
         env,
         seeded,
-        CallArguments(args.values, sig.name, sig.parameter_source),
+        resolved_arguments(args, sig, receiver),
         supplied,
         0,
         []
@@ -4792,6 +4828,18 @@ let infer_fn_call_expected
     (sig: FnSig)
     (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
+=
+    infer_resolved_call(p2, state, env, acc, sig, args, expected, None)
+
+let infer_resolved_call
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (sig: FnSig)
+    (args: parser.Arguments)
+    (expected: Option[ITy])
+    (receiver: Option[InferResult]): InferResult
 = {
     if is_explicit_unsafe_call(sig) && !UNSAFE.get() {
         fail_tc("calling '${sig.name}' requires an 'unsafe' block")
@@ -4816,7 +4864,7 @@ let infer_fn_call_expected
             state,
             env,
             acc,
-            CallArguments(args.values, sig.name, sig.parameter_source),
+            resolved_arguments(args, sig, receiver),
             sig.params,
             0,
             []
@@ -4837,18 +4885,19 @@ let infer_fn_call_expected
         // deliberately does not swallow.
         // Use the ordinary call path so generic return types are
         // instantiated and recorded for monomorphization as usual.
-        infer_fn_call_expected(
+        infer_resolved_call(
             p2,
             state,
             env,
             acc,
             sig,
             parser.Arguments { values: [parser.unlocated_argument(ETuple([]))], ..args },
-            expected
+            expected,
+            receiver
         )
     } else {
         if !Array.is_empty(args.values) && args.values.len() < sig.params.len() {
-            infer_partial_call_expected(p2, state, env, acc, sig, args, expected)
+            infer_partial_call_expected(p2, state, env, acc, sig, args, expected, receiver)
         } else {
             if sig.params.len() != args.values.len() {
                 fail_call_arity(
@@ -4870,7 +4919,7 @@ let infer_fn_call_expected
                 fr.state,
                 env,
                 seeded,
-                CallArguments(args.values, sig.name, sig.parameter_source),
+                resolved_arguments(args, sig, receiver),
                 inst_params,
                 0,
                 []
@@ -4896,10 +4945,21 @@ struct CallArgsResult {
 // presenting their errors as function argument diagnostics.
 enum ArgumentList {
     CallArguments(Array[parser.CallArgument], String, Option[ParameterSource]),
+    MethodArguments(Array[parser.CallArgument], FnSig, InferResult),
     LiteralElements(Array[parser.PExpr]),
     // Use hints for widths, but let the enclosing call check the actual literal type.
     ContextualElements(Array[parser.PExpr], Bool),
 }
+
+let resolved_arguments
+    (args: parser.Arguments)
+    (sig: FnSig)
+    (receiver: Option[InferResult]): ArgumentList
+=
+    match receiver {
+        Some(inferred) => MethodArguments(args.values, sig, inferred),
+        None => CallArguments(args.values, sig.name, sig.parameter_source),
+    }
 
 let infer_call_args
     (p2: Program2)
@@ -4912,7 +4972,7 @@ let infer_call_args
     (texprs: Array[TExpr]): CallArgsResult
 = {
     let count = match args {
-        CallArguments(items, _, _) => items.len(),
+        CallArguments(items, _, _) | MethodArguments(items, _, _) => items.len(),
         LiteralElements(items) | ContextualElements(items, _) => items.len(),
     };
     if i >= count || i >= param_tys.len() {
@@ -4928,7 +4988,7 @@ let infer_call_args
     }
     else {
         let arg = match args {
-            CallArguments(items, _, _) => items[i].value,
+            CallArguments(items, _, _) | MethodArguments(items, _, _) => items[i].value,
             LiteralElements(items) | ContextualElements(items, _) => items[i],
         };
         let report_at_call = match args {
@@ -4951,13 +5011,22 @@ let infer_call_args
         // ANY function taking a callback hit this, stdlib or
         // user-defined, and patching the three builtins individually
         // just hid it (see `plum_types::Infer::infer_call_with_callee`).
-        let seeded = match subst_apply(acc, param_tys[i]) {
-            ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
-                infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
-            } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
-            want => infer_expected_value(p2, state, env, acc, arg, want, report_at_call),
+        let r = match args {
+            // Keep the receiver's expression and type, with the fresh
+            // variables and constraints added for the resolved signature.
+            MethodArguments(_, _, receiver) if i == 0 =>
+                InferResult {
+                    state: state,
+                    subst: acc,
+                    ..receiver
+                },
+            _ => match subst_apply(acc, param_tys[i]) {
+                ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
+                    infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
+                } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
+                want => infer_expected_value(p2, state, env, acc, arg, want, report_at_call),
+            },
         };
-        let r = seeded;
         let actual = subst_apply(r.subst, r.ty);
         let expected = subst_apply(r.subst, param_tys[i]);
         let checked = unify(actual, expected);
@@ -4966,10 +5035,17 @@ let infer_call_args
             Err(e) => {
                 let callback = callback_return_mismatch(actual, expected);
                 match args {
-                    CallArguments(items, callee, source) => match callback {
-                        Some(returns) => fail_callback_return(arg, callee, i, returns),
-                        None => fail_argument_type(items[i], callee, source, i, expected, actual),
-                    },
+                    CallArguments(items, callee, source) =>
+                        fail_call_argument(items[i], callee, source, i, expected, actual, callback),
+                    MethodArguments(items, sig, _) => fail_call_argument(
+                        items[i],
+                        sig.name,
+                        sig.parameter_source,
+                        i,
+                        expected,
+                        actual,
+                        callback
+                    ),
                     LiteralElements(_) => match callback {
                         Some(returns) => fail_callback_return(arg, "", i, returns),
                         None => fail_tc("argument ${i}: ${e}"),
@@ -4986,6 +5062,20 @@ let infer_call_args
         infer_call_args(p2, r.state, env, s2, next, param_tys, i + 1, texprs.push(r.texpr))
     }
 }
+
+let fail_call_argument
+    (arg: parser.CallArgument)
+    (callee: String)
+    (source: Option[ParameterSource])
+    (index: Int)
+    (expected: ITy)
+    (actual: ITy)
+    (callback: Option[CallbackReturnTypes]): Unit
+=
+    match callback {
+        Some(returns) => fail_callback_return(arg.value, callee, index, returns),
+        None => fail_argument_type(arg, callee, source, index, expected, actual),
+    }
 
 let fail_callback_return
     (arg: parser.PExpr)
@@ -5586,7 +5676,7 @@ let infer_method_call_expected
             let r = infer_expr(p2, state, env, acc, receiver.value);
             let bt = subst_apply(r.subst, r.ty);
             match bt {
-                ITStruct("Array", _) => infer_namespaced_method_expected(
+                ITStruct("Array", _) => infer_namespaced_method_with_receiver(
                     p2,
                     r.state,
                     env,
@@ -5595,7 +5685,8 @@ let infer_method_call_expected
                     receiver,
                     method_name,
                     args,
-                    expected
+                    expected,
+                    Some(r)
                 ),
                 _ => {
                     let ef = fresh(r.state);
@@ -5732,7 +5823,7 @@ let infer_method_call_expected
                         TMethodCall("get", r.texpr, [])
                     )
                 },
-                Err(_) => infer_namespaced_method_expected(
+                Err(_) => infer_namespaced_method_with_receiver(
                     p2,
                     inner.state,
                     env,
@@ -5741,7 +5832,8 @@ let infer_method_call_expected
                     receiver,
                     method_name,
                     args,
-                    expected
+                    expected,
+                    Some(r)
                 ),
             }
         } else {
