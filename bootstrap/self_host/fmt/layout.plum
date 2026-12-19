@@ -157,7 +157,7 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
             expand_expr(x, l, false);
             expand_expr(x, r, false);
         },
-        EPipe(l, r) => {
+        EPipe(l, r, _) => {
             expand_expr(x, l.value, false);
             expand_expr(x, r, false);
         },

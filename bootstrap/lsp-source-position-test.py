@@ -237,6 +237,9 @@ def check_argument_diagnostics(compiler):
             ('struct Box { value: Int }\nlet Box.plus (b: Int) (n: Int): Int = b + n\n'
              'let demo (): Int = (Box { value: 42 }).plus(1)\n',
              '(Box { value: 42 })', "b: Int", path, 1, "Int", "Box"),
+            ('struct Box { value: Int }\nlet Box.plus (b: Int) (n: Int): Int = b + n\n'
+             'let demo (): Int = 1 |> (Box { value: 42 }).plus\n',
+             '(Box { value: 42 })', "b: Int", path, 1, "Int", "Box"),
             ('extern "C" { fn native(value: Int) -> Int; }\n'
              'let demo (): Int = unsafe { native("three") }\n',
              '"three"', "value: Int", path, 1, "Int", "String"),
@@ -244,10 +247,16 @@ def check_argument_diagnostics(compiler):
              '42', None, None, 3, "String", "Int"),
             ('let demo (r: Ref[Int]): Unit = r.set("three")\n',
              '"three"', None, None, 2, "Int", "String"),
+            ('let demo (r: Ref[Array[U8]]): Unit = r.set(["bad"])\n',
+             '["bad"]', None, None, 2, "Array[U8]", "Array[String]"),
             ('let demo (): Int = Array.fold([1], "bad", |a, b| a + b)\n',
              '"bad"', None, None, 2, "Int", "String"),
             ('let take (values: Array[U8]): Int = 0\nlet demo (): Int = take(["bad"])\n',
              '["bad"]', "values: Array[U8]", path, 1, "Array[U8]", "Array[String]"),
+            ('let take (values: Array[U8]): Int = 0\n'
+             'let demo (): Int = take(if true { ["bad"] } else { ["also"] })\n',
+             'if true { ["bad"] } else { ["also"] }', "values: Array[U8]", path, 1,
+             "Array[U8]", "Array[String]"),
         )
         try:
             client.request("initialize", {"capabilities": {

@@ -63,31 +63,23 @@ let infer_expected_value
             EUnsafe(block) => {
                 let was = UNSAFE.get();
                 UNSAFE.set(true);
-                let r = infer_expected_block_value(
-                    p2,
-                    state,
-                    env,
-                    acc,
-                    block,
-                    expected,
-                    report_at_call
-                );
+                let r = infer_expected_block(p2, state, env, acc, block, expected, report_at_call);
                 UNSAFE.set(was);
                 r
             },
-            EPipe(lhs, rhs) => infer_expected(
+            EPipe(lhs, rhs, receiver) => infer_expected(
                 p2,
                 state,
                 env,
                 acc,
-                parser.desugar_pipe(lhs, rhs),
+                parser.desugar_pipe(lhs, rhs, receiver),
                 expected
             ),
             EBinary(op, lhs, rhs) => if integer_value_operator(op)
                 && Option.is_some(integer_kind(expected)) {
                     infer_binary_expected(p2, state, env, acc, op, lhs, rhs, Some(expected))
                 } else { infer_expr(p2, state, env, acc, e) },
-            EBlock(block) => infer_expected_block_value(
+            EBlock(block) => infer_expected_block(
                 p2,
                 state,
                 env,
@@ -104,7 +96,8 @@ let infer_expected_value
                 cond,
                 yes,
                 no,
-                Some(expected)
+                Some(expected),
+                report_at_call
             ),
             EMatch(value, arms, close, start) => infer_match_expected(
                 p2,
@@ -115,12 +108,13 @@ let infer_expected_value
                 arms,
                 start,
                 close,
-                Some(expected)
+                Some(expected),
+                report_at_call
             ),
             EArray(elems) => match expected {
                 ITStruct("Array", args) => {
                     let check_at_call = report_at_call && !Array.is_empty(elems);
-                    let elements = if check_at_call { ContextualElements(elems) } else {
+                    let elements = if check_at_call { ContextualElements(elems, false) } else {
                         LiteralElements(elems)
                     };
                     let r = infer_call_args(
@@ -133,7 +127,7 @@ let infer_expected_value
                         0,
                         []
                     );
-                    if check_at_call {
+                    if r.literal_mismatch {
                         let actual = unify_all_same(Array.map(r.texprs, |item| item.ty), r.subst);
                         ir_leaf(
                             ITStruct("Array", [actual.ty]),
@@ -147,11 +141,13 @@ let infer_expected_value
             },
             ETuple(elems) => match expected {
                 ITTuple(tys) => if tys.len() == elems.len() {
-                    let elements = if report_at_call { ContextualElements(elems) } else {
+                    let elements = if report_at_call { ContextualElements(elems, false) } else {
                         LiteralElements(elems)
                     };
                     let r = infer_call_args(p2, state, env, acc, elements, tys, 0, []);
-                    let actual = if report_at_call { ITTuple(Array.map(r.texprs, |item| item.ty)) } else {
+                    let actual = if r.literal_mismatch {
+                        ITTuple(Array.map(r.texprs, |item| item.ty))
+                    } else {
                         expected
                     };
                     ir_leaf(actual, r.subst, r.state, TTupleLit(r.texprs))
@@ -201,16 +197,6 @@ let infer_expected_block
     (env: TyEnv)
     (acc: Subst)
     (block: parser.PBlock)
-    (expected: ITy): InferResult
-=
-    infer_expected_block_value(p2, state, env, acc, block, expected, false)
-
-let infer_expected_block_value
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (block: parser.PBlock)
     (expected: ITy)
     (report_at_call: Bool): InferResult
 = {
@@ -241,9 +227,20 @@ let infer_optional_expected
     (e: parser.PExpr)
     (expected: Option[ITy]): InferResult
 =
+    infer_optional_expected_value(p2, state, env, acc, e, expected, false)
+
+let infer_optional_expected_value
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (e: parser.PExpr)
+    (expected: Option[ITy])
+    (report_at_call: Bool): InferResult
+=
     match expected {
-        Some(t) => infer_expected(p2, state, env, acc, e, t),
-        None => infer_expr(p2, state, env, acc, e)
+        Some(t) => infer_expected_value(p2, state, env, acc, e, t, report_at_call),
+        None => infer_expr(p2, state, env, acc, e),
     }
 
 let integer_arithmetic (op: parser.BOp): Bool = match op {
@@ -512,7 +509,8 @@ let infer_integer_array_elems
         CallArgsResult {
             subst: acc,
             state: state,
-            texprs: texprs
+            texprs: texprs,
+            literal_mismatch: false
         }
     }
     else {

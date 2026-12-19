@@ -1825,7 +1825,13 @@ let infer_expr_inner
         EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner),
         // Desugared, not inferred directly: `|>` has no type of its
         // own, it just rearranges a call (parser.plum::desugar_pipe).
-        EPipe(lhs, rhs) => infer_expr(p2, state, env, acc, parser.desugar_pipe(lhs, rhs)),
+        EPipe(lhs, rhs, receiver) => infer_expr(
+            p2,
+            state,
+            env,
+            acc,
+            parser.desugar_pipe(lhs, rhs, receiver)
+        ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, _) => infer_field(p2, state, env, acc, base, name),
         ECall(callee, args, receiver) => infer_call(p2, state, env, acc, callee, args, receiver),
@@ -3902,7 +3908,7 @@ let infer_call_shapes
                 subst_apply(r.subst, r.ty),
                 args,
                 r.texpr,
-                partial_call_parameter_source(p2, env, callee),
+                partial_call_parameter_source(p2, env, callee, 0),
                 expected
             )
         },
@@ -3913,16 +3919,19 @@ let infer_call_shapes
 let partial_call_parameter_source
     (p2: Program2)
     (env: TyEnv)
-    (callee: parser.PExpr): Option[ParameterSource]
+    (callee: parser.PExpr)
+    (supplied: Int): Option[ParameterSource]
 =
     match callee {
-        ECall(EIdent(name, _), supplied, _) if name != "println" && !Array.is_empty(supplied)
+        ECall(inner, args, _) if !Array.is_empty(args) =>
+            partial_call_parameter_source(p2, env, inner, supplied + args.len()),
+        EIdent(name, _) if name != "println" && supplied > 0
             && !Option.is_some(tyenv_lookup(env, name)) =>
             match find_sig(p2, name) {
-                Some(sig) if supplied.len() < sig.params.len() =>
+                Some(sig) if supplied < sig.params.len() =>
                     Option.map(
                         sig.parameter_source,
-                        |source| RemainingParameters(source, supplied.len())
+                        |source| RemainingParameters(source, supplied)
                     ),
                 _ => None,
             },
@@ -4100,7 +4109,15 @@ let infer_array_fold_expected
     let ar = infer_expr(p2, state, env, acc, array.value);
     let elem_fresh = fresh(ar.state);
     let s1 = check_builtin_argument("Array.fold", 0, array, ar, ITStruct("Array", [elem_fresh.ty]));
-    let ir = infer_optional_expected(p2, elem_fresh.state, env, s1, initial.value, expected);
+    let ir = infer_optional_expected_value(
+        p2,
+        elem_fresh.state,
+        env,
+        s1,
+        initial.value,
+        expected,
+        true
+    );
     let s_init = match expected {
         Some(t) => check_builtin_argument("Array.fold", 1, initial, ir, t),
         None => ir.subst,
@@ -4817,7 +4834,8 @@ let infer_fn_call_expected
 struct CallArgsResult {
     subst: Subst,
     state: FreshState,
-    texprs: Array[TExpr]
+    texprs: Array[TExpr],
+    literal_mismatch: Bool
 }
 
 // Expected array and tuple elements use the same inference, without
@@ -4826,7 +4844,7 @@ enum ArgumentList {
     CallArguments(Array[parser.CallArgument], String, Option[ParameterSource]),
     LiteralElements(Array[parser.PExpr]),
     // Use hints for widths, but let the enclosing call check the actual literal type.
-    ContextualElements(Array[parser.PExpr]),
+    ContextualElements(Array[parser.PExpr], Bool),
 }
 
 let infer_call_args
@@ -4841,19 +4859,23 @@ let infer_call_args
 = {
     let count = match args {
         CallArguments(items, _, _) => items.len(),
-        LiteralElements(items) | ContextualElements(items) => items.len(),
+        LiteralElements(items) | ContextualElements(items, _) => items.len(),
     };
     if i >= count || i >= param_tys.len() {
         CallArgsResult {
             subst: acc,
             state: state,
-            texprs: texprs
+            texprs: texprs,
+            literal_mismatch: match args {
+                ContextualElements(_, mismatch) => mismatch,
+                _ => false,
+            }
         }
     }
     else {
         let arg = match args {
             CallArguments(items, _, _) => items[i].value,
-            LiteralElements(items) | ContextualElements(items) => items[i],
+            LiteralElements(items) | ContextualElements(items, _) => items[i],
         };
         let report_at_call = match args {
             LiteralElements(_) => false,
@@ -4884,7 +4906,8 @@ let infer_call_args
         let r = seeded;
         let actual = subst_apply(r.subst, r.ty);
         let expected = subst_apply(r.subst, param_tys[i]);
-        let s2 = match unify(actual, expected) {
+        let checked = unify(actual, expected);
+        let s2 = match checked {
             Ok(s) => subst_compose(s, r.subst),
             Err(e) => {
                 let callback = callback_return_mismatch(actual, expected);
@@ -4897,12 +4920,16 @@ let infer_call_args
                         Some(returns) => fail_callback_return(arg, "", i, returns),
                         None => fail_tc("argument ${i}: ${e}"),
                     },
-                    ContextualElements(_) => (),
+                    ContextualElements(_, _) => (),
                 };
                 r.subst
             },
         };
-        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
+        let next = match (args, checked) {
+            (ContextualElements(elements, false), Err(_)) => ContextualElements(elements, true),
+            _ => args,
+        };
+        infer_call_args(p2, r.state, env, s2, next, param_tys, i + 1, texprs.push(r.texpr))
     }
 }
 
@@ -5547,9 +5574,9 @@ let infer_method_call_expected
                 },
             }
         } else if method_name == "push" && args.len() == 1 {
-            infer_array_push(p2, state, env, acc, receiver.value, args[0], expected)
+            infer_array_push(p2, state, env, acc, receiver, args[0], expected)
         } else if method_name == "set" && args.len() == 2 {
-            infer_array_set(p2, state, env, acc, receiver.value, args[0], args[1])
+            infer_array_set(p2, state, env, acc, receiver, args[0], args[1])
         } else if method_name == "get" && Array.is_empty(args) {
             // `r.get()` on a `Ref[T]` yields `T`. The receiver is unified
             // against `Ref[fresh]` rather than inspected, so it works even
@@ -5572,7 +5599,7 @@ let infer_method_call_expected
                 ITRef(t) => t,
                 _ => ITUnit
             };
-            let vr = infer_expected(p2, r.state, env, r.subst, args[0].value, want);
+            let vr = infer_expected_value(p2, r.state, env, r.subst, args[0].value, want, true);
             let s1 = match subst_apply(vr.subst, r.ty) {
                 ITRef(inner) => check_builtin_argument("Ref.set", 1, args[0], vr, inner),
                 receiver => constrain_operand(
@@ -5718,21 +5745,29 @@ let infer_array_push
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (base: parser.PExpr)
+    (receiver: parser.CallArgument)
     (value: parser.CallArgument)
     (expected: Option[ITy]): InferResult
 = {
-    let br = infer_optional_expected(p2, state, env, acc, base, expected);
+    let br = infer_optional_expected(p2, state, env, acc, receiver.value, expected);
     let elem_fresh = fresh(br.state);
-    let s1 = match unify(subst_apply(br.subst, br.ty), ITStruct("Array", [elem_fresh.ty])) {
-        Ok(s) => subst_compose(s, br.subst),
-        Err(e) => {
-            fail_tc(".push(): ".concat(e));
-            br.subst
-        }
-    };
+    let s1 = check_builtin_argument(
+        "Array.push",
+        0,
+        receiver,
+        br,
+        ITStruct("Array", [elem_fresh.ty])
+    );
     let seeded = seed_expected_result(s1, ITStruct("Array", [elem_fresh.ty]), expected);
-    let vr = infer_expected(p2, elem_fresh.state, env, seeded, value.value, elem_fresh.ty);
+    let vr = infer_expected_value(
+        p2,
+        elem_fresh.state,
+        env,
+        seeded,
+        value.value,
+        elem_fresh.ty,
+        true
+    );
     let s2 = check_builtin_argument("Array.push", 1, value, vr, elem_fresh.ty);
     ir_leaf(
         ITStruct("Array", [subst_apply(s2, elem_fresh.ty)]),
@@ -5747,22 +5782,22 @@ let infer_array_set
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (base: parser.PExpr)
+    (receiver: parser.CallArgument)
     (index: parser.CallArgument)
     (value: parser.CallArgument): InferResult
 = {
-    let br = infer_expr(p2, state, env, acc, base);
+    let br = infer_expr(p2, state, env, acc, receiver.value);
     let elem_fresh = fresh(br.state);
-    let s1 = match unify(subst_apply(br.subst, br.ty), ITStruct("Array", [elem_fresh.ty])) {
-        Ok(s) => subst_compose(s, br.subst),
-        Err(e) => {
-            fail_tc(".set(): ".concat(e));
-            br.subst
-        }
-    };
+    let s1 = check_builtin_argument(
+        "Array.set",
+        0,
+        receiver,
+        br,
+        ITStruct("Array", [elem_fresh.ty])
+    );
     let ir = infer_expr(p2, elem_fresh.state, env, s1, index.value);
     let s2 = check_builtin_argument("Array.set", 1, index, ir, ITInt);
-    let vr = infer_expected(p2, ir.state, env, s2, value.value, elem_fresh.ty);
+    let vr = infer_expected_value(p2, ir.state, env, s2, value.value, elem_fresh.ty, true);
     let s3 = check_builtin_argument("Array.set", 2, value, vr, elem_fresh.ty);
     ir_leaf(
         ITStruct("Array", [subst_apply(s3, elem_fresh.ty)]),
@@ -6000,7 +6035,7 @@ let infer_if
     (then_branch: parser.PBlock)
     (else_branch: Option[parser.PExpr]): InferResult
 =
-    infer_if_expected(p2, state, env, acc, cond, then_branch, else_branch, None)
+    infer_if_expected(p2, state, env, acc, cond, then_branch, else_branch, None, false)
 
 let infer_if_expected
     (p2: Program2)
@@ -6010,7 +6045,8 @@ let infer_if_expected
     (cond: parser.PExpr)
     (then_branch: parser.PBlock)
     (else_branch: Option[parser.PExpr])
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (report_at_call: Bool): InferResult
 = {
     let cr = infer_expr(p2, state, env, acc, cond);
     let s1 = match unify(subst_apply(cr.subst, cr.ty), ITBool) {
@@ -6021,12 +6057,12 @@ let infer_if_expected
         }
     };
     let tr = match expected {
-        Some(t) => infer_expected_block(p2, cr.state, env, s1, then_branch, t),
+        Some(t) => infer_expected_block(p2, cr.state, env, s1, then_branch, t, report_at_call),
         None => infer_block(p2, cr.state, env, s1, then_branch)
     };
     match else_branch {
         Some(e) => {
-            let er = infer_expected(p2, tr.state, env, tr.subst, e, tr.ty);
+            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, tr.ty, report_at_call);
             let result = unify_branch_result(
                 Some(tr.ty),
                 er.ty,
@@ -6303,7 +6339,8 @@ let infer_struct_fields
         CallArgsResult {
             subst: acc,
             state: state,
-            texprs: texprs
+            texprs: texprs,
+            literal_mismatch: false
         }
     }
     else {
@@ -6358,7 +6395,7 @@ let infer_match
     (start: Int)
     (close: Int): InferResult
 =
-    infer_match_expected(p2, state, env, acc, scrutinee, arms, start, close, None)
+    infer_match_expected(p2, state, env, acc, scrutinee, arms, start, close, None, false)
 
 let infer_match_expected
     (p2: Program2)
@@ -6369,7 +6406,8 @@ let infer_match_expected
     (arms: Array[parser.MatchArmNode])
     (start: Int)
     (close: Int)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (report_at_call: Bool): InferResult
 =
     if Array.is_empty(arms) {
         // Every lowered match branches to its first arm. Enforce the
@@ -6393,6 +6431,7 @@ let infer_match_expected
             arms,
             0,
             expected,
+            report_at_call,
             []
         );
         set_stmt_pos(here);
@@ -6725,6 +6764,7 @@ let infer_match_arms
     (arms: Array[parser.MatchArmNode])
     (i: Int)
     (result_ty: Option[ITy])
+    (report_at_call: Bool)
     (tarms: Array[TArm]): ArmsResult
 =
     if i >= arms.len() {
@@ -6783,15 +6823,17 @@ let infer_match_arms
                 tguard: None
             },
         };
-        let bodyr = infer_optional_expected(
+        let bodyr = infer_optional_expected_value(
             p2,
             gr.state,
             br.env,
             gr.subst,
             arms[i].body,
-            result_ty
+            result_ty,
+            report_at_call
         );
-        let result = unify_branch_result(result_ty, bodyr.ty, bodyr.subst, "match arms: ");
+        let previous = if report_at_call && i == 0 { None } else { result_ty };
+        let result = unify_branch_result(previous, bodyr.ty, bodyr.subst, "match arms: ");
         infer_match_arms(
             p2,
             bodyr.state,
@@ -6801,6 +6843,7 @@ let infer_match_arms
             arms,
             i + 1,
             Some(result.ty),
+            report_at_call,
             tarms.push(TArm {
                 pattern: br.pattern,
                 guard: gr.tguard,

@@ -101,7 +101,7 @@ pub enum PExpr {
     EArray(Array[PExpr]),
     EUnary(UOp, PExpr),
     EBinary(BOp, PExpr, PExpr),
-    EPipe(CallArgument, PExpr),
+    EPipe(CallArgument, PExpr, Option[ExprSpan]),
     // The offset points at the member name after the dot.
     EField(PExpr, String, Int),
     // The optional span covers the receiver in dot syntax.
@@ -1847,10 +1847,14 @@ struct ExprResult { value: PExpr, next_pos: Int }
 // table only the formatter reads. It is off unless someone asks.
 pub struct ExprSpan { pub start: Int, pub end: Int }
 
+let span_at_tokens (first: Int) (next: Int): ExprSpan =
+    ExprSpan { start: offset_at(first), end: end_offset_at(next - 1) }
+
+let has_source_span (span: ExprSpan): Bool = span.start >= 0 && span.end > span.start
+
 let source_span (first: Int) (next: Int): Option[ExprSpan] = {
-    let start = offset_at(first);
-    let end = end_offset_at(next - 1);
-    if start >= 0 && end > start { Some(ExprSpan { start: start, end: end }) } else { None }
+    let span = span_at_tokens(first, next);
+    if has_source_span(span) { Some(span) } else { None }
 }
 
 // Include whitespace after the binding delimiter so completion works
@@ -1893,10 +1897,8 @@ let note_offsets (s: Int) (e: Int): Unit =
 
 let note_span (pos: Int) (next_pos: Int): Unit =
     if SPANS_ON.get() {
-        match source_span(pos, next_pos) {
-            Some(span) => push_span(span),
-            None => (),
-        }
+        let span = span_at_tokens(pos, next_pos);
+        if has_source_span(span) { push_span(span) } else { () }
     } else { () }
 
 // A level of the chain that combined nothing returns its operand
@@ -2019,7 +2021,8 @@ let parse_pipe_rest
     else {
         let rhs = parse_or(tokens, b.next_pos, ns);
         let argument = CallArgument { value: lhs, span: source_span(start, pos) };
-        parse_pipe_rest(tokens, start, rhs.next_pos, EPipe(argument, rhs.value), ns)
+        let receiver = call_receiver_span(tokens, b.next_pos, rhs.next_pos, rhs.value);
+        parse_pipe_rest(tokens, start, rhs.next_pos, EPipe(argument, rhs.value, receiver), ns)
     }
 }
 
@@ -2031,12 +2034,12 @@ let parse_pipe_rest
 // desugars separately in infer.rs and lower.rs. Mirrors
 // infer.rs::infer_pipe: `x |> f` is `f(x)`, and `x |> f(a, b)` appends
 // -- `f(a, b, x)` -- unless a `_` placeholder claims the position.
-pub let desugar_pipe (lhs: CallArgument) (rhs: PExpr): PExpr =
+pub let desugar_pipe (lhs: CallArgument) (rhs: PExpr) (receiver: Option[ExprSpan]): PExpr =
     match rhs {
         ECall(callee, args, receiver) => ECall(callee, splice_pipe_args(args, lhs), receiver),
         // No argument list to search for a placeholder in, so this is
         // always just `rhs(lhs)`.
-        other => ECall(other, [lhs], None),
+        other => ECall(other, [lhs], receiver),
     }
 
 // The exact shape a bare `_` argument ALREADY parses to -- the identity
@@ -2377,11 +2380,7 @@ let parse_postfix_from
         },
         TokLParen => {
             let args_r = parse_arguments(tokens, pos);
-            let receiver = match expr {
-                EField(_, _, member) if pos - 2 > start && member == offset_at(pos - 1) =>
-                    source_span(start, pos - 2),
-                _ => None,
-            };
+            let receiver = call_receiver_span(tokens, start, pos, expr);
             parse_postfix_from(
                 tokens,
                 start,
@@ -2408,6 +2407,30 @@ let parse_postfix_from
         },
         _ => ExprResult { value: expr, next_pos: pos },
     }
+
+let call_receiver_span
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (next: Int)
+    (callee: PExpr): Option[ExprSpan]
+=
+    match callee {
+        EField(_, _, member) if member >= 0 => field_receiver_span(tokens, start, next, member),
+        _ => None,
+    }
+
+let field_receiver_span
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (next: Int)
+    (member: Int): Option[ExprSpan]
+=
+    if next - start < 3 { None }
+    else if check(tokens, next - 1, TokRParen) && check(tokens, start, TokLParen) {
+        field_receiver_span(tokens, start + 1, next - 1, member)
+    }
+    else if member == offset_at(next - 1) { source_span(start, next - 2) }
+    else { None }
 
 // Mirrors `crates/plum-syntax/src/parser.rs::next_bracket_is_generic`
 // exactly: capitalization of the LAST segment of a dotted identifier
@@ -3304,7 +3327,7 @@ let render_expr (e: PExpr): String = match e {
         "(${sym} ${render_expr(inner)})"
     },
     EBinary(op, lhs, rhs) => sexpr([op_symbol(op), render_expr(lhs), render_expr(rhs)]),
-    EPipe(lhs, rhs) => sexpr(["|>", render_expr(lhs.value), render_expr(rhs)]),
+    EPipe(lhs, rhs, _) => sexpr(["|>", render_expr(lhs.value), render_expr(rhs)]),
     EField(base, name, _) => "(field ${render_expr(base)} ${name})",
     ECall(callee, args, _) => sexpr(
         Array.concat(["call", render_expr(callee)], Array.map(args, |arg| render_expr(arg.value)))
