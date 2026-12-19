@@ -136,12 +136,26 @@ else
     printf 'FAIL  %-44s a built binary did not run a dependency\n' "build sees dependencies"
     fail=$((fail + 1))
 fi
-if SH_TIMEOUT="${SH_TIMEOUT:-120}" "$plum" test "$work/app" 2>&1 | grep -q '1 passed; 0 failed'; then
-    pass=$((pass + 1))
-else
-    printf 'FAIL  %-44s\n' "test sees dependencies"
-    fail=$((fail + 1))
-fi
+
+# Each package defines test_greet. The same local module and test name in
+# parsec and core also catch a dispatcher that resolves calls in the last
+# dependency's scope, even when it lists the right tests (#183).
+mkdir -p "$work/parsec/json/deep" "$work/core/json/deep"
+echo 'pub let test_greet (): Unit = assert_eq(core.ping(), "ping")' > "$work/parsec/json/deep/tests.plum"
+echo 'pub let test_greet (): Unit = assert(false)' > "$work/core/json/deep/tests.plum"
+expect_ok "test skips direct and transitive dependency tests" \
+    $'running 1 tests\ntest test_greet ... ok\n\ntest result: ok. 1 passed; 0 failed' \
+    "$plum" test "$work/app"
+expect_ok "a dependency runs its own nested test" \
+    $'running 1 tests\ntest json.deep.test_greet ... ok\n\ntest result: ok. 1 passed; 0 failed' \
+    "$plum" test "$work/parsec"
+rm "$work/parsec/json/deep/tests.plum"
+rmdir "$work/parsec/json/deep"
+expect_ok "a package with only dependency tests runs none" \
+    $'running 0 tests\n\ntest result: ok. 0 passed; 0 failed' \
+    "$plum" test "$work/parsec"
+rm "$work/core/json/deep/tests.plum"
+rmdir "$work/core/json/deep" "$work/core/json"
 
 # An ABSOLUTE dependency path is taken as written. This did not work
 # until 0.0.30 and failed in the worst way: `Path.join` does NOT let an

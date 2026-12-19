@@ -560,6 +560,12 @@ pub let test_doc_cursor_preserves_gaps_and_source_context (): Unit = {
     assert_eq(doc_before(0), "λ\n  indented");
 
     let new_source = "/// new source\nlet value = 1";
+    let nested = parse_source_at("<generated>", new_source);
+    assert_eq(nested.items[0].path, "<generated>");
+    assert_eq(nested.items[0].doc, "new source");
+    assert_eq(current_path(()), "docs.plum");
+    assert_eq(doc_before(0), "λ\n  indented");
+
     let other = lexer.tokenize_spanned(new_source);
     set_source_context("other.plum", new_source, other.starts, other.ends);
     assert_eq(doc_before(0), "new source");
@@ -701,6 +707,17 @@ let peek_is_contextual_kw (tokens: Array[lexer.Token]) (pos: Int) (word: String)
     }
 
 // --- Program / items ---
+
+// Keep the path used for file-local aliases and package ownership together
+// with the tokens it describes, including when parsing generated source.
+pub let parse_source_at (path: String) (source: String): ProgramNode = {
+    let saved = CTX.get();
+    let lexed = lexer.tokenize_spanned_at(source, path);
+    set_source_context(path, source, lexed.starts, lexed.ends);
+    let program = parse_program(lexed.tokens);
+    CTX.set(saved);
+    program
+}
 
 pub let parse_program (tokens: Array[lexer.Token]): ProgramNode =
     ProgramNode { items: parse_items_acc(tokens, 0, []) }
