@@ -341,14 +341,14 @@ let infer_native_layout_query
     (state: FreshState)
     (acc: Subst)
     (query: LayoutQuery)
-    (args: Array[parser.CallArgument]): InferResult
+    (args: parser.Arguments): InferResult
 = {
     let method = query.method;
     let full = "NativeLayout.${method}";
     if query.targs.len() != 1 {
         fail_tc("${full} requires one explicit native record type argument")
     };
-    require_call_arity(full, if method == "offset_of" { 1 } else { 0 }, args.len());
+    require_call_arity(full, if method == "offset_of" { 1 } else { 0 }, args);
     let candidate = match query.targs[0] {
         TyPath(parts) => {
             let written = parser.join_dot(parts);
@@ -363,7 +363,7 @@ let infer_native_layout_query
         Some(record) => {
             let name = visible_native_record(record, p2.current);
             if method == "offset_of" {
-                native_field_layout(p2.ctx, p2.current, name, args[0].value).offset
+                native_field_layout(p2.ctx, p2.current, name, args.values[0].value).offset
             }
             else {
                 let layout = native_record_layout(p2.ctx, name);

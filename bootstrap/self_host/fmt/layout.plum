@@ -162,7 +162,7 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
             expand_expr(x, r, false);
         },
         EField(b, _, _) => expand_expr(x, b, false),
-        ECall(callee, args, _) => {
+        ECall(callee, args, _, _) => {
             expand_expr(x, callee, false);
             for arg in args { expand_expr(x, arg.value, false) };
         },

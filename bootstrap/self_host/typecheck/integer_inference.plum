@@ -159,7 +159,7 @@ let infer_expected_value
                     infer_closure(p2, state, env, acc, params, body, scope, ptys, Some(ret)),
                 _ => infer_expr(p2, state, env, acc, e),
             },
-            ECall(callee, args, receiver) => {
+            ECall(callee, args, receiver, close) => {
                 let path = err_path(());
                 let r = infer_call_expected(
                     p2,
@@ -167,8 +167,11 @@ let infer_expected_value
                     env,
                     acc,
                     callee,
-                    args,
-                    receiver,
+                    parser.Arguments {
+                        values: args,
+                        close: close,
+                        receiver: receiver
+                    },
                     Some(expected)
                 );
                 if REFERENCES_ON.get() {
@@ -371,7 +374,7 @@ let infer_variant_call_expected
     (env: TyEnv)
     (acc: Subst)
     (tag: String)
-    (args: Array[parser.CallArgument])
+    (args: parser.Arguments)
     (v: VariantLookup)
     (expected: Option[ITy]): InferResult
 = {
@@ -380,15 +383,20 @@ let infer_variant_call_expected
     let ret = ITEnum(v.enum_name, fr.tys);
     let seeded = seed_expected_result(acc, ret, expected);
     let payload = Array.map(v.payload, |t| instantiate_template(v.enum_generics, fr.tys, t));
-    if payload.len() != args.len() {
-        fail_tc("variant expects a different number of arguments");
+    if payload.len() != args.values.len() {
+        fail_call_arity(
+            "variant ${tag} expects ${payload.len()} argument(s), found ${args.values.len()}",
+            payload.len(),
+            args,
+            None
+        );
     };
     let ar = infer_call_args(
         p2,
         fr.state,
         env,
         seeded,
-        CallArguments(args, tag, None),
+        CallArguments(args.values, tag, None),
         payload,
         0,
         []
