@@ -1,0 +1,489 @@
+// Plain relex works in byte positions. The character scanner remains the
+// full-token and spelling path. The two paths share character classification,
+// decimal conversion, escape packing, token kinds, and diagnostic rendering.
+
+let is_continuation (byte: Int): Bool = byte >= 128 && byte < 192
+
+let byte_unit_end (bytes: Bytes) (size: Int) (pos: Int): Int =
+    unit_end(bytes, size, pos + 1)
+
+let byte_lookahead (bytes: Bytes) (size: Int) (pos: Int): Int =
+    if pos >= size { -1 }
+    else {
+        let byte = bytes_at_raw(bytes, pos);
+        // A raw String can group continuation bytes with an ASCII lead.
+        if byte >= 128 || (pos + 1 < size && is_continuation(bytes_at_raw(bytes, pos + 1))) {
+            -1
+        } else { byte }
+    }
+
+let byte_text (bytes: Bytes) (from: Int) (to: Int): String =
+    str_of_bytes_raw(bytes.slice(from, to))
+
+let byte_offset_to_character
+    (bytes: Bytes)
+    (size: Int)
+    (end: Int)
+    (at: Int)
+    (count: Int): Int
+=
+    if at >= end { count }
+    else { byte_offset_to_character(bytes, size, end, unit_end(bytes, size, at + 1), count + 1) }
+
+let diagnostic_offset (ctx: LexContext) (pos: Int): Int = {
+    let bytes = ctx.source.as_bytes();
+    byte_offset_to_character(bytes, bytes.len(), pos, 0, 0)
+}
+
+let fail_byte (ctx: LexContext) (pos: Int) (msg: String): Unit =
+    fail_lex(ctx, diagnostic_offset(ctx, pos), msg)
+
+let byte_escape_error (ctx: LexContext) (slash: Int) (msg: String): Int =
+    escape_error(ctx, diagnostic_offset(ctx, slash), msg)
+
+let fail_byte_integer_range (ctx: LexContext) (pos: Int) (text: String): Unit =
+    fail_integer_range(ctx, diagnostic_offset(ctx, pos), text)
+
+let read_byte_float (ctx: LexContext) (bytes: Bytes) (pos: Int) (end: Int): Unit = {
+    let text = byte_number_text(bytes, pos, end);
+    if !Float.is_finite(parse_float_raw(text)) {
+        fail_byte(ctx, pos, "float literal out of range: ".concat(text));
+    };
+}
+
+let unexpected_byte (ctx: LexContext) (pos: Int) (text: String): Token =
+    unexpected_char(ctx, diagnostic_offset(ctx, pos), text)
+
+let ascii_hex_digit (byte: Int): Int =
+    if ascii_digit(byte) { byte - 48 }
+    else if byte >= 65 && byte <= 70 { byte - 55 }
+    else if byte >= 97 && byte <= 102 { byte - 87 }
+    else { -1 }
+
+let byte_skip_line_comment (bytes: Bytes) (size: Int) (pos: Int): Int =
+    if pos >= size { pos }
+    else {
+        let byte = byte_lookahead(bytes, size, pos);
+        if byte == 10 || byte == 13 { pos }
+        else {
+            let next = if byte >= 0 { pos + 1 } else { byte_unit_end(bytes, size, pos) };
+            byte_skip_line_comment(bytes, size, next)
+        }
+    }
+
+let byte_skip_ws_and_comments (bytes: Bytes) (size: Int) (pos: Int): Int = {
+    let byte = byte_lookahead(bytes, size, pos);
+    if trivia_whitespace(byte) { byte_skip_ws_and_comments(bytes, size, pos + 1) }
+    else if byte == 47 && byte_lookahead(bytes, size, pos + 1) == 47 {
+        byte_skip_ws_and_comments(bytes, size, byte_skip_line_comment(bytes, size, pos + 2))
+    } else { pos }
+}
+
+let byte_scan_digit_run (bytes: Bytes) (size: Int) (pos: Int): Int =
+    if pos >= size { pos }
+    else {
+        let byte = byte_lookahead(bytes, size, pos);
+        if ascii_digit(byte) || byte == 95 { byte_scan_digit_run(bytes, size, pos + 1) }
+        else { pos }
+    }
+
+let byte_integer_magnitude_start (bytes: Bytes) (size: Int) (pos: Int) (end: Int): Int =
+    if pos >= end { end }
+    else {
+        let c = byte_lookahead(bytes, size, pos);
+        if c == 48 || c == 95 { byte_integer_magnitude_start(bytes, size, pos + 1, end) }
+        else { pos }
+    }
+
+let byte_integer_magnitude_fits
+    (bytes: Bytes)
+    (size: Int)
+    (pos: Int)
+    (end: Int)
+    (limit: Bytes)
+    (digits: Int)
+    (order: Int): Bool
+=
+    if pos == end { digits < limit.len() || order <= 0 }
+    else {
+        let byte = byte_lookahead(bytes, size, pos);
+        if byte == 95 {
+            byte_integer_magnitude_fits(bytes, size, pos + 1, end, limit, digits, order)
+        }
+        else if digits == limit.len() { false }
+        else {
+            let next_order = if order == 0 { byte - bytes_at_raw(limit, digits) } else { order };
+            byte_integer_magnitude_fits(bytes, size, pos + 1, end, limit, digits + 1, next_order)
+        }
+    }
+
+let byte_number_text (bytes: Bytes) (from: Int) (end: Int): String =
+    String.replace(byte_text(bytes, from, end), "_", "")
+
+let byte_scan_exponent (bytes: Bytes) (size: Int) (pos: Int): Int = {
+    let c = byte_lookahead(bytes, size, pos);
+    if c != 101 && c != 69 { pos }
+    else {
+        let sign = byte_lookahead(bytes, size, pos + 1);
+        let signed = sign == 43 || sign == 45;
+        let digit_start = if signed { pos + 2 } else { pos + 1 };
+        if ascii_digit(byte_lookahead(bytes, size, digit_start)) {
+            byte_scan_digit_run(bytes, size, digit_start)
+        } else {
+            pos
+        }
+    }
+}
+
+let byte_scan_number_suffix (bytes: Bytes) (size: Int) (int_end: Int): Int = {
+    let has_point = byte_lookahead(bytes, size, int_end) == 46
+        && ascii_digit(byte_lookahead(bytes, size, int_end + 1));
+    let mantissa_end = if has_point { byte_scan_digit_run(bytes, size, int_end + 1) } else {
+        int_end
+    };
+    byte_scan_exponent(bytes, size, mantissa_end)
+}
+
+let byte_validate_integer_span
+    (ctx: LexContext)
+    (bytes: Bytes)
+    (size: Int)
+    (pos: Int)
+    (end: Int): Unit
+= {
+    let max_digits = max_integer_magnitude.len();
+    if end - pos >= max_digits {
+        let first = byte_integer_magnitude_start(bytes, size, pos, end);
+        if end - first >= max_digits
+            && !byte_integer_magnitude_fits(
+                bytes,
+                size,
+                first,
+                end,
+                max_integer_magnitude.as_bytes(),
+                0,
+                0
+            ) {
+                fail_byte_integer_range(ctx, pos, byte_number_text(bytes, pos, end));
+            };
+    };
+}
+
+let byte_scan_number_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int = {
+    let int_end = byte_scan_digit_run(bytes, size, pos);
+    let end = byte_scan_number_suffix(bytes, size, int_end);
+    if end == int_end { byte_validate_integer_span(ctx, bytes, size, pos, end) }
+    else { read_byte_float(ctx, bytes, pos, end) };
+    end
+}
+
+let byte_scan_hex (bytes: Bytes) (size: Int) (pos: Int) (end: Int) (value: Int): Int =
+    if pos >= end { value }
+    else {
+        let digit = ascii_hex_digit(byte_lookahead(bytes, size, pos));
+        if digit < 0 { -1 } else { byte_scan_hex(bytes, size, pos + 1, end, value * 16 + digit) }
+    }
+
+let byte_unicode_escape_end (bytes: Bytes) (size: Int) (pos: Int) (limit: Int): Int =
+    if pos >= size || pos >= limit || byte_lookahead(bytes, size, pos) == 125 { pos }
+    else { byte_unicode_escape_end(bytes, size, byte_unit_end(bytes, size, pos), limit) }
+
+let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (slash: Int): Int =
+    if pos >= size { byte_escape_error(ctx, slash, "incomplete escape sequence") }
+    else {
+        match byte_lookahead(bytes, size, pos) {
+            110 => pack_escape(10, 1),
+            116 => pack_escape(9, 1),
+            114 => pack_escape(13, 1),
+            92 => pack_escape(92, 1),
+            34 => pack_escape(34, 1),
+            36 => pack_escape(36, 1),
+            120 => {
+                let code = if pos + 2 < size { byte_scan_hex(bytes, size, pos + 1, pos + 3, 0) }
+                else { -1 };
+                if code < 0 {
+                    byte_escape_error(
+                        ctx,
+                        slash,
+                        "\\x escape requires exactly two hexadecimal digits"
+                    )
+                } else { pack_escape(code, 3) }
+            },
+            117 => {
+                if pos + 1 >= size || byte_lookahead(bytes, size, pos + 1) != 123 {
+                    byte_escape_error(ctx, slash, "\\u escape must use the form \\u{...}")
+                } else {
+                    let hex_end = byte_unicode_escape_end(bytes, size, pos + 2, pos + 9);
+                    let count = hex_end - (pos + 2);
+                    let code = if count > 0 && count <= 6 && hex_end < size
+                        && byte_lookahead(bytes, size, hex_end) == 125 {
+                            byte_scan_hex(bytes, size, pos + 2, hex_end, 0)
+                        }
+                    else { -1 };
+                    if code < 0 {
+                        byte_escape_error(
+                            ctx,
+                            slash,
+                            "\\u escape requires 1 to 6 hexadecimal digits in braces"
+                        )
+                    } else if code > 1114111 || (code >= 55296 && code <= 57343) {
+                        byte_escape_error(ctx, slash, "\\u escape is not a Unicode scalar value")
+                    } else { pack_escape(code, hex_end + 1 - pos) }
+                }
+            },
+            _ => byte_escape_error(
+                ctx,
+                slash,
+                "unknown escape ".concat("\\")
+                    .concat(byte_text(bytes, pos, byte_unit_end(bytes, size, pos)))
+                    .concat("; supported escapes: n, t, r, backslash, quote, dollar, xNN, u{...}")
+            ),
+        }
+    }
+
+let byte_scan_nested_string_body
+    (ctx: LexContext)
+    (open: Int)
+    (bytes: Bytes)
+    (size: Int)
+    (pos: Int): Int
+=
+    if pos >= size {
+        fail_byte(ctx, open, "unterminated string literal");
+        pos
+    } else {
+        let c = byte_lookahead(bytes, size, pos);
+        if c == 34 { pos + 1 }
+        else {
+            let after = if c >= 0 { pos + 1 } else { byte_unit_end(bytes, size, pos) };
+            let next = if c == 92 && after < size { byte_unit_end(bytes, size, after) } else {
+                after
+            };
+            byte_scan_nested_string_body(ctx, open, bytes, size, next)
+        }
+    }
+
+let byte_scan_interp_expr
+    (ctx: LexContext)
+    (open: Int)
+    (bytes: Bytes)
+    (size: Int)
+    (pos: Int)
+    (depth: Int): Int
+=
+    if pos >= size {
+        fail_byte(ctx, open, "unterminated string interpolation");
+        pos
+    } else {
+        let c = byte_lookahead(bytes, size, pos);
+        if c == 125 && depth == 0 { pos }
+        else if c == 40 || c == 91 {
+            byte_scan_interp_expr(ctx, open, bytes, size, pos + 1, depth + 1)
+        }
+        else if c == 41 || c == 93 {
+            byte_scan_interp_expr(ctx, open, bytes, size, pos + 1, depth - 1)
+        }
+        else if c == 34 {
+            let next = byte_scan_nested_string_body(ctx, pos, bytes, size, pos + 1);
+            byte_scan_interp_expr(ctx, open, bytes, size, next, depth)
+        }
+        else {
+            let next = if c >= 0 { pos + 1 } else { byte_unit_end(bytes, size, pos) };
+            byte_scan_interp_expr(ctx, open, bytes, size, next, depth)
+        }
+    }
+
+let byte_scan_literal_run (bytes: Bytes) (size: Int) (pos: Int): Int =
+    if pos >= size { pos }
+    else {
+        let c = byte_lookahead(bytes, size, pos);
+        if c == 34 || c == 92 || (c == 36 && byte_lookahead(bytes, size, pos + 1) == 123) { pos }
+        else {
+            let next = if c >= 0 { pos + 1 } else { byte_unit_end(bytes, size, pos) };
+            byte_scan_literal_run(bytes, size, next)
+        }
+    }
+
+let byte_scan_string_end (ctx: LexContext) (open: Int) (bytes: Bytes) (size: Int) (pos: Int): Int = {
+    let end = byte_scan_literal_run(bytes, size, pos);
+    if end >= size {
+        fail_byte(ctx, open, "unterminated string literal");
+        end
+    } else {
+        let marker = byte_lookahead(bytes, size, end);
+        if marker == 34 { end + 1 }
+        else if marker == 92 {
+            let escape = byte_scan_escape(ctx, bytes, size, end + 1, end);
+            byte_scan_string_end(ctx, open, bytes, size, end + 1 + escape_width(escape))
+        } else {
+            let close = byte_scan_interp_expr(ctx, end, bytes, size, end + 2, 0);
+            byte_scan_string_end(ctx, open, bytes, size, close + 1)
+        }
+    }
+}
+
+let byte_scan_ident_chars (bytes: Bytes) (size: Int) (pos: Int): Int = {
+    let byte = byte_lookahead(bytes, size, pos);
+    if ascii_ident_start(byte) || ascii_digit(byte) { byte_scan_ident_chars(bytes, size, pos + 1) }
+    else { pos }
+}
+
+let byte_scan_builtin_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int = {
+    let end = byte_scan_ident_chars(bytes, size, pos + 1);
+    if end == pos + 1 { fail_byte(ctx, pos, "expected a builtin name after `@`") };
+    end
+}
+
+let byte_lex_operator (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Token =
+    match byte_lookahead(bytes, size, pos) {
+        40 => TokLParen,
+        41 => TokRParen,
+        123 => TokLBrace,
+        125 => TokRBrace,
+        91 => TokLBracket,
+        93 => TokRBracket,
+        44 => TokComma,
+        59 => TokSemicolon,
+        58 => TokColon,
+        46 => if byte_lookahead(bytes, size, pos + 1) == 46 { TokDotDot } else { TokDot },
+        61 => match byte_lookahead(bytes, size, pos + 1) {
+            61 => TokEqEq,
+            62 => TokFatArrow,
+            _ => TokEq,
+        },
+        33 => if byte_lookahead(bytes, size, pos + 1) == 61 { TokNotEq } else { TokBang },
+        60 => match byte_lookahead(bytes, size, pos + 1) {
+            61 => TokLtEq,
+            60 => TokShl,
+            _ => TokLt,
+        },
+        62 => match byte_lookahead(bytes, size, pos + 1) {
+            61 => TokGtEq,
+            62 => TokShr,
+            _ => TokGt,
+        },
+        43 => TokPlus,
+        45 => if byte_lookahead(bytes, size, pos + 1) == 62 { TokArrow } else { TokMinus },
+        42 => TokStar,
+        47 => TokSlash,
+        37 => TokPercent,
+        94 => TokCaret,
+        126 => TokTilde,
+        38 => if byte_lookahead(bytes, size, pos + 1) == 38 { TokAndAnd } else { TokAmp },
+        124 => match byte_lookahead(bytes, size, pos + 1) {
+            62 => TokPipeGt,
+            124 => TokOrOr,
+            _ => TokPipe,
+        },
+        _ => unexpected_byte(ctx, pos, byte_text(bytes, pos, byte_unit_end(bytes, size, pos))),
+    }
+
+let byte_token_start (bytes: Bytes) (size: Int) (pos: Int): TokenStart =
+    if pos >= size { EndOfInput }
+    else {
+        let c = byte_lookahead(bytes, size, pos);
+        if ascii_digit(c) { NumberStart }
+        else if c == 34 { StringStart }
+        else if c == 64 { BuiltinStart }
+        else if ascii_ident_start(c) { IdentStart }
+        else { OperatorStart }
+    }
+
+let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int =
+    match byte_token_start(bytes, size, pos) {
+        EndOfInput => pos,
+        NumberStart => byte_scan_number_end(ctx, bytes, size, pos),
+        StringStart => byte_scan_string_end(ctx, pos, bytes, size, pos + 1),
+        BuiltinStart => byte_scan_builtin_end(ctx, bytes, size, pos),
+        IdentStart => byte_scan_ident_chars(bytes, size, pos),
+        OperatorStart => pos + operator_width(byte_lex_operator(ctx, bytes, size, pos)),
+    }
+
+let check_byte_coverage
+    (bytes: Bytes)
+    (size: Int)
+    (ctx: LexContext)
+    (pos: Int)
+    (index: Int)
+    (error: String): String
+= {
+    let start = byte_skip_ws_and_comments(bytes, size, pos);
+    let end = byte_lex_token_end(ctx, bytes, size, start);
+    let report = if error != "" { error }
+    else {
+        let failure = checked_byte_span_end(bytes, size, pos, start, end);
+        if failure < 0 { span_error(index, failure) } else { "" }
+    };
+    if start == size || end <= pos || end > size {
+        if report != "" { report }
+        else if end != size { "token spans do not cover the source" }
+        else { "" }
+    } else { check_byte_coverage(bytes, size, ctx, end, index + 1, report) }
+}
+
+let checked_byte_span_end (bytes: Bytes) (size: Int) (at: Int) (start: Int) (end: Int): Int = {
+    if start < at || end < start || (start < size && end == start) { invalid_span }
+    else if byte_gap_end(bytes, size, start, at, false) != start { non_trivia_gap }
+    else if end > size || (end < size && end != 0 && is_continuation(bytes_at_raw(bytes, end))) {
+        span_past_source
+    } else { end }
+}
+
+// Validate gaps independently of the token scanner. A comment can reach
+// the gap end while it is still open only at the end of the source.
+let byte_gap_end
+    (bytes: Bytes)
+    (size: Int)
+    (end: Int)
+    (at: Int)
+    (comment: Bool): Int
+=
+    if at == end { if comment && at < size { -1 } else { at } }
+    else if at > end || at >= size { -1 }
+    else {
+        let next = unit_end(bytes, size, at + 1);
+        let byte = trivia_ascii(bytes, at, next);
+        if comment { byte_gap_end(bytes, size, end, next, byte != 10 && byte != 13) }
+        else if trivia_whitespace(byte) { byte_gap_end(bytes, size, end, next, false) }
+        else if starts_line_comment(bytes, size, next, byte) {
+            byte_gap_end(bytes, size, end, next + 1, true)
+        } else { -1 }
+    }
+
+pub let test_byte_relex_matches_token_boundaries (): Unit = {
+    let raw = str_of_bytes_raw(Bytes.from_array([34, 65, 128, 129, 34, 32, 61, 61, 32, 49]));
+    let samples = [
+        "",
+        "let n = 1_000e-2; n <= 42 |> @f",
+        "// λ🐦\r\n\"é\\u{263a} \${call([\"}\"])}\" // tail",
+        raw,
+    ];
+    for source in samples {
+        let bytes = source.as_bytes();
+        let size = bytes.len();
+        let ctx = LexContext {
+            source: source,
+            path: "<source>",
+            base: 0
+        };
+        let expected = tokenize_spanned(source);
+        let mut at = 0;
+        let mut offset = 0;
+        for i in 0..expected.starts.len() {
+            let start = byte_skip_ws_and_comments(bytes, size, at);
+            let end = byte_lex_token_end(ctx, bytes, size, start);
+            let expected_start = advance_source_units(bytes, at, expected.starts[i] - offset);
+            let expected_end = advance_source_units(
+                bytes,
+                expected_start,
+                expected.ends[i] - expected.starts[i]
+            );
+            assert_eq(start, expected_start);
+            assert_eq(end, expected_end);
+            at = end;
+            offset = expected.ends[i];
+        };
+        assert_eq(at, size);
+        assert_eq(relex(source), source);
+    };
+}
