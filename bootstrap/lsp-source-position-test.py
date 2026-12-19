@@ -337,8 +337,17 @@ def check_call_arity_diagnostics(compiler):
             ('extern "C" { fn foreign(a: Int, b: Int) -> Int; }\n'
              'let demo (): Int = unsafe { foreign(1) }\n', ")", 2, 1, "b: Int"),
             ("let demo (apply: (Int) -> Int): Int = apply()\n", ")", 1, 0, None),
+            ("let Namespace.add (a: Int) (b: Int): Int = a + b\n"
+             "let demo (): Int = Namespace.add(1)()\n", ")", 1, 0, "b: Int"),
+            ("let demo (): Int = (|a: Int, remaining: Int| a + remaining)(1)()\n",
+             ")", 1, 0, "remaining"),
             ("enum State { Ready(Int) }\nlet demo (): State = Ready()\n", ")", 1, 0, None),
             ('let demo (): Unit = 42 |> println("extra")\n', "42", 1, 2, None),
+            ('let demo (): Int = "abc".hash(42)\n', "42", 0, 1, None),
+            ('let demo (): String = "a".concat()\n', ")", 2, 1, None),
+            ('let demo (): String = String.concat()\n', ")", 2, 0, None),
+            ("let demo (r: Ref[Int]): Int = r.get(9)\n", "9", 1, 2, None),
+            ("let demo () = channel[Int](42)\n", "42", 0, 1, None),
         )
         client = Client(compiler, scratch)
         try:

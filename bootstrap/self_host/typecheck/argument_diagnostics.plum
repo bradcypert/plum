@@ -7,6 +7,15 @@ enum ParameterSource {
     RemainingParameters(ParameterSource, Int),
 }
 
+let remaining_parameters (source: Option[ParameterSource]) (supplied: Int): Option[ParameterSource] =
+    match source {
+        Some(RemainingParameters(original, previous)) => Some(
+            RemainingParameters(original, previous + supplied)
+        ),
+        Some(declaration) if supplied > 0 => Some(RemainingParameters(declaration, supplied)),
+        _ => source,
+    }
+
 struct ParameterDeclaration {
     path: String,
     name: String,
