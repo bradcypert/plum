@@ -523,13 +523,44 @@ def check_syntax_diagnostics(compiler):
                 client.proc.wait()
 
 
-def check_report(compiler, path, exit_code):
-    args = ["__check_diagnostics", native_path(path)]
+def editor_command(compiler, args, exit_code=0):
     body = json.dumps([arg.encode().hex() for arg in args]).encode()
     frame = b"Content-Length: %d\r\n\r\n" % len(body) + body
     result = subprocess.run([compiler, "__lsp_command"], input=frame, capture_output=True, timeout=60)
     assert result.returncode == exit_code, result
     return json.loads(result.stdout)
+
+
+def check_report(compiler, path, exit_code):
+    return editor_command(compiler, ["__check_diagnostics", native_path(path)], exit_code)
+
+
+def check_symbol_metadata(compiler):
+    # Only the editor needs to match a reference to a particular definition.
+    # Both transports must otherwise return the same fields.
+    with tempfile.TemporaryDirectory(prefix="plum-query-") as directory:
+        root = Path(directory)
+        source = root / "main.plum"
+        line = "let main (): Unit = { let p = Point { x: 7 }; println(twice(p.x)) }"
+        source.write_text("pub struct Point { pub x: Int }\n"
+                          "pub let twice (x: Int): Int = x + x\n" + line + "\n")
+
+        def cli(args):
+            return json.loads(subprocess.check_output([compiler, *args], timeout=60))
+
+        args = ["defs", native_path(root)]
+        public = cli(args)
+        internal = editor_command(compiler, args)
+        symbols = {d["name"]: d["symbol"] for d in internal}
+        assert all("symbol" not in d for d in public), public
+        assert internal == [dict(d, symbol=symbols[d["name"]]) for d in public], internal
+        for name in ("Point", "twice"):
+            args = ["query", native_path(root), native_path(source), "3", str(line.index(name) + 1)]
+            public = cli(args)
+            internal = editor_command(compiler, args)
+            assert "symbol" not in public, public
+            assert symbols[name] and internal == dict(public, symbol=symbols[name]), (name, internal)
+    print("query and definition symbols stay in the editor protocol: ok")
 
 
 def cli_json_report(compiler, exit_code, *args, cwd=None):
@@ -540,4 +571,5 @@ def cli_json_report(compiler, exit_code, *args, cwd=None):
 
 
 if __name__ == "__main__":
+    check_symbol_metadata(sys.argv[1])
     check(sys.argv[1])
