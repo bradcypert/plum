@@ -1097,6 +1097,7 @@ let resolve_named
 pub let instantiate_template (generics: Array[String]) (args: Array[ITy]) (template: ITy): ITy =
     match template {
         ITParam(name) => Option.unwrap_or(lookup_generic_arg(generics, args, name, 0), template),
+        ITRef(inner) => ITRef(instantiate_template(generics, args, inner)),
         ITFunction(params, ret) => ITFunction(
             Array.map(params, |p| instantiate_template(generics, args, p)),
             instantiate_template(generics, args, ret)

@@ -9724,6 +9724,27 @@ nested mutable cells. See Perceus §2.7.3 and issues #279 and #701.
 This protocol does not grant exclusive access to an array returned by
 get. Existing Array.set uniqueness rules continue to apply.
 
+### Indexed updates through a Ref
+
+`Ref.set_at` evaluates all operands before selecting the array. It
+linearizes at the typed element store under the stripe. Do not rewrite
+`r.set(r.get().set(i, v))` to this operation. The original read can
+precede side effects in the operands or a concurrent write.
+
+The runtime checks bounds under the stripe and unlocks before panic.
+A count of exactly one permits direct reuse until unlock. Otherwise
+the runtime retains the source before unlocking, copies the array and
+retains heap elements outside the stripe. That extra owner prevents both
+in-place modification and reuse of the address. On reacquiring the
+stripe, a different pointer means the operation must discard the copy
+and pin after unlocking, then retry against current state. Repeated
+contention can delay progress. The operands are never reevaluated.
+
+On success the copy takes over the slot. The compiler emits the typed
+element swap before unlocking. Only then may cleanup release the pin,
+the displaced cell owner and the overwritten element. The unique path
+has no displaced array owners. Nested Ref elements keep their identity.
+
 ### `==` is identity
 
 Two distinct cells holding equal contents are NOT `==`. That is what

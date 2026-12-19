@@ -20,6 +20,43 @@ def run(args, **kwargs):
         sys.exit(f"{args}:\n{error.stdout or ''}{error.stderr or ''}")
 
 
+def check_indexed_ref(ir):
+    # Walk both outcomes of each branch. Every successful return transfers
+    # one held stripe to the caller. Panic and retry paths must unlock first.
+    helper = ir.split("define internal ptr @plum_ref_array_prepare(", 1)[1].split("\n}", 1)[0]
+    blocks = dict(re.findall(r"^(\w+):\n(.*?)(?=^\w+:|\Z)", helper, re.M | re.S))
+    pending = [("entry", False)]
+    visited = {}
+    while pending:
+        name, held = pending.pop()
+        if name in visited:
+            assert visited[name] == held, name
+            continue
+        visited[name] = held
+        for line in blocks[name].splitlines():
+            if "@plum_ref_lock(ptr %cell)" in line:
+                assert not held
+                held = True
+            elif "@plum_ref_unlock(ptr %cell)" in line:
+                assert held
+                held = False
+            elif "ptr %slot" in line or "load atomic" in line or "@plum_rc_inc" in line:
+                assert held, line
+            elif "call " in line and "@plum_array_len" not in line:
+                assert not held, line
+            elif "ret ptr" in line:
+                assert held, name
+            elif "unreachable" in line:
+                assert not held, name
+            pending.extend((label, held) for label in re.findall(r"label %(\w+)", line))
+    assert visited.keys() == blocks.keys()
+    sites = re.findall(r"call ptr @plum_ref_array_prepare\(ptr (%\w+),.*?\n(.*?)"
+                       r"  call void @plum_ref_unlock\(ptr (%\w+)\)", ir, re.S)
+    assert sites
+    for cell, swap, unlocked in sites:
+        assert cell == unlocked and "call " not in swap and swap.count("store ") == 1, swap
+
+
 with tempfile.TemporaryDirectory(prefix="plum-thread-") as directory:
     work = Path(directory)
     flags = ["-O1", "-g", "-pthread"]
@@ -91,7 +128,13 @@ let main (): Unit = {
     project = ROOT / "bootstrap/exec_corpus/ref_synchronized"
     for mode in ([], ["--release"]):
         ir = run([PLUM, "emit-llvm", project, *mode], capture_output=True, text=True).stdout
-        lines = ir.splitlines()
+        indexed = ROOT / "bootstrap/exec_corpus/ref_set_at"
+        check_indexed_ref(run([PLUM, "emit-llvm", indexed, *mode],
+                              capture_output=True, text=True).stdout)
+        # Limit these checks to ordinary get/set in the fixture. The
+        # indexed-update runtime helper has several control-flow exits.
+        basic = re.sub(r"define internal ptr @plum_ref_array_prepare\(.*?\n}", "", ir, flags=re.S)
+        lines = basic.splitlines()
         kinds = set()
         locks = 0
         for i, line in enumerate(lines):
@@ -115,7 +158,7 @@ let main (): Unit = {
             assert unlock and unlock[1] == lock[1], lines[i:i+6]
             if write and ty == "ptr":
                 assert f"(ptr {old})" in lines[end+1] and "rel." in lines[end+1]
-        assert locks == ir.count("call void @plum_ref_unlock(") and len(kinds) == 4
+        assert locks == basic.count("call void @plum_ref_unlock(") and len(kinds) == 4
         exe = work / "ref.exe"
         run([PLUM, "build", project, *mode, "-o", exe])
         run([exe])

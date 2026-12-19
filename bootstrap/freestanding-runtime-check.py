@@ -114,6 +114,11 @@ let exercise (): Unit = {
     println(extra.slice(2, 2).len().to_string());
     let state = ref(1);
     state.set(state.get() + 1);
+    let values = ref([1, 2]);
+    let saved = values.get();
+    values.set_at(0, 3);
+    values.set_at(1, 4);
+    assert(saved[0] == 1 && values.get()[1] == 4);
     println(state.get().to_string());
     println((1.5 + 2.5) == 4.0);
     let mut words: Array[String] = [];

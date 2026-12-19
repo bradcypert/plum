@@ -19,3 +19,11 @@ Implemented by the compiler itself, so it has no Plum source to read.
 Replaces the value in one synchronized operation. Spawned tasks can share the same cell. A separate get followed by set is not an atomic update.
 
 Implemented by the compiler itself, so it has no Plum source to read.
+
+<a id="Ref.set_at"></a>
+
+## `let Ref.set_at (self: Ref[Array[T]]) (i: Int) (value: T): Unit`
+
+Atomically replaces one element of the current array. Evaluates the cell, index and value once in order before accessing the array. Preserves saved snapshots. An out-of-range index is a runtime error.
+
+Implemented by the compiler itself, so it has no Plum source to read.

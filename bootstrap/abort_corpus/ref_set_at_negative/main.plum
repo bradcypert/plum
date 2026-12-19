@@ -1,0 +1,6 @@
+let main (): Unit = {
+    let r = ref(["a", "b"]);
+    println("before");
+    r.set_at(-1, "replacement");
+    println("unreachable")
+}
