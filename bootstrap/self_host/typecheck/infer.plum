@@ -1543,7 +1543,11 @@ let check_fn_body
                 Err(e) => {
                     let expected = render_ty(ret_ty);
                     let actual = render_ty(body_ty);
-                    let related = match type_error_location(def.ret_start, Some(def.ret_end)) {
+                    let annotation = Option.and_then(
+                        def.return_annotation_span,
+                        |span| type_error_location(span.start, Some(span.end))
+                    );
+                    let related = match annotation {
                         Some(location) => [
                             diagnostic.RelatedLocation {
                                 location: location,
