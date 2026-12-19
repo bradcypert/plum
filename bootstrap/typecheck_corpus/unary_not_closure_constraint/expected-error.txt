@@ -1,2 +1,2 @@
-error: argument 0: Int != Bool
-main.plum:3:5
+error: Argument 1 expects `Bool`, but this argument is `Int`
+main.plum:3:20

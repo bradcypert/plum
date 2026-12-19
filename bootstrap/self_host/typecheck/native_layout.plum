@@ -341,7 +341,7 @@ let infer_native_layout_query
     (state: FreshState)
     (acc: Subst)
     (query: LayoutQuery)
-    (args: Array[parser.PExpr]): InferResult
+    (args: Array[parser.CallArgument]): InferResult
 = {
     let method = query.method;
     let full = "NativeLayout.${method}";
@@ -363,7 +363,7 @@ let infer_native_layout_query
         Some(record) => {
             let name = visible_native_record(record, p2.current);
             if method == "offset_of" {
-                native_field_layout(p2.ctx, p2.current, name, args[0]).offset
+                native_field_layout(p2.ctx, p2.current, name, args[0].value).offset
             }
             else {
                 let layout = native_record_layout(p2.ctx, name);

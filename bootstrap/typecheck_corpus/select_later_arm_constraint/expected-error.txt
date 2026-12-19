@@ -1,2 +1,2 @@
-error: .push() argument: String != Int
-main.plum:9:13
+error: `Array.push` expects `Int` for argument 2, but this argument is `String`
+main.plum:9:35

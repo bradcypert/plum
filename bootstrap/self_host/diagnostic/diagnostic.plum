@@ -11,6 +11,10 @@ pub struct Location {
     pub end: Option[Int]
 }
 
+// Embedded sources use synthetic paths such as <prelude> and <String>.
+pub let navigable_source_path (path: String): Bool =
+    path != "" && !(path.starts_with("<") && path.ends_with(">"))
+
 pub struct RelatedLocation {
     pub location: Location,
     pub message: String
