@@ -269,6 +269,10 @@ pub enum State { At(Point) }
 pub let VALUE: Int = 3
 let PRIVATE: Int = VALUE
 pub let point (): Point = Point { x: PRIVATE }
+let Point.secret (p: Point): Int = p.x
+pub let Point.read (p: Point): Int = p.secret()
+let State.secret (s: State): Int = match s { State.At(p) => p.secret() }
+pub let State.read (s: State): Int = s.secret()
 let secret (): Int = 0
 EOF
 cat > "$kit/kit/api.plum" <<'EOF'
@@ -285,6 +289,7 @@ pub let value (): Int = deep.point().x + kit.make().p.x
 EOF
 cat > "$app/util/deep/api.plum" <<'EOF'
 pub struct Point { pub y: Int }
+let Point.hidden (p: Point): Int = p.y
 pub let VALUE: Int = 7
 let secret (): Int = VALUE
 EOF
@@ -303,6 +308,8 @@ let main (): Unit = {
     let make = sibling.point;
     let p: deep.Point = util.deep.point();
     let q: kit.util.deep.Point = kit.make().p;
+    assert_eq(q.read(), 3);
+    assert_eq(geo.State.At(q).read(), 3);
     println(p.y + make(()).z + deep.VALUE + util.deep.VALUE);
     println(kit.read(geo.State.At(q)) + kit.sub.value() + kit.util.deep.VALUE)
 }
@@ -322,11 +329,17 @@ echo 'let leak (): Int = secret()' > "$app/util/parent.plum"
 expect_err_src "private child does not leak to parent" 'unbound function: secret' "$app"
 echo 'use util.deep as util; let leak (): Int = util.secret()' > "$app/util/parent.plum"
 expect_err_src "alias cannot bypass child privacy" 'is private to module `util.deep`' "$app"
+echo 'let leak (): Int = util.deep.point().hidden()' > "$app/util/parent.plum"
+expect_err_src "private child method" 'util.deep.Point.hidden is private to module `util.deep`' "$app"
 echo 'let parent (): Int = 1' > "$app/util/parent.plum"
 echo 'let leak (): Int = util.point().y' > "$app/bad.plum"
 expect_err_src "child is not flattened" 'has no `point`' "$app"
 echo 'use kit.util.deep as hidden; let leak (): Int = hidden.secret()' > "$app/bad.plum"
 expect_err_src "private nested dependency" 'is private to module `kit.util.deep`' "$app"
+echo 'use kit.util.deep as geo; let leak (): Int = geo.point().secret()' > "$app/bad.plum"
+expect_err_src "private struct method" 'kit.util.deep.Point.secret is private to module `kit.util.deep`' "$app"
+echo 'use kit.util.deep as geo; let leak (): Int = geo.State.At(geo.point()).secret()' > "$app/bad.plum"
+expect_err_src "private enum method" 'kit.util.deep.State.secret is private to module `kit.util.deep`' "$app"
 echo 'let leak (): Int = kit.util.deep.PRIVATE' > "$app/bad.plum"
 expect_err_src "private nested global" 'global kit.util.deep.PRIVATE is private' "$app"
 echo 'use util.deep as util; let leak (): Int = util.parent()' > "$app/bad.plum"

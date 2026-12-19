@@ -791,25 +791,22 @@ let find_sig (p2: Program2) (name: String): Option[FnSig] =
         },
     }
 
-// Naming a module and reaching into it is the ONLY way to cross a
-// boundary, so it is the only place privacy can be violated. An
-// unqualified name never leaves the current module or the root
-// (`find_sig` above), and a call within one module is not a crossing
-// however the item was declared.
-//
-// `pub` was parsed into `ItemNode.is_pub` from the beginning and read
-// by nothing until 2026-08-27, which made "everything is private by
-// default" a documented guarantee that was not true. This is that
-// sentence becoming true.
-let check_visible (p2: Program2) (sig: FnSig) (name: String): Unit =
-    if sig.is_pub || sig.module == p2.current { () }
-    else {
-        let ns = sig.module;
-        fail_tc(
-            ns.concat(".").concat(name).concat(" is private to ").concat(module_label(ns))
-                .concat(". Add `pub` to its declaration to use it from ")
-                .concat(module_label(p2.current))
-        )
+// Explicit module paths and receiver types can both reach another
+// module. Check visibility against the declaration after resolving the
+// module name, whether it came from an alias or the receiver's type.
+let find_visible_sig_in (p2: Program2) (module_name: String) (name: String): Option[FnSig] =
+    match find_sig_in(p2.sigs, module_name, name, 0) {
+        None => None,
+        Some(sig) => if sig.is_pub || sig.module == p2.current { Some(sig) }
+        else {
+            let ns = sig.module;
+            fail_tc(
+                ns.concat(".").concat(name).concat(" is private to ").concat(module_label(ns))
+                    .concat(". Add `pub` to its declaration to use it from ")
+                    .concat(module_label(p2.current))
+            );
+            None
+        },
     }
 
 let find_sig_in (sigs: Array[FnSig]) (module_name: String) (name: String) (i: Int): Option[FnSig] =
@@ -3143,13 +3140,7 @@ let qualified_module_fn_ref
 = {
     match module_path_of(p2, env, base) {
         None => None,
-        Some(ns) => match find_module_sig(p2, ns, name) {
-            None => None,
-            Some(sig) => {
-                check_visible(p2, sig, name);
-                Some(sig)
-            },
-        },
+        Some(ns) => find_module_sig(p2, ns, name),
     }
 }
 
@@ -3329,7 +3320,7 @@ let join_alternatives (names: Array[String]) (i: Int) (acc: String): String =
     }
 
 let find_module_sig (p2: Program2) (ns: String) (name: String): Option[FnSig] =
-    find_sig_in(p2.sigs, resolve_module(ns), name, 0)
+    find_visible_sig_in(p2, resolve_module(ns), name)
 
 // The module a dotted base names, or `None` when the expression is a
 // value rather than a path. `parsec.json.parse(x)` has to reach module
@@ -3716,18 +3707,15 @@ let infer_call_shapes
                                     // `lexer.tokenize` and `parser.tokenize` were
                                     // the same function.
                                     None => match find_module_sig(p2, ns, method_name) {
-                                        Some(sig) => {
-                                            check_visible(p2, sig, method_name);
-                                            infer_fn_call_expected(
-                                                p2,
-                                                state,
-                                                env,
-                                                acc,
-                                                sig,
-                                                args,
-                                                expected
-                                            )
-                                        },
+                                        Some(sig) => infer_fn_call_expected(
+                                            p2,
+                                            state,
+                                            env,
+                                            acc,
+                                            sig,
+                                            args,
+                                            expected
+                                        ),
                                         // `Shade.Light(x)` -- a payload variant
                                         // said with its enum. After the function
                                         // lookups, so a declared `Ns.name` still
@@ -3799,10 +3787,7 @@ let infer_call_shapes
             // a method call, which is what `module_path_of` decides.
             _ => match module_path_of(p2, env, base) {
                 Some(ns) => match find_module_sig(p2, ns, method_name) {
-                    Some(sig) => {
-                        check_visible(p2, sig, method_name);
-                        infer_fn_call_expected(p2, state, env, acc, sig, args, expected)
-                    },
+                    Some(sig) => infer_fn_call_expected(p2, state, env, acc, sig, args, expected),
                     None => if module_in_program(p2, resolve_module(ns)) {
                         {
                             fail_tc(no_member_message(p2, ns, method_name));
@@ -4332,8 +4317,8 @@ let find_sig_for_method (p2: Program2) (base_ty: ITy) (qualified: String): Optio
     match find_sig(p2, qualified) {
         Some(sig) => Some(sig),
         None => match base_ty {
-            ITStruct(name, _) => find_sig_in(p2.sigs, module_of_qualified(name), qualified, 0),
-            ITEnum(name, _) => find_sig_in(p2.sigs, module_of_qualified(name), qualified, 0),
+            ITStruct(name, _) => find_visible_sig_in(p2, module_of_qualified(name), qualified),
+            ITEnum(name, _) => find_visible_sig_in(p2, module_of_qualified(name), qualified),
             _ => None,
         },
     }
