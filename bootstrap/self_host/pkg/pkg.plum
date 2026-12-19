@@ -290,10 +290,11 @@ let unique_name
 // leaves the reader hunting; "a function call" points at the line.
 let kind_of (e: parser.PExpr): String = match e {
     EIdent(n, _) => "the name `${n}`",
-    ECall(_, _) => "a function call",
+    ECall(_, _, _) => "a function call",
     EField(_, _, _) => "a field access",
     EIndex(_, _) => "an index",
     EBinary(_, _, _) => "an operator (string interpolation is one)",
+    EPipe(_, _, _) => "an operator (string interpolation is one)",
     EUnary(_, _) => "an operator",
     EClosure(_, _, _) => "a closure",
     EIf(_, _, _) => "an `if`",

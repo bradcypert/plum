@@ -70,7 +70,6 @@ pub enum BOp {
     BAnd,
     BOr,
     BRange,
-    BPipe,
     BBitAnd,
     BBitOr,
     BBitXor,
@@ -102,9 +101,11 @@ pub enum PExpr {
     EArray(Array[PExpr]),
     EUnary(UOp, PExpr),
     EBinary(BOp, PExpr, PExpr),
+    EPipe(CallArgument, PExpr, Option[ExprSpan]),
     // The offset points at the member name after the dot.
     EField(PExpr, String, Int),
-    ECall(PExpr, Array[PExpr]),
+    // The optional span covers the receiver in dot syntax.
+    ECall(PExpr, Array[CallArgument], Option[ExprSpan]),
     EGenericInst(PExpr, Array[Ty]),
     EIndex(PExpr, PExpr),
     EBlock(PBlock),
@@ -118,6 +119,13 @@ pub enum PExpr {
     EStructLit(Array[String], Array[FieldInitNode], Option[PExpr]),
     ESelect(Array[SelectArmNode], Int),
 }
+
+pub struct CallArgument {
+    pub value: PExpr,
+    pub span: Option[ExprSpan]
+}
+
+pub let unlocated_argument (value: PExpr): CallArgument = CallArgument { value: value, span: None }
 
 // `starts` is one character offset per entry in `stmts`, parallel to it
 // -- the same shape, and for the same reason, as the lexer's token
@@ -215,7 +223,7 @@ pub struct GenericParamNode { pub name: String, pub bound: Array[String] }
 pub enum ParamNode {
     // Like PIdent, retain the binding offset even when its type is inferred.
     ParamIdent(String, Int),
-    ParamPatternTy(PPattern, Option[Ty]),
+    ParamPatternTy(PPattern, Option[Ty], Option[ExprSpan]),
 }
 
 pub struct LetDefNode {
@@ -251,7 +259,11 @@ pub struct EnumDeclNode {
     pub variants: Array[EnumVariantNode]
 }
 
-pub struct ExternParamNode { pub name: String, pub ty: Ty }
+pub struct ExternParamNode {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Option[ExprSpan]
+}
 
 pub struct ExternFnNode {
     pub name: String,
@@ -997,9 +1009,7 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
         TypeOptResult { value: Some(t.value), next_pos: t.next_pos }
     } else { TypeOptResult { value: None, next_pos: ret_bump.next_pos } };
     let return_annotation_span = if ret_bump.matched {
-        let start = offset_at(ret_bump.next_pos);
-        let end = end_offset_at(ret_r.next_pos - 1);
-        if start >= 0 && end > start { Some(ExprSpan { start: start, end: end }) } else { None }
+        source_span(ret_bump.next_pos, ret_r.next_pos)
     } else { None };
     let clauses_r = parse_contract_clauses(tokens, ret_r.next_pos);
     let eq_pos = expect(tokens, clauses_r.next_pos, TokEq, "'='");
@@ -1109,7 +1119,7 @@ let desugar_contracts
                 params,
                 |p| match p {
                     ParamIdent(n, _) => n == "result",
-                    ParamPatternTy(pat, _) => match pat {
+                    ParamPatternTy(pat, _, _) => match pat {
                         PIdent(n, _) => n == "result",
                         _ => false
                     }
@@ -1152,7 +1162,11 @@ let contract_check_call (callee: String) (base_msg: String) (clause: ContractCla
         Some(m) => base_msg.concat(": ").concat(m),
         None => base_msg
     };
-    ECall(EIdent(callee, 0 - 1), [clause.cond, EStr(msg)])
+    ECall(
+        EIdent(callee, 0 - 1),
+        [unlocated_argument(clause.cond), unlocated_argument(EStr(msg))],
+        None
+    )
 }
 
 // --- Params ---
@@ -1168,7 +1182,10 @@ let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
         TokLParen => {
             let open = pos + 1;
             if check(tokens, open, TokRParen) {
-                ParamResult { value: ParamPatternTy(PTuple([]), None), next_pos: open + 1 }
+                ParamResult {
+                    value: ParamPatternTy(PTuple([]), None, source_span(pos, open + 1)),
+                    next_pos: open + 1
+                }
             }
             else {
                 let first = parse_pattern(tokens, open);
@@ -1180,7 +1197,11 @@ let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
                         [first.value]
                     );
                     ParamResult {
-                        value: ParamPatternTy(PTuple(elems_r.value), None),
+                        value: ParamPatternTy(
+                            PTuple(elems_r.value),
+                            None,
+                            source_span(open, elems_r.next_pos)
+                        ),
                         next_pos: expect(tokens, elems_r.next_pos, TokRParen, "')'")
                     }
                 } else {
@@ -1190,7 +1211,11 @@ let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
                         TypeOptResult { value: Some(t.value), next_pos: t.next_pos }
                     } else { TypeOptResult { value: None, next_pos: ty_bump.next_pos } };
                     ParamResult {
-                        value: ParamPatternTy(first.value, ty_r.value),
+                        value: ParamPatternTy(
+                            first.value,
+                            ty_r.value,
+                            source_span(open, ty_r.next_pos)
+                        ),
                         next_pos: expect(tokens, ty_r.next_pos, TokRParen, "')'")
                     }
                 }
@@ -1487,7 +1512,11 @@ let parse_extern_param (tokens: Array[lexer.Token]) (pos: Int): ExternParamResul
     let colon_pos = expect(tokens, name_tok.next_pos, TokColon, "':'");
     let ty_r = parse_type(tokens, colon_pos);
     ExternParamResult {
-        value: ExternParamNode { name: name_tok.name, ty: ty_r.value },
+        value: ExternParamNode {
+            name: name_tok.name,
+            ty: ty_r.value,
+            span: source_span(pos, ty_r.next_pos)
+        },
         next_pos: ty_r.next_pos
     }
 }
@@ -1818,6 +1847,16 @@ struct ExprResult { value: PExpr, next_pos: Int }
 // table only the formatter reads. It is off unless someone asks.
 pub struct ExprSpan { pub start: Int, pub end: Int }
 
+let span_at_tokens (first: Int) (next: Int): ExprSpan =
+    ExprSpan { start: offset_at(first), end: end_offset_at(next - 1) }
+
+let has_source_span (span: ExprSpan): Bool = span.start >= 0 && span.end > span.start
+
+let source_span (first: Int) (next: Int): Option[ExprSpan] = {
+    let span = span_at_tokens(first, next);
+    if has_source_span(span) { Some(span) } else { None }
+}
+
 // Include whitespace after the binding delimiter so completion works
 // before the first token of the body. Both positions are token indices.
 let scope_between (first: Int) (next: Int): ExprSpan =
@@ -1858,9 +1897,8 @@ let note_offsets (s: Int) (e: Int): Unit =
 
 let note_span (pos: Int) (next_pos: Int): Unit =
     if SPANS_ON.get() {
-        let s = offset_at(pos);
-        let e = end_offset_at(next_pos - 1);
-        if s >= 0 && e > s { push_span(ExprSpan { start: s, end: e }) } else { () }
+        let span = span_at_tokens(pos, next_pos);
+        if has_source_span(span) { push_span(span) } else { () }
     } else { () }
 
 // A level of the chain that combined nothing returns its operand
@@ -1968,33 +2006,40 @@ pub let parse_expr_no_struct (tokens: Array[lexer.Token]) (pos: Int): ExprResult
 
 let parse_pipe (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): ExprResult = {
     let lhs = parse_or(tokens, pos, ns);
-    spanned(pos, parse_pipe_rest(tokens, lhs.next_pos, lhs.value, ns))
+    spanned(pos, parse_pipe_rest(tokens, pos, lhs.next_pos, lhs.value, ns))
 }
 
-let parse_pipe_rest (tokens: Array[lexer.Token]) (pos: Int) (lhs: PExpr) (ns: Bool): ExprResult = {
+let parse_pipe_rest
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (pos: Int)
+    (lhs: PExpr)
+    (ns: Bool): ExprResult
+= {
     let b = bump_if(tokens, pos, TokPipeGt);
     if !b.matched { ExprResult { value: lhs, next_pos: pos } }
     else {
         let rhs = parse_or(tokens, b.next_pos, ns);
-        parse_pipe_rest(tokens, rhs.next_pos, EBinary(BPipe, lhs, rhs.value), ns)
+        let argument = CallArgument { value: lhs, span: source_span(start, pos) };
+        let receiver = call_receiver_span(tokens, b.next_pos, rhs.next_pos, rhs.value);
+        parse_pipe_rest(tokens, start, rhs.next_pos, EPipe(argument, rhs.value, receiver), ns)
     }
 }
 
-// `|>` desugaring, exported for the checker and the interpreter -- the
-// two consumers of `EBinary(BPipe, ..)` -- rather than applied here at
-// parse time. `render_expr` has to keep printing `(|> x f)` to match
+// The checker desugars `|>` while retaining the piped value's source range.
+// `render_expr` has to keep printing `(|> x f)` to match
 // bootstrap/corpus/expressions/pipe_*.expected, so the pipe node must
 // survive into the parse tree: the same reason the real parser keeps
 // `BinaryOp::Pipe` (crates/plum-syntax/src/ast.rs's own comment) and
 // desugars separately in infer.rs and lower.rs. Mirrors
 // infer.rs::infer_pipe: `x |> f` is `f(x)`, and `x |> f(a, b)` appends
 // -- `f(a, b, x)` -- unless a `_` placeholder claims the position.
-pub let desugar_pipe (lhs: PExpr) (rhs: PExpr): PExpr =
+pub let desugar_pipe (lhs: CallArgument) (rhs: PExpr) (receiver: Option[ExprSpan]): PExpr =
     match rhs {
-        ECall(callee, args) => ECall(callee, splice_pipe_args(args, lhs)),
+        ECall(callee, args, receiver) => ECall(callee, splice_pipe_args(args, lhs), receiver),
         // No argument list to search for a placeholder in, so this is
         // always just `rhs(lhs)`.
-        other => ECall(other, [lhs]),
+        other => ECall(other, [lhs], receiver),
     }
 
 // The exact shape a bare `_` argument ALREADY parses to -- the identity
@@ -2012,10 +2057,10 @@ let is_pipe_placeholder (e: PExpr): Bool = match e {
 
 // Two placeholders are rejected rather than silently resolved -- which
 // of them would `lhs` even go in? Mirrors infer.rs::splice_pipe_args.
-let splice_pipe_args (args: Array[PExpr]) (lhs: PExpr): Array[PExpr] = {
-    let holes = Array.fold(args, 0, |n, a| if is_pipe_placeholder(a) { n + 1 } else { n });
+let splice_pipe_args (args: Array[CallArgument]) (lhs: CallArgument): Array[CallArgument] = {
+    let holes = Array.fold(args, 0, |n, a| if is_pipe_placeholder(a.value) { n + 1 } else { n });
     if holes == 0 { Array.concat(args, [lhs]) }
-    else if holes == 1 { Array.map(args, |a| if is_pipe_placeholder(a) { lhs } else { a }) }
+    else if holes == 1 { Array.map(args, |a| if is_pipe_placeholder(a.value) { lhs } else { a }) }
     else {
         fail("at most one `_` placeholder is allowed in a piped call");
         args
@@ -2223,7 +2268,7 @@ let parse_unary (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): ExprResult =
 
 let parse_postfix (tokens: Array[lexer.Token]) (pos: Int) (ns: Bool): ExprResult = {
     let base = parse_primary(tokens, pos, ns);
-    spanned(pos, parse_postfix_from(tokens, base.next_pos, base.value, ns))
+    spanned(pos, parse_postfix_from(tokens, pos, base.next_pos, base.value, ns))
 }
 
 // --- Compile-time builtins: `@name(...)` ---
@@ -2252,7 +2297,7 @@ let parse_builtin (tokens: Array[lexer.Token]) (pos: Int) (name: String): ExprRe
     ExprResult { value: builtin_expr(name, args_r.value, pos), next_pos: args_r.next_pos }
 }
 
-let builtin_expr (name: String) (args: Array[PExpr]) (pos: Int): PExpr =
+let builtin_expr (name: String) (args: Array[CallArgument]) (pos: Int): PExpr =
     if name == "embed_file" { embed_file_expr(args, pos) }
     else {
         fail_at(pos, "unknown builtin `@${name}`. Plum has one: `@embed_file(\"path\")`");
@@ -2263,7 +2308,7 @@ let builtin_expr (name: String) (args: Array[PExpr]) (pos: Int): PExpr =
 // templates, schemas and fixtures -- not images. Plum has no byte
 // array type to hand one back as, and inventing one to serve this
 // would be the tail wagging the dog.
-let embed_file_expr (args: Array[PExpr]) (pos: Int): PExpr =
+let embed_file_expr (args: Array[CallArgument]) (pos: Int): PExpr =
     if args.len() != 1 {
         fail_at(
             pos,
@@ -2271,7 +2316,7 @@ let embed_file_expr (args: Array[PExpr]) (pos: Int): PExpr =
         );
         EStr("")
     } else {
-        match args[0] {
+        match args[0].value {
             EStr(rel) => embed_read(embed_resolve(rel), pos),
             // Caught here rather than by the type checker, which would
             // see a perfectly ordinary `String` and say nothing. An
@@ -2315,12 +2360,19 @@ let parsed_field (base: PExpr) (name: String) (pos: Int): PExpr = {
     EField(base, name, offset_at(pos))
 }
 
-let parse_postfix_from (tokens: Array[lexer.Token]) (pos: Int) (expr: PExpr) (ns: Bool): ExprResult =
+let parse_postfix_from
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (pos: Int)
+    (expr: PExpr)
+    (ns: Bool): ExprResult
+=
     match tokens[pos] {
         TokDot => {
             let name_tok = expect_ident(tokens, pos + 1);
             parse_postfix_from(
                 tokens,
+                start,
                 name_tok.next_pos,
                 parsed_field(expr, name_tok.name, pos + 1),
                 ns
@@ -2328,20 +2380,57 @@ let parse_postfix_from (tokens: Array[lexer.Token]) (pos: Int) (expr: PExpr) (ns
         },
         TokLParen => {
             let args_r = parse_arguments(tokens, pos);
-            parse_postfix_from(tokens, args_r.next_pos, ECall(expr, args_r.value), ns)
+            let receiver = call_receiver_span(tokens, start, pos, expr);
+            parse_postfix_from(
+                tokens,
+                start,
+                args_r.next_pos,
+                ECall(expr, args_r.value, receiver),
+                ns
+            )
         },
         TokLBracket => {
             if next_bracket_is_generic(tokens, pos + 1) {
                 let args_r = parse_generic_args(tokens, pos);
-                parse_postfix_from(tokens, args_r.next_pos, EGenericInst(expr, args_r.value), ns)
+                parse_postfix_from(
+                    tokens,
+                    start,
+                    args_r.next_pos,
+                    EGenericInst(expr, args_r.value),
+                    ns
+                )
             } else {
                 let index_r = parse_expr(tokens, pos + 1);
                 let close_pos = expect(tokens, index_r.next_pos, TokRBracket, "']'");
-                parse_postfix_from(tokens, close_pos, EIndex(expr, index_r.value), ns)
+                parse_postfix_from(tokens, start, close_pos, EIndex(expr, index_r.value), ns)
             }
         },
         _ => ExprResult { value: expr, next_pos: pos },
     }
+
+let call_receiver_span
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (next: Int)
+    (callee: PExpr): Option[ExprSpan]
+=
+    match callee {
+        EField(_, _, member) if member >= 0 => field_receiver_span(tokens, start, next, member),
+        _ => None,
+    }
+
+let field_receiver_span
+    (tokens: Array[lexer.Token])
+    (start: Int)
+    (next: Int)
+    (member: Int): Option[ExprSpan]
+=
+    if next - start < 3 { None }
+    else if check(tokens, next - 1, TokRParen) && check(tokens, start, TokLParen) {
+        field_receiver_span(tokens, start + 1, next - 1, member)
+    }
+    else if member == offset_at(next - 1) { source_span(start, next - 2) }
+    else { None }
 
 // Mirrors `crates/plum-syntax/src/parser.rs::next_bracket_is_generic`
 // exactly: capitalization of the LAST segment of a dotted identifier
@@ -2357,7 +2446,7 @@ let next_bracket_is_generic (tokens: Array[lexer.Token]) (pos: Int): Bool =
         _ => false,
     }
 
-struct ArgsResult { value: Array[PExpr], next_pos: Int }
+struct ArgsResult { value: Array[CallArgument], next_pos: Int }
 
 let parse_arguments (tokens: Array[lexer.Token]) (pos: Int): ArgsResult = {
     let open = pos + 1;
@@ -2368,9 +2457,13 @@ let parse_arguments (tokens: Array[lexer.Token]) (pos: Int): ArgsResult = {
     }
 }
 
-let parse_argument_list_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[PExpr]): ArgsResult = {
+let parse_argument_list_acc
+    (tokens: Array[lexer.Token])
+    (pos: Int)
+    (acc: Array[CallArgument]): ArgsResult
+= {
     let r = parse_argument(tokens, pos);
-    let new_acc = acc.push(r.value);
+    let new_acc = acc.push(CallArgument { value: r.value, span: source_span(pos, r.next_pos) });
     let b = bump_if(tokens, r.next_pos, TokComma);
     if !b.matched || check(tokens, b.next_pos, TokRParen) {
         ArgsResult { value: new_acc, next_pos: b.next_pos }
@@ -2382,7 +2475,7 @@ let parse_argument_list_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[
 // parser.rs::parse_argument`'s own doc comment for the full "why."
 let parse_argument (tokens: Array[lexer.Token]) (pos: Int): ExprResult =
     if check(tokens, pos, TokUnderscore) {
-        let chain_r = parse_postfix_from(tokens, pos + 1, EIdent("_", 0 - 1), false);
+        let chain_r = parse_postfix_from(tokens, pos, pos + 1, EIdent("_", 0 - 1), false);
         let synthetic = ExprSpan { start: 0 - 1, end: 0 - 1 };
         ExprResult {
             value: EClosure([ParamIdent("_", 0 - 1)], chain_r.value, synthetic),
@@ -2482,10 +2575,14 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
                 EStr("")
             }
         };
-        let stringified = ECall(EField(inner, "to_string", 0 - 1), []);
+        let stringified = ECall(EField(inner, "to_string", 0 - 1), [], None);
         let acc2 = match acc {
             None => stringified,
-            Some(prev) => ECall(EField(prev, "concat", 0 - 1), [stringified])
+            Some(prev) => ECall(
+                EField(prev, "concat", 0 - 1),
+                [unlocated_argument(stringified)],
+                None
+            )
         };
         let lit = match parts[i + 1] {
             PieceLiteral(s) => s,
@@ -2494,7 +2591,9 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
                 ""
             }
         };
-        let acc3 = if lit == "" { acc2 } else { ECall(EField(acc2, "concat", 0 - 1), [EStr(lit)]) };
+        let acc3 = if lit == "" { acc2 } else {
+            ECall(EField(acc2, "concat", 0 - 1), [unlocated_argument(EStr(lit))], None)
+        };
         desugar_interp_str_acc(parts, i + 2, Some(acc3))
     }
 
@@ -3165,7 +3264,6 @@ let op_symbol (op: BOp): String = match op {
     BAnd => "&&",
     BOr => "||",
     BRange => "..",
-    BPipe => "|>",
     BBitAnd => "&",
     BBitOr => "|",
     BBitXor => "^",
@@ -3229,9 +3327,10 @@ let render_expr (e: PExpr): String = match e {
         "(${sym} ${render_expr(inner)})"
     },
     EBinary(op, lhs, rhs) => sexpr([op_symbol(op), render_expr(lhs), render_expr(rhs)]),
+    EPipe(lhs, rhs, _) => sexpr(["|>", render_expr(lhs.value), render_expr(rhs)]),
     EField(base, name, _) => "(field ${render_expr(base)} ${name})",
-    ECall(callee, args) => sexpr(
-        Array.concat(["call", render_expr(callee)], Array.map(args, |x| render_expr(x)))
+    ECall(callee, args, _) => sexpr(
+        Array.concat(["call", render_expr(callee)], Array.map(args, |arg| render_expr(arg.value)))
     ),
     EGenericInst(callee, args) => sexpr(
         Array.concat(["generic", render_expr(callee)], Array.map(args, |t| render_type(t)))
@@ -3346,8 +3445,8 @@ let join_plus (strs: Array[String]): String =
 
 let render_param (p: ParamNode): String = match p {
     ParamIdent(name, _) => name,
-    ParamPatternTy(pattern, Some(ty)) => "(${render_pattern(pattern)}:${render_type(ty)})",
-    ParamPatternTy(pattern, None) => "(${render_pattern(pattern)})",
+    ParamPatternTy(pattern, Some(ty), _) => "(${render_pattern(pattern)}:${render_type(ty)})",
+    ParamPatternTy(pattern, None, _) => "(${render_pattern(pattern)})",
 }
 
 let render_struct_item (kind: String) (pub_marker: String) (decl: StructDeclNode): String = {

@@ -23,7 +23,7 @@ let check_c_export_header
     if !(def.params.len() == 1 && is_c_void_param(def.params[0])) {
         for param in def.params {
             match param {
-                ParamPatternTy(PIdent(_, _), Some(_)) => (),
+                ParamPatternTy(PIdent(_, _), Some(_), _) => (),
                 _ => fail_tc("C export ${name} requires named, annotated parameters"),
             };
         };
@@ -42,7 +42,7 @@ let check_c_export_header
 }
 
 let is_c_void_param (param: parser.ParamNode): Bool = match param {
-    ParamPatternTy(PTuple(elems), None) => Array.is_empty(elems),
+    ParamPatternTy(PTuple(elems), None, _) => Array.is_empty(elems),
     _ => false,
 }
 

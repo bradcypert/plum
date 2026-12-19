@@ -2139,7 +2139,7 @@ let param_list (ps: Array[parser.ParamNode]) (i: Int) (acc: String): String =
     else {
         let one = match ps[i] {
             ParamIdent(n, _) => "(${n})",
-            ParamPatternTy(pat, t) => match t {
+            ParamPatternTy(pat, t, _) => match t {
                 Some(ty) => "(${render_sig_pattern(pat)}: ${parser.render_type_source(ty)})",
                 // A zero-argument function's parameter IS the unit
                 // pattern, written `()` in source. Wrapping an
@@ -3249,7 +3249,7 @@ let takes_no_args (params: Array[parser.ParamNode]): Bool =
     else if params.len() > 1 { false }
     else {
         match params[0] {
-            ParamPatternTy(pat, _) => match pat {
+            ParamPatternTy(pat, _, _) => match pat {
                 PTuple(elems) => Array.is_empty(elems),
                 _ => false
             },

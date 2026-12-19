@@ -1,2 +1,2 @@
-error: argument 0: String != Int
-main.plum:4:5
+error: Argument 1 expects `Int`, but this argument is `String`
+main.plum:4:22

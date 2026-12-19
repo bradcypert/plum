@@ -1,0 +1,131 @@
+use diagnostic;
+use parser;
+
+enum ParameterSource {
+    PlumParameters(String, Array[parser.ParamNode]),
+    ExternParameters(String, Array[parser.ExternParamNode]),
+    RemainingParameters(ParameterSource, Int),
+}
+
+struct ParameterDeclaration {
+    path: String,
+    name: String,
+    span: Option[parser.ExprSpan]
+}
+
+let parameter_declaration
+    (source: Option[ParameterSource])
+    (index: Int): Option[ParameterDeclaration]
+=
+    match source {
+        Some(PlumParameters(path, params)) if index < params.len() =>
+            Some(
+                match params[index] {
+                    ParamIdent(name, offset) => ParameterDeclaration {
+                        path: path,
+                        name: name,
+                        span: if offset < 0 { None } else {
+                            Some(parser.ExprSpan {
+                                start: offset,
+                                end: offset + String.char_len(name)
+                            })
+                        }
+                    },
+                    ParamPatternTy(pattern, _, span) => ParameterDeclaration {
+                        path: path,
+                        name: match pattern {
+                            PIdent(name, _) => name,
+                            _ => "",
+                        },
+                        span: span
+                    },
+                }
+            ),
+        Some(ExternParameters(path, params)) if index < params.len() => {
+            let param = params[index];
+            Some(ParameterDeclaration {
+                path: path,
+                name: param.name,
+                span: param.span
+            })
+        },
+        Some(RemainingParameters(original, supplied)) =>
+            parameter_declaration(Some(original), supplied + index),
+        _ => None,
+    }
+
+let parameter_note (declaration: Option[ParameterDeclaration]): Array[diagnostic.RelatedLocation] =
+    match declaration {
+        Some(param) if diagnostic.navigable_source_path(param.path) =>
+            match param.span {
+                Some(span) => [
+                    diagnostic.RelatedLocation {
+                        location: diagnostic.Location {
+                            path: param.path,
+                            start: span.start,
+                            end: Some(span.end)
+                        },
+                        message: "Parameter declared here"
+                    }
+                ],
+                None => [],
+            },
+        _ => [],
+    }
+
+let fail_argument_type
+    (arg: parser.CallArgument)
+    (callee: String)
+    (source: Option[ParameterSource])
+    (index: Int)
+    (expected_ty: ITy)
+    (actual_ty: ITy): Unit
+= {
+    let expected = diagnostic_type_name(render_ty(expected_ty));
+    let actual = diagnostic_type_name(render_ty(actual_ty));
+    let number = index + 1;
+    let declaration = parameter_declaration(source, index);
+    let parameter = match declaration {
+        Some(param) if param.name != "" => "`${param.name}`",
+        _ => "argument ${number}",
+    };
+    let want = if callee == "" { "Argument ${number} expects `${expected}`" } else {
+        "`${callee}` expects `${expected}` for ${parameter}"
+    };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "ARGUMENT_TYPE_MISMATCH",
+        message: "${want}, but this argument is `${actual}`",
+        location: match arg.span {
+            Some(span) => type_error_location(span.start, Some(span.end)),
+            None => argument_location(arg.value),
+        },
+        data: argument_type_data(index, expected, actual),
+        fix: None,
+        related: parameter_note(declaration)
+    })
+}
+
+let argument_type_data (index: Int) (expected: String) (actual: String): JsonValue = JsonObject([
+    JsonEntry { key: "argument", value: JsonNumber((index + 1).to_float()) },
+    JsonEntry { key: "expected", value: JsonString(expected) },
+    JsonEntry { key: "actual", value: JsonString(actual) },
+])
+
+// Compiler primitives can check a parameter without a source declaration.
+let check_builtin_argument
+    (callee: String)
+    (index: Int)
+    (arg: parser.CallArgument)
+    (inferred: InferResult)
+    (want: ITy): Subst
+= {
+    let expected = subst_apply(inferred.subst, want);
+    let actual = subst_apply(inferred.subst, inferred.ty);
+    match unify(actual, expected) {
+        Ok(s) => subst_compose(s, inferred.subst),
+        Err(_) => {
+            fail_argument_type(arg, callee, None, index, expected, actual);
+            inferred.subst
+        },
+    }
+}

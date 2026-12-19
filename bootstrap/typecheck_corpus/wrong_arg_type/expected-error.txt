@@ -1,2 +1,2 @@
-error: argument 0: Bool != Int
-main.plum:3:1
+error: `double` expects `Int` for `n`, but this argument is `Bool`
+main.plum:3:36
