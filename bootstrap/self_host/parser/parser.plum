@@ -322,6 +322,7 @@ pub enum ItemKindNode {
 pub struct ItemNode {
     pub is_pub: Bool,
     pub module: String,
+    pub origin: Option[ModuleOrigin],
     pub kind: ItemKindNode,
     pub path: String,
     pub doc: String,
@@ -329,16 +330,36 @@ pub struct ItemNode {
     pub end: Int
 }
 
-// Stamps a module name onto every item parsed from one file.
+// Keep the package boundary separate from the dotted symbol name. A
+// dependency can expose both kit/ and kit/sub/ as kit and kit.sub.
+pub struct ModuleOrigin { pub package_name: String, pub local_name: String }
+
+pub let module_name (origin: ModuleOrigin): String = {
+    let pkg = origin.package_name;
+    let local = origin.local_name;
+    if pkg == "" || local == pkg || local.starts_with(pkg.concat(".")) { local }
+    else { pkg.concat(".").concat(local) }
+}
+
 pub let with_module (items: Array[ItemNode]) (m: String): Array[ItemNode] =
+    stamp_module(items, m, None)
+
+pub let with_source_module (items: Array[ItemNode]) (origin: ModuleOrigin): Array[ItemNode] =
+    stamp_module(
+        items,
+        module_name(origin),
+        if origin.package_name == "" { None } else { Some(origin) }
+    )
+
+let stamp_module
+    (items: Array[ItemNode])
+    (m: String)
+    (origin: Option[ModuleOrigin]): Array[ItemNode]
+=
     Array.map(items, |it| ItemNode {
-        is_pub: it.is_pub,
         module: m,
-        kind: it.kind,
-        path: it.path,
-        doc: it.doc,
-        start: it.start,
-        end: it.end
+        origin: origin,
+        ..it
     })
 
 pub struct ProgramNode { pub items: Array[ItemNode] }
@@ -752,6 +773,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKLet(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -767,6 +789,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKStruct(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -782,6 +805,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKEnum(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -798,6 +822,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: r.kind,
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -813,6 +838,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKUse(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -835,6 +861,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
                     module: "",
+                    origin: None,
                     kind: IKHandle(r.value),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -849,6 +876,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: false,
                     module: "",
+                    origin: None,
                     kind: IKUse(UseDeclNode { path: [], alias: "" }),
                     path: current_path(()),
                     doc: doc_before(pos),
@@ -864,6 +892,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
                 value: ItemNode {
                     is_pub: false,
                     module: "",
+                    origin: None,
                     kind: IKUse(UseDeclNode { path: [], alias: "" }),
                     path: current_path(()),
                     doc: doc_before(pos),

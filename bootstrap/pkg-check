@@ -67,9 +67,9 @@ manifest() { printf '%s\n' "$1" > "$work/app/plum.pkg"; }
 # `expect_err` edits the manifest; this one leaves it alone and checks
 # what the compiler says about the SOURCE already in place.
 expect_err_src() {
-    local label="$1" want="$2"
+    local label="$1" want="$2" project="${3:-$work/app}"
     local got
-    got="$(SH_TIMEOUT="${SH_TIMEOUT:-120}" "$plum" check "$work/app" 2>&1)"
+    got="$(SH_TIMEOUT="${SH_TIMEOUT:-120}" "$plum" check "$project" 2>&1)"
     case "$got" in
         *"$want"*) pass=$((pass + 1)) ;;
         *) printf 'FAIL  %-44s\n        want to see: %s\n        got:         %s\n' \
@@ -254,6 +254,111 @@ use core.json as cj;
 let main (): Unit = println("${pj.tag()} ${cj.tag()}")
 EOF
 expect_ok "two aliases in one file" "json core-json" "$plum" run "$work/app"
+
+# A module's relative name and its package owner are independent (#321).
+# Compile the same library both ways, then run against a consumer with
+# same-named modules, types, functions and globals.
+app="$work/nested-app"
+kit="$work/kit"
+mkdir -p "$app/util/deep" "$app/util/other" "$kit/kit/sub" "$kit/util/deep"
+echo 'Package { name: "kit" }' > "$kit/plum.pkg"
+echo 'Package { name: "app", deps: [ Dep { name: "kit", path: "../kit" } ] }' > "$app/plum.pkg"
+cat > "$kit/util/deep/api.plum" <<'EOF'
+pub struct Point { pub x: Int }
+pub enum State { At(Point) }
+pub let VALUE: Int = 3
+let PRIVATE: Int = VALUE
+pub let point (): Point = Point { x: PRIVATE }
+let Point.secret (p: Point): Int = p.x
+pub let Point.read (p: Point): Int = p.secret()
+let State.secret (s: State): Int = match s { State.At(p) => p.secret() }
+pub let State.read (s: State): Int = s.secret()
+let secret (): Int = 0
+EOF
+cat > "$kit/kit/api.plum" <<'EOF'
+use util.deep as geo;
+pub struct Holder { pub p: geo.Point }
+pub let read (s: util.deep.State): Int = match s {
+    geo.State.At(p) => p.x + geo.VALUE + util.deep.point().x,
+}
+pub let make (): Holder = Holder { p: geo.point() }
+EOF
+cat > "$kit/kit/sub/api.plum" <<'EOF'
+use util.deep;
+pub let value (): Int = deep.point().x + kit.make().p.x
+EOF
+cat > "$app/util/deep/api.plum" <<'EOF'
+pub struct Point { pub y: Int }
+let Point.hidden (p: Point): Int = p.y
+pub let VALUE: Int = 7
+let secret (): Int = VALUE
+EOF
+echo 'pub let point (): Point = Point { y: secret() }' > "$app/util/deep/more.plum"
+cat > "$app/util/other/api.plum" <<'EOF'
+pub struct Point { pub z: Int }
+pub let point (): Point = Point { z: 5 }
+EOF
+cat > "$app/main.plum" <<'EOF'
+use util.deep;
+use util.other as sibling;
+use kit.util.deep as geo;
+use kit.kit.sub as expanded;
+let main (): Unit = {
+    assert_eq(expanded.value(), kit.sub.value());
+    let make = sibling.point;
+    let p: deep.Point = util.deep.point();
+    let q: kit.util.deep.Point = kit.make().p;
+    assert_eq(q.read(), 3);
+    assert_eq(geo.State.At(q).read(), 3);
+    println(p.y + make(()).z + deep.VALUE + util.deep.VALUE);
+    println(kit.read(geo.State.At(q)) + kit.sub.value() + kit.util.deep.VALUE)
+}
+EOF
+expect_ok "nested library standalone" "ok" "$plum" check "$kit"
+expect_ok "nested modules across package boundaries" $'26\n18' "$plum" run "$app"
+
+# An actual nested path takes precedence over an expanded package name.
+mkdir -p "$kit/kit/kit/sub"
+echo 'pub let value (): Int = 42' > "$kit/kit/kit/sub/api.plum"
+echo 'use kit.kit.sub as expanded; let main (): Unit = println(expanded.value())' > "$app/main.plum"
+expect_ok "exact nested path beats expanded spelling" "42" "$plum" run "$app"
+
+# A parent has no implicit access to its children. An alias named after
+# the caller must not make the target's private members visible.
+echo 'let leak (): Int = secret()' > "$app/util/parent.plum"
+expect_err_src "private child does not leak to parent" 'unbound function: secret' "$app"
+echo 'use util.deep as util; let leak (): Int = util.secret()' > "$app/util/parent.plum"
+expect_err_src "alias cannot bypass child privacy" 'is private to module `util.deep`' "$app"
+echo 'let leak (): Int = util.deep.point().hidden()' > "$app/util/parent.plum"
+expect_err_src "private child method" 'util.deep.Point.hidden is private to module `util.deep`' "$app"
+echo 'let parent (): Int = 1' > "$app/util/parent.plum"
+echo 'let leak (): Int = util.point().y' > "$app/bad.plum"
+expect_err_src "child is not flattened" 'has no `point`' "$app"
+echo 'use kit.util.deep as hidden; let leak (): Int = hidden.secret()' > "$app/bad.plum"
+expect_err_src "private nested dependency" 'is private to module `kit.util.deep`' "$app"
+echo 'use kit.util.deep as geo; let leak (): Int = geo.point().secret()' > "$app/bad.plum"
+expect_err_src "private struct method" 'kit.util.deep.Point.secret is private to module `kit.util.deep`' "$app"
+echo 'use kit.util.deep as geo; let leak (): Int = geo.State.At(geo.point()).secret()' > "$app/bad.plum"
+expect_err_src "private enum method" 'kit.util.deep.State.secret is private to module `kit.util.deep`' "$app"
+echo 'let leak (): Int = kit.util.deep.PRIVATE' > "$app/bad.plum"
+expect_err_src "private nested global" 'global kit.util.deep.PRIVATE is private' "$app"
+echo 'use util.deep as util; let leak (): Int = util.parent()' > "$app/bad.plum"
+expect_err_src "alias does not fall back by member" 'has no `parent`' "$app"
+echo 'let wrong (p: util.deep.Point): kit.util.deep.Point = p' > "$app/bad.plum"
+expect_err_src "nested type identity includes package" 'util.deep.Point != kit.util.deep.Point' "$app"
+rm "$app/bad.plum"
+
+# A local dotted path does not introduce an implicit package prefix.
+echo 'let wrong (): Int = other.point().z' > "$app/util/deep/bad.plum"
+expect_err_src "a local module is not a package" 'unbound variable: other' "$app"
+rm "$app/util/deep/bad.plum"
+mkdir -p "$app/kit/util/deep"
+echo 'pub let other (): Int = 1' > "$app/kit/util/deep/api.plum"
+expect_err_src "local vs dependency nested collision" '`kit.util.deep` is both one of your modules' "$app"
+rm "$app/kit/util/deep/api.plum"
+mkdir "$kit/sub"
+echo 'pub let other (): Int = 1' > "$kit/sub/api.plum"
+expect_err_src "package prefix elision cannot merge directories" 'module kit.sub is defined by both' "$app"
 
 # Issue #440: the signature must see the same file-local alias as the call.
 mkdir "$work/app/shapes"
