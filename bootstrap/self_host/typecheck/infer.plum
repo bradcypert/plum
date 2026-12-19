@@ -1541,6 +1541,19 @@ let check_fn_body
                 Err(e) => {
                     let expected = render_ty(ret_ty);
                     let actual = render_ty(body_ty);
+                    let annotation = Option.and_then(
+                        def.return_annotation_span,
+                        |span| type_error_location(span.start, Some(span.end))
+                    );
+                    let related = match annotation {
+                        Some(location) => [
+                            diagnostic.RelatedLocation {
+                                location: location,
+                                message: "Return type declared here"
+                            }
+                        ],
+                        None => [],
+                    };
                     fail_type_in_range(
                         "RETURN_TYPE_MISMATCH",
                         "function ${def.name}: declared return type ${expected} doesn't match body type ${actual} (${e})",
@@ -1556,7 +1569,8 @@ let check_fn_body
                         ]),
                         def.body_start,
                         def.body_end,
-                        None
+                        None,
+                        related
                     );
                     r.subst
                 },
@@ -4817,6 +4831,7 @@ let fail_callback_return
             JsonEntry { key: "actual", value: JsonString(actual) },
         ]),
         fix: None,
+        related: [],
     })
 }
 
@@ -6641,7 +6656,8 @@ let check_exhaustive
                                 missing,
                                 source_arms[source_arms.len() - 1],
                                 close
-                            )
+                            ),
+                            []
                         )
                     }
                 },

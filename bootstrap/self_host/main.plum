@@ -2265,7 +2265,17 @@ let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): 
             Ok(src) => {
                 let original = snapshot_restore(snapshot, loc.path);
                 let positioned = lsp_position_diagnostic(point, loc, src, original);
-                lsp_bind_fix(positioned, d.fix, src, lsp.path_to_uri(original))
+                let related = lsp_related_information(
+                    d.related,
+                    |path| if path == loc.path { Ok(src) } else { snapshot_read(snapshot, path) },
+                    |path| snapshot_restore(snapshot, path)
+                );
+                lsp_bind_fix(
+                    lsp.Diagnostic { related: related, ..positioned },
+                    d.fix,
+                    src,
+                    lsp.path_to_uri(original)
+                )
             },
         },
     }
@@ -2486,28 +2496,45 @@ let lsp_publish_load_error (uri: String) (project: String) (d: diagnostic.Diagno
     match d.location {
         None => lsp_publish_project(uri, project, roots, Some(point)),
         Some(loc) => {
-            // These locations refer to original manifests, before the
-            // snapshot rewrites dependency paths. Read without reparsing policy.
-            let disk = Result.and_then(
-                treefs.open_root(Path.dirname(loc.path)),
-                |root|
-                    snapshot_held_text(root, Path.basename(loc.path), false)
-            );
-            match disk {
+            match lsp_read_load_source(loc.path) {
                 Err(_) => lsp_publish_project(uri, project, roots, Some(point)),
-                Ok(src) => match Map.get(BUFFERS.get(), lsp.path_to_uri(loc.path)) {
-                    Some(buffer) if buffer.text != src => (),
-                    _ => lsp_publish_project(
+                Ok(src) if lsp_load_source_matches_buffer(loc.path, src) => {
+                    let positioned = lsp_position_diagnostic(point, loc, src, loc.path);
+                    let related = lsp_related_information(
+                        d.related,
+                        |path| if path == loc.path { Ok(src) } else {
+                            Result.and_then(lsp_read_load_source(path), |text| {
+                                if lsp_load_source_matches_buffer(path, text) { Ok(text) }
+                                else { Err("manifest buffer differs from checked source") }
+                            })
+                        },
+                        |path| path
+                    );
+                    lsp_publish_project(
                         uri,
                         project,
                         roots,
-                        Some(lsp_position_diagnostic(point, loc, src, loc.path))
-                    ),
+                        Some(lsp.Diagnostic { related: related, ..positioned })
+                    )
                 },
+                Ok(_) => (),
             }
         },
     }
 }
+
+// Load errors use the original manifests, before snapshot path rewriting.
+// Read the source without parsing its policy again.
+let lsp_read_load_source (path: String): Result[String, String] = Result.and_then(
+    treefs.open_root(Path.dirname(path)),
+    |root| snapshot_held_text(root, Path.basename(path), false)
+)
+
+let lsp_load_source_matches_buffer (path: String) (text: String): Bool =
+    match Map.get(BUFFERS.get(), lsp.path_to_uri(path)) {
+        Some(buffer) => buffer.text == text,
+        None => true,
+    }
 
 enum LspState {
     LspNew,
@@ -2555,6 +2582,7 @@ let lsp_handle (body: String) (state: LspState): LspState =
             } else if state == LspNew {
                 if req.method == "initialize" && req.id != None {
                     lsp_configure_quick_fixes(req.params);
+                    lsp_configure_diagnostics(req.params);
                     lsp_reply(req.id, lsp.capabilities(LSP_VERSIONED_EDITS.get()));
                     LspReady
                 } else {

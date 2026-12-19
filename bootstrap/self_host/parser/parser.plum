@@ -224,6 +224,7 @@ pub struct LetDefNode {
     pub generics: Array[GenericParamNode],
     pub params: Array[ParamNode],
     pub ret_ty: Option[Ty],
+    pub return_annotation_span: Option[ExprSpan],
     pub body: PExpr,
     // The source expression before contract lowering inserts synthetic nodes.
     pub body_start: Int,
@@ -433,6 +434,7 @@ let fail (msg: String): Unit =
             location: None,
             data: JsonNull,
             fix: None,
+            related: [],
         },
         |_unit| msg
     )
@@ -994,6 +996,11 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
         let t = parse_type(tokens, ret_bump.next_pos);
         TypeOptResult { value: Some(t.value), next_pos: t.next_pos }
     } else { TypeOptResult { value: None, next_pos: ret_bump.next_pos } };
+    let return_annotation_span = if ret_bump.matched {
+        let start = offset_at(ret_bump.next_pos);
+        let end = end_offset_at(ret_r.next_pos - 1);
+        if start >= 0 && end > start { Some(ExprSpan { start: start, end: end }) } else { None }
+    } else { None };
     let clauses_r = parse_contract_clauses(tokens, ret_r.next_pos);
     let eq_pos = expect(tokens, clauses_r.next_pos, TokEq, "'='");
     let body_r = parse_expr(tokens, eq_pos);
@@ -1010,6 +1017,7 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
             generics: generics_r.value,
             params: params_r.value,
             ret_ty: ret_r.value,
+            return_annotation_span: return_annotation_span,
             body: final_body,
             body_start: offset_at(eq_pos),
             body_end: end_offset_at(body_r.next_pos - 1)

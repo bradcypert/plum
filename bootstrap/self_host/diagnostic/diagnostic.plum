@@ -11,12 +11,18 @@ pub struct Location {
     pub end: Option[Int]
 }
 
+pub struct RelatedLocation {
+    pub location: Location,
+    pub message: String
+}
+
 pub struct Diagnostic {
     pub code: String,
     pub message: String,
     pub location: Option[Location],
     pub data: JsonValue,
-    pub fix: Option[Fix]
+    pub fix: Option[Fix],
+    pub related: Array[RelatedLocation]
 }
 
 // Edits use the diagnostic's source file and the same offsets as Location.
@@ -79,6 +85,7 @@ pub let fail_load (code: String) (path: String) (message: String): Unit =
             },
             data: JsonNull,
             fix: None,
+            related: [],
         },
         |_unit| message
     )
@@ -111,32 +118,41 @@ let encode (d: Diagnostic): JsonValue = {
             key: "location",
             value: match d.location {
                 None => JsonNull,
-                Some(loc) => JsonObject([
-                    // Paths may contain native filename bytes that cannot be encoded as JSON text.
-                    JsonEntry {
-                        key: "pathHex",
-                        value: JsonString(Encoding.hex_encode(loc.path.as_bytes()))
-                    },
-                    JsonEntry { key: "start", value: JsonNumber(loc.start.to_float()) },
-                    JsonEntry {
-                        key: "end",
-                        value: match loc.end {
-                            None => JsonNull,
-                            Some(end) => JsonNumber(end.to_float()),
-                        }
-                    },
-                ]),
+                Some(loc) => encode_location(loc),
             }
         },
         JsonEntry { key: "data", value: d.data },
     ];
+    let fixed = match d.fix {
+        None => fields,
+        Some(fix) => fields.push(JsonEntry { key: "fix", value: encode_fix(fix) }),
+    };
     JsonObject(
-        match d.fix {
-            None => fields,
-            Some(fix) => fields.push(JsonEntry { key: "fix", value: encode_fix(fix) }),
+        if Array.is_empty(d.related) { fixed } else {
+            fixed.push(JsonEntry {
+                key: "related",
+                value: JsonArray(Array.map(d.related, |entry|
+                    JsonObject([
+                        JsonEntry { key: "location", value: encode_location(entry.location) },
+                        JsonEntry { key: "message", value: JsonString(entry.message) },
+                    ])))
+            })
         }
     )
 }
+
+let encode_location (loc: Location): JsonValue = JsonObject([
+    // Paths may contain native filename bytes that cannot be encoded as JSON text.
+    JsonEntry { key: "pathHex", value: JsonString(Encoding.hex_encode(loc.path.as_bytes())) },
+    JsonEntry { key: "start", value: JsonNumber(loc.start.to_float()) },
+    JsonEntry {
+        key: "end",
+        value: match loc.end {
+            None => JsonNull,
+            Some(end) => JsonNumber(end.to_float()),
+        }
+    },
+])
 
 let encode_fix (fix: Fix): JsonValue = JsonObject([
     JsonEntry { key: "title", value: JsonString(fix.title) },
@@ -188,22 +204,27 @@ let path_decoder (): Json.Decoder[String] = Json.and_then(Json.string(()), |path
     }
 })
 
-let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map2(
-    Json.map4(
-        Json.field("code", Json.string(())),
-        Json.field("message", Json.string(())),
-        Json.field("location", Json.nullable(location_decoder(()))),
-        Json.field("data", Json.value(())),
-        |code, message, location, data| Diagnostic {
-            code: code,
-            message: message,
-            location: location,
-            data: data,
-            fix: None
-        }
-    ),
+let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map6(
+    Json.field("code", Json.string(())),
+    Json.field("message", Json.string(())),
+    Json.field("location", Json.nullable(location_decoder(()))),
+    Json.field("data", Json.value(())),
     Json.optional_field("fix", fix_decoder(())),
-    |d, fix| Diagnostic { fix: fix, ..d }
+    Json.optional_field("related", Json.list(related_decoder(()))),
+    |code, message, location, data, fix, related| Diagnostic {
+        code: code,
+        message: message,
+        location: location,
+        data: data,
+        fix: fix,
+        related: Option.unwrap_or(related, [])
+    }
+)
+
+let related_decoder (): Json.Decoder[RelatedLocation] = Json.map2(
+    Json.field("location", location_decoder(())),
+    Json.field("message", Json.string(())),
+    |location, message| RelatedLocation { location: location, message: message }
 )
 
 let fix_decoder (): Json.Decoder[Fix] = Json.map2(

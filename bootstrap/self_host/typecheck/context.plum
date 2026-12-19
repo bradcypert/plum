@@ -152,6 +152,7 @@ let fail_type_at_current (code: String) (msg: String) (data: JsonValue): Unit =
         location: type_error_location(current_err_offset(()), None),
         data: data,
         fix: None,
+        related: [],
     })
 
 let type_error_location (start: Int) (end: Option[Int]): Option[diagnostic.Location] = {
@@ -171,7 +172,8 @@ let fail_type_in_range
     (data: JsonValue)
     (start: Int)
     (end: Int)
-    (fix: Option[diagnostic.Fix]): Unit
+    (fix: Option[diagnostic.Fix])
+    (related: Array[diagnostic.RelatedLocation]): Unit
 = {
     let terminal = type_error_location(current_err_offset(()), None);
     let location = if start >= 0 && end > start { type_error_location(start, Some(end)) } else {
@@ -183,7 +185,8 @@ let fail_type_in_range
             message: msg,
             location: location,
             data: data,
-            fix: fix
+            fix: fix,
+            related: related
         },
         terminal
     )

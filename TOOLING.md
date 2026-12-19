@@ -29,6 +29,8 @@ nullable `location`, and nullable `data` specific to its code.
 A location contains `pathHex`, the hex-encoded native path bytes, plus
 `start` and `end` in zero-based Unicode scalar offsets into the source.
 The end is exclusive or `null` when the compiler only knows the start.
+Diagnostics with secondary source notes include a `related` array. Each
+entry has a `message` and a `location` in the same format.
 Return-type mismatches include `data.expected` and `data.actual`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
@@ -113,6 +115,10 @@ and signatures, go-to-definition, find references, completion, formatting
 and expand selection. Type-aware navigation requires a project that
 type-checks successfully. If the editor reports a type error, fix it and
 try the navigation again. Diagnostics report the first error found at a time.
+
+Editors that support related diagnostic information can show the declared
+return type alongside a return-type mismatch and the first occurrence of
+a duplicate manifest key alongside the duplicate.
 
 For a non-exhaustive match, choose **Add missing match arms** from your
 editor's quick fixes. Plum inserts each missing variant with wildcards

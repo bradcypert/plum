@@ -1515,6 +1515,7 @@ pub let fail_source_with_fix
             location: if loc.path == "" { None } else { Some(loc) },
             data: JsonNull,
             fix: fix,
+            related: [],
         },
         |_unit| render_at(source, loc.path, loc.start, message)
     )
