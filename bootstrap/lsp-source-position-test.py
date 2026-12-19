@@ -192,7 +192,7 @@ def check_type_diagnostics(compiler):
         project.mkdir()
         scratch.mkdir()
         path = project / "main.plum"
-        both = ('let count (): Int = "bad"\n'
+        both = ('let count ():\n    Int = "bad"\n'
                 'enum State { Ready, Done, Busy }\n'
                 'let score (state: State): Int = {\n'
                 '    let label = "é😀"; match state {\n'
@@ -200,11 +200,14 @@ def check_type_diagnostics(compiler):
                 '    }\n'
                 '}\n')
         missing = both.replace('"bad"', '0')
-        clean = missing.replace('Ready => 1', 'Ready => 1, Done => 2, Busy => 3')
+        clean = (missing.replace('():\n    Int', '(): Int')
+                 .replace('Ready => 1', 'Ready => 1, Done => 2, Busy => 3'))
         path.write_text(clean)
         client = Client(compiler, scratch)
         try:
-            client.request("initialize")
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
             client.notify("didOpen", path, clean)
             cases = (
                 (both, "RETURN_TYPE_MISMATCH", {"expected": "Int", "actual": "String"},
@@ -231,6 +234,16 @@ def check_type_diagnostics(compiler):
                 assert (editor.get("code"), editor.get("data"), editor["message"]) == (code, data, message), editor
                 assert editor["range"] == {"start": position(start), "end": position(end)}, editor
                 assert path.read_text() == clean
+                if code == "RETURN_TYPE_MISMATCH":
+                    declared = source.index("Int")
+                    assert editor["relatedInformation"] == [{
+                        "location": {"uri": uri(path), "range": {
+                            "start": position(declared), "end": position(declared + len("Int")),
+                        }},
+                        "message": "Return type declared here",
+                    }], editor
+                else:
+                    assert "relatedInformation" not in editor, editor
 
                 path.write_bytes(source.encode())
                 expected = check_report(compiler, path, 2)
@@ -248,6 +261,14 @@ def check_type_diagnostics(compiler):
                     assert "fix" not in worker, worker
                 location = worker["location"]
                 assert (location["start"], location["end"]) == (start, end), worker
+                if code == "RETURN_TYPE_MISMATCH":
+                    assert worker["related"] == [{
+                        "location": {"pathHex": location["pathHex"], "start": declared,
+                                     "end": declared + len("Int")},
+                        "message": "Return type declared here",
+                    }], worker
+                else:
+                    assert "related" not in worker, worker
                 assert cli_json_report(compiler, 1, native_path(path), "--diagnostics=json") == expected
                 [project_error] = cli_json_report(
                     compiler, 1, "--diagnostics=json", native_path(project)
@@ -258,6 +279,12 @@ def check_type_diagnostics(compiler):
                 assert (project_location["start"], project_location["end"]) == (start, end), project_error
                 project_path = bytes.fromhex(project_location["pathHex"]).replace(b"\\", b"/")
                 assert project_path.endswith(b"/project/main.plum"), project_error
+                if code == "RETURN_TYPE_MISMATCH":
+                    assert project_error["related"] == [{
+                        **worker["related"][0],
+                        "location": {**worker["related"][0]["location"],
+                                     "pathHex": project_location["pathHex"]},
+                    }], project_error
                 path.write_text(clean)
 
             empty = {"schema": 1, "diagnostics": []}
