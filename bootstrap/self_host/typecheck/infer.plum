@@ -1836,7 +1836,18 @@ let infer_expr_inner
         ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, _) => infer_field(p2, state, env, acc, base, name),
-        ECall(callee, args) => infer_call(p2, state, env, acc, callee, args),
+        ECall(callee, args, receiver, close) => infer_call(
+            p2,
+            state,
+            env,
+            acc,
+            callee,
+            parser.Arguments {
+                values: args,
+                close: close,
+                receiver: receiver
+            }
+        ),
         EBlock(block) => infer_block(p2, state, env, acc, block),
         EIf(cond, then_branch, else_branch) => infer_if(
             p2,
@@ -1931,16 +1942,16 @@ let infer_expr_for_return
     (expected: ITy): InferResult
 =
     match e {
-        ECall(EField(EIdent("Array", _), "fold", _), args)
-            if args.values.len() == 3 && !has_value_binding(p2, env, "Array") =>
+        ECall(EField(EIdent("Array", _), "fold", _), args, _, _)
+            if args.len() == 3 && !has_value_binding(p2, env, "Array") =>
             infer_array_fold_expected(
                 p2,
                 state,
                 env,
                 acc,
-                args.values[0],
-                args.values[1],
-                args.values[2],
+                args[0],
+                args[1],
+                args[2],
                 Some(expected)
             ),
         _ => infer_expected(p2, state, env, acc, e, expected),
@@ -5097,7 +5108,9 @@ let require_builtin_method_arity (ns: String) (name: String) (args: parser.Argum
         None => (),
     }
 
-pub let builtin_methods (): Array[BuiltinMethod] = [
+pub let builtin_methods (): Array[BuiltinMethod] = BUILTIN_METHODS
+
+let BUILTIN_METHODS: Array[BuiltinMethod] = [
     BuiltinMethod {
         recv: "",
         name: "hash",
