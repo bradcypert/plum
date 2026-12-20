@@ -1,2 +1,2 @@
 error: unbound variable: nonexistent_thing
-main.plum:1:1
+main.plum:1:29

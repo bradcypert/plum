@@ -180,6 +180,20 @@ let note_scope (env: TyEnv) (start: Int) (end: Int): Unit =
 // and they were on that one. See issue #40.
 let fail_tc (msg: String): Unit = fail_at_err(msg)
 
+let fail_unresolved_name (name: String) (kind: String) (offset: Int): Unit =
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "UNRESOLVED_NAME",
+        message: if lexer.is_capitalized(name) { unbound_message(name) }
+        else { "unbound ${kind}: ${name}" },
+        location: identifier_error_location(name, offset),
+        data: JsonObject([
+            JsonEntry { key: "name", value: JsonString(name) },
+            JsonEntry { key: "kind", value: JsonString(kind) },
+        ]),
+        fix: None,
+        related: [],
+    })
+
 // --- Fresh type variables ---
 
 pub struct FreshState { pub next: Int }
@@ -2094,10 +2108,10 @@ let infer_ident
                         parser.synthetic_arguments([])
                     ),
                     None => if lexer.is_capitalized(name) {
-                        infer_variant_ref(p2, state, acc, name)
+                        infer_variant_ref(p2, state, acc, name, offset)
                     } else {
                         {
-                            fail_tc("unbound variable: ".concat(name));
+                            fail_unresolved_name(name, "variable", offset);
                             ir_unsupported(acc, state, "unbound variable ".concat(name))
                         }
                     },
@@ -3452,10 +3466,16 @@ let join_enum_names (cands: Array[VariantLookup]) (i: Int) (acc: String): String
         else { join_enum_names(cands, i + 1, acc.concat(", ").concat(name)) }
     }
 
-let infer_variant_ref (p2: Program2) (state: FreshState) (acc: Subst) (tag: String): InferResult =
+let infer_variant_ref
+    (p2: Program2)
+    (state: FreshState)
+    (acc: Subst)
+    (tag: String)
+    (offset: Int): InferResult
+=
     match resolve_variant(p2, tag) {
         None => {
-            fail_tc(unbound_message(tag));
+            fail_unresolved_name(tag, "variable", offset);
             ir_unsupported(acc, state, "unbound variant ".concat(tag))
         },
         Some(v) => infer_variant_ref_v(p2, state, acc, tag, v),
@@ -3639,7 +3659,7 @@ let infer_call_shapes
                     expected
                 )
             },
-            None => infer_named_call(p2, state, env, acc, name, args, expected),
+            None => infer_named_call(p2, state, env, acc, name, offset, args, expected),
         },
         // Resolve a bound receiver before trying any namespace, including
         // the Array operations whose callback types are inferred specially.
@@ -4549,6 +4569,7 @@ let infer_named_call
     (env: TyEnv)
     (acc: Subst)
     (name: String)
+    (offset: Int)
     (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
@@ -4596,13 +4617,13 @@ let infer_named_call
                                 expected
                             ),
                             None => {
-                                fail_tc(unbound_message(name));
+                                fail_unresolved_name(name, "function", offset);
                                 ir_unsupported(acc, state, "unbound variant ".concat(name))
                             },
                         }
                     } else {
                         {
-                            fail_tc("unbound function: ".concat(name));
+                            fail_unresolved_name(name, "function", offset);
                             ir_unsupported(acc, state, "unbound function ".concat(name))
                         }
                     }
@@ -5108,20 +5129,15 @@ let same_enum_type (ty: ITy) (name: String): Bool = match ty {
     _ => false,
 }
 
-let argument_location (arg: parser.PExpr): Option[diagnostic.Location] = {
-    let token = match arg {
-        EIdent(name, offset) => Some((name, offset)),
-        EField(_, name, offset) => Some((name, offset)),
-        _ => None,
-    };
-    match token {
-        Some((name, offset)) if offset >= 0 => type_error_location(
-            offset,
-            Some(offset + String.char_len(name))
-        ),
+let identifier_error_location (name: String) (offset: Int): Option[diagnostic.Location] =
+    if offset >= 0 { type_error_location(offset, Some(offset + String.char_len(name))) }
+    else { type_error_location(current_err_offset(()), None) }
+
+let argument_location (arg: parser.PExpr): Option[diagnostic.Location] =
+    match arg {
+        EIdent(name, offset) | EField(_, name, offset) => identifier_error_location(name, offset),
         _ => type_error_location(current_err_offset(()), None),
     }
-}
 
 // --- Builtin methods, as DATA ---
 //

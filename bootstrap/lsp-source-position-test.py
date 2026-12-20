@@ -191,6 +191,7 @@ def check(compiler):
     check_type_diagnostics(compiler)
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
+    check_unresolved_name_diagnostics(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -303,6 +304,70 @@ def check_argument_diagnostics(compiler):
                             "end": diagnostic_position(defining_source, param_end),
                         }},
                     }], editor
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_unresolved_name_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-unresolved-name-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        clean = "let main (): Unit = ()\r\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            ('let demo (total: Int): Int = { let label = "😀"; total + totla }\r\n',
+             "totla", "variable", "unbound variable: totla"),
+            ('let repeat (n: Int): Int = n\r\n'
+             'let demo (): Int = { let label = "😀"; 1 + repeet(42) }\r\n',
+             "repeet", "function", "unbound function: repeet"),
+            ('let demo (): Int = 42 |> repeet\n',
+             "repeet", "function", "unbound function: repeet"),
+            ('let TOTAL: Int = 42\nlet demo (): Int = TOTLA\n',
+             "TOTLA", "variable", "unbound variant/function: TOTLA"),
+            ('let Repeat (n: Int): Int = n\nlet demo (): Int = Repeet(42)\n',
+             "Repeet", "function", "unbound variant/function: Repeet"),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize")
+            client.notify("didOpen", path, clean)
+            for source, name, kind, message in cases:
+                start = source.index(name)
+                end = start + len(name)
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                notice = client.notifications[-1]["params"]
+                assert notice["uri"] == uri(path), notice
+                [editor] = notice["diagnostics"]
+                assert editor["code"] == "UNRESOLVED_NAME", editor
+                assert editor["message"] == message, editor
+                assert editor["data"] == {"name": name, "kind": kind}, editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end),
+                }, editor
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(path), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for field in ("code", "data", "message"):
+                    assert report[field] == editor[field], report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), report
 
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
