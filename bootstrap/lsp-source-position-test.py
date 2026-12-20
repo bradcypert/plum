@@ -191,7 +191,7 @@ def check(compiler):
     check_type_diagnostics(compiler)
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
-    check_unresolved_name_diagnostics(compiler)
+    check_identifier_diagnostics(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -318,8 +318,8 @@ def check_argument_diagnostics(compiler):
                 client.proc.wait()
 
 
-def check_unresolved_name_diagnostics(compiler):
-    with tempfile.TemporaryDirectory(prefix="plum-unresolved-name-") as directory:
+def check_identifier_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-identifier-diagnostics-") as directory:
         root = Path(directory)
         project, scratch = root / "project", root / "scratch"
         project.mkdir()
@@ -333,8 +333,9 @@ def check_unresolved_name_diagnostics(compiler):
             "pub let suggset (n: Int): Int = n\n"
             "let adjutx (n: Int): Int = n\n"
             "enum HiddenSignal { HiddenCase }\n"
+            "pub struct Card { pub name: String, naze: String, secret: String }\n"
         )
-        cases = (
+        unresolved_names = (
             ('let demo (total: Int): Int = { let label = "😀"; total + totla }\r\n',
              "totla", "variable", "unbound variable: totla", ["total"]),
             ('let repeat (n: Int): Int = n\r\n'
@@ -388,6 +389,29 @@ def check_unresolved_name_diagnostics(compiler):
              "Net", "function", "unbound variant/function: Net -- `Net` is a standard library "
              "module; add `use Net;` to this file", ["Nete"]),
         )
+        unknown_fields = (
+            ('struct User { name: String }\r\nstruct Other { naze: String }\r\n'
+             'let demo (user: User): String = { let label = "😀 nane"; user.nane }\r\n',
+             "nane", "User", "User", ["name"]),
+            ('struct User { naze: String, name: String }\n'
+             'let demo (user: User): String = user.nane\n',
+             "nane", "User", "User", ["name", "naze"]),
+            ('use sibling as cards;\nlet demo (card: cards.Card): String = card.nane\n',
+             "nane", "sibling.Card", "sibling.Card", ["name"]),
+            ('use sibling;\nlet demo (card: sibling.Card): String = card.sercet\n',
+             "sercet", "sibling.Card", "sibling.Card", []),
+            ('struct Box[T] { value: T }\nstruct Outer { box: Box[Int] }\n'
+             'let demo (outer: Outer): Int = outer.box.vaule\n',
+             "vaule", "Box[Int]", "Box", ["value"]),
+        )
+        cases = [
+            (source, "UNRESOLVED_NAME", name, message, {"name": name, "kind": kind}, suggestions)
+            for source, name, kind, message, suggestions in unresolved_names
+        ] + [
+            (source, "UNKNOWN_FIELD", name, f"struct {struct} has no field named {name}",
+             {"field": name, "receiverType": receiver}, suggestions)
+            for source, name, receiver, struct, suggestions in unknown_fields
+        ]
         client = Client(compiler, scratch)
         document = {"uri": uri(path)}
 
@@ -415,13 +439,12 @@ def check_unresolved_name_diagnostics(compiler):
             client.send("textDocument/didOpen", {
                 "textDocument": {**document, "text": clean, "version": 0}
             })
-            for i, (source, name, kind, message, suggestions) in enumerate(cases):
+            for i, (source, code, name, message, data, suggestions) in enumerate(cases):
                 version = i * 2 + 1
                 start = source.rindex(name)
                 end = start + len(name)
                 [editor] = change(source, version)
-                assert editor["code"] == "UNRESOLVED_NAME", editor
-                data = {"name": name, "kind": kind}
+                assert editor["code"] == code, editor
                 if suggestions:
                     quoted = [f"`{candidate}`" for candidate in suggestions]
                     alternatives = " or ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
@@ -437,6 +460,16 @@ def check_unresolved_name_diagnostics(compiler):
 
                 path.write_bytes(source.encode())
                 [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                if code == "UNKNOWN_FIELD":
+                    terminal = subprocess.run([compiler, "check", native_path(project)],
+                                              capture_output=True, timeout=60, text=True, encoding="utf-8")
+                    output = terminal.stdout + terminal.stderr
+                    line = source.count("\n", 0, start) + 1
+                    prefix = source[source.rfind("\n", 0, start) + 1:start]
+                    cells = len(prefix) + prefix.count("😀")
+                    assert terminal.returncode == 1 and message in output, output
+                    assert f"main.plum:{line}:{len(prefix) + 1}" in output, output
+                    assert " " * len(str(line)) + " | " + " " * cells + "^" in output.splitlines(), output
                 path.write_bytes(clean.encode())
                 for field in ("code", "message"):
                     assert report[field] == editor[field], report
