@@ -47,7 +47,7 @@ use lexer;
 // than as a `plain` class -- most tokens in most code are identifiers,
 // and a span around each one would roughly double the size of every
 // page to say nothing.
-let hl_class (t: lexer.Token) (text: String): String =
+let hl_class (t: lexer.Token): String =
     match t {
         TokInt(_) => "n",
         TokFloat(_) => "n",
@@ -73,29 +73,16 @@ let hl_class (t: lexer.Token) (text: String): String =
         TokSpawn => "k",
         TokSelect => "k",
         TokBuiltin(_) => "k",
-        // `handle`, `require` and `ensure` are CONTEXTUAL keywords --
-        // the lexer hands them over as plain identifiers because they
-        // are legal variable names, and only the parser's position
-        // tells them apart. Highlighting them by name is therefore a
-        // deliberate over-approximation: a variable called `require`
-        // would be painted as a keyword. That is the right trade for a
-        // highlighter, where a rare false positive costs a colour and
-        // the alternative costs a parse. A leading ASCII capital
-        // conventionally names a type or variant.
-        TokIdent(name) => if hl_is_contextual_keyword(name) { "k" }
-        else if lexer.is_capitalized(name) { "t" }
-        else { "" },
         TokUnderscore => "k",
         TokEof => "",
         // Everything left is punctuation and operators. Listing them
-        // one by one would be fifty arms that all say the same thing,
-        // and the wildcard cannot go wrong: the arms above have already
-        // claimed every token that carries a payload.
+        // one by one would be fifty arms that all say the same thing.
+        // The piece walker classifies identifier payloads.
         _ => "o",
     }
 
 let hl_is_contextual_keyword (name: String): Bool =
-    Array.contains(["handle", "require", "ensure", "on_drop"], name)
+    name == "handle" || name == "require" || name == "ensure" || name == "on_drop"
 
 // --- Escaping -----------------------------------------------------
 //
@@ -156,11 +143,26 @@ let hl_pieces (source: String): Array[HlPiece] = {
             // newline, and a snippet that loses it renders with its
             // last line jammed against the fence.
             TokEof => {},
+            TokIdent(name) => {
+                // The lexer keeps the identifier's exact source spelling.
+                // Contextual keywords are coloured by name without parsing.
+                let cls = if hl_is_contextual_keyword(name) { "k" }
+                else if lexer.is_capitalized(name) { "t" }
+                else if in_def { "f" }
+                else { "" };
+                acc = acc.push(HlPiece { cls: cls, text: name });
+            },
             tok => {
                 let text = str_of_bytes_raw(bytes.slice(first, after));
-                let tok_ps = hl_token_pieces(hl_class_in(in_def, tok, text), tok, text, []);
-                for t in 0..tok_ps.len() {
-                    acc = acc.push(tok_ps[t]);
+                match tok {
+                    TokInterpStr(_) => {
+                        for piece in hl_interp_pieces(text, 0, []) {
+                            acc = acc.push(piece);
+                        };
+                    },
+                    _ => {
+                        acc = acc.push(HlPiece { cls: hl_class(tok), text: text });
+                    },
                 };
                 in_def = hl_still_in_def(in_def, tok);
             },
@@ -173,31 +175,15 @@ let hl_pieces (source: String): Array[HlPiece] = {
 
 // A declaration head starts at `let` or `fn` and ends at the first
 // token that is not part of the name -- an open paren, a colon, an `=`.
-// A qualified name is an identifier, a dot, and an identifier, so those
-// three keep it open and nothing else does.
+// A dot keeps a qualified name open. The identifier arm leaves the current
+// state in place.
 let hl_still_in_def (in_def: Bool) (tok: lexer.Token): Bool =
     match tok {
         TokLet => true,
         TokFn => true,
         TokDot => in_def,
         TokMut => in_def,
-        TokIdent(_) => in_def,
         _ => false,
-    }
-
-// Inside a declaration head, a lower-case identifier is the name being
-// DEFINED, and reads better picked out from the uses of it below.
-let hl_class_in (in_def: Bool) (tok: lexer.Token) (text: String): String =
-    if !in_def { hl_class(tok, text) }
-    else {
-        match tok {
-            // `let mut x` -- `mut` follows `let`, and is a keyword, not
-            // a name.
-            TokIdent(name) => if hl_is_contextual_keyword(name) { "k" }
-            else if lexer.is_capitalized(name) { "t" }
-            else { "f" },
-            _ => hl_class(tok, text),
-        }
     }
 
 // An interpolated string is ONE token whose text spans the quotes, so
@@ -206,17 +192,6 @@ let hl_class_in (in_def: Bool) (tok: lexer.Token) (text: String): String =
 // than approximately right, because an interpolation in Plum cannot
 // contain a brace of its own -- the first closing brace is always the
 // end of the hole.
-let hl_token_pieces
-    (cls: String)
-    (tok: lexer.Token)
-    (text: String)
-    (acc: Array[HlPiece]): Array[HlPiece]
-=
-    match tok {
-        TokInterpStr(_) => hl_interp_pieces(text, 0, acc),
-        _ => acc.push(HlPiece { cls: cls, text: text }),
-    }
-
 // Recursive rather than a loop, unlike the accumulators above, and
 // deliberately: this recurses once per HOLE in one string literal --
 // a handful, never thousands -- so the copying that made the token
