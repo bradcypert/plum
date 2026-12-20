@@ -53,7 +53,8 @@ def check(compiler):
                 path.write_bytes(source.encode())
                 line = (prefix + literal + ';').split('\n')[-1]
                 column = line.index(marker) + 1
-                expected = 'error:', message, f'{path}:3:{column}', f'3 | {line}', '  | ' + ' ' * (column - 1) + '^'
+                # The emoji takes two display cells and one source column.
+                expected = 'error:', message, f'{path}:3:{column}', f'3 | {line}', '  | ' + ' ' * column + '^'
                 for command in ('check', 'emit-llvm'):
                     result = run(compiler, command, project)
                     output = result.stdout + result.stderr
@@ -61,6 +62,34 @@ def check(compiler):
                     assert all(part in output for part in expected), (command, literal, expected, output)
                     assert '<source>' not in output, output
                     count += 1
+        caret_cases = [
+            ('\t1 + ', ' ' * 8 + '1 + ', 12, '`', 'unexpected character'),
+            ('\tlet label = "界😀"; ', ' ' * 8 + 'let label = "界😀"; ',
+             28, '`', 'unexpected character'),
+            ('    let label = "e\u0301";\t', '    let label = "e\u0301";' + ' ' * 4,
+             24, 'missing_name', 'unbound variable'),
+            ('    let label = "👩‍💻"; ', '    let label = "👩‍💻"; ',
+             22, '`', 'unexpected character'),
+            ('\tlet label = "\t\ufe0f\t"; ',
+             ' ' * 8 + 'let label = "' + ' ' * 3 + '\ufe0f' + ' ' * 7 + '"; ',
+             35, '`', 'unexpected character'),
+        ]
+        for ending in ('\n', '\r', '\r\n'):
+            for before, shown, cells, marker, message in caret_cases:
+                source = ending.join(['let bad (): Int = {', before + marker, '}', ''])
+                path.write_bytes(source.encode())
+                result = run(compiler, 'check', project)
+                output = result.stdout + result.stderr
+                assert result.returncode == 1 and message in output, output
+                assert f'  --> {path}:2:{len(before) + 1}' in output.splitlines(), output
+                assert f'2 | {shown}{marker}' in output.splitlines(), output
+                assert '  | ' + ' ' * cells + '^' in output.splitlines(), output
+                report = run(compiler, 'check', project, '--diagnostics=json')
+                [diagnostic] = json.loads(report.stdout)['diagnostics']
+                location = diagnostic['location']
+                start = source.index(marker)
+                assert (location['start'], location['end']) == (start, start + len(marker)), diagnostic
+                count += 1
         # EOF is deliberate: no final newline or generated closing delimiters.
         eof_cases = [
             ('"plain', '"plain', 'unterminated string literal'),

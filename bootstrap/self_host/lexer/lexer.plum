@@ -43,6 +43,7 @@
 // for its own error messages.
 
 use diagnostic;
+use Terminal;
 
 pub enum Token {
     TokIdent(String),
@@ -1233,8 +1234,7 @@ let diagnostic_run_end (bytes: Bytes) (limit: Int) (at: Int): Int =
         else { diagnostic_run_end(bytes, limit, next) }
     }
 
-// Replace a control unit with one visible scalar so an embedded NUL
-// cannot truncate the diagnostic and the caret keeps its column.
+// Replace control units with a visible scalar before displaying the line.
 let append_diagnostic_line (out: String) (bytes: Bytes) (from: Int) (limit: Int): String = {
     let end = diagnostic_run_end(bytes, limit, from);
     let line = append_byte_range(out, bytes, from, end);
@@ -1244,6 +1244,35 @@ let append_diagnostic_line (out: String) (bytes: Bytes) (from: Int) (limit: Int)
         append_diagnostic_line(line.concat("�"), bytes, next, limit)
     }
 }
+
+let diagnostic_text (text: String): String =
+    if Bytes.is_utf8(text.as_bytes()) { text }
+    else {
+        // The terminal width routine expects valid UTF-8. Preserve the
+        // lexer’s unit offsets by replacing each malformed unit in place.
+        Array.concat_all(
+            Array.map(
+                chars_of(text),
+                |unit|
+                    if Bytes.is_utf8(unit.as_bytes()) { unit } else { "�" }
+            )
+        )
+    }
+
+let expand_diagnostic_tabs (text: String): String =
+    if !text.contains("\t") { text }
+    else {
+        let parts = text.split("\t");
+        let mut out = parts[0];
+        let mut cells = Terminal.display_width(out);
+        for i in 1..parts.len() {
+            let padding = 8 - cells % 8;
+            out = out.concat(String.repeat(" ", padding)).concat(parts[i]);
+            // A leading combining unit can join the last inserted space.
+            cells = cells + padding + Terminal.display_width(" ".concat(parts[i])) - 1;
+        };
+        out
+    }
 
 pub let fail_source
     (source: String)
@@ -1289,9 +1318,11 @@ pub let render_at (source: String) (path: String) (offset: Int) (msg: String): S
         .concat(pad).concat(" |\n")
         .concat(gutter).concat(" | ");
     let end = line_end_at(bytes, bytes.len(), lc.byte);
-    let line = append_diagnostic_line(heading, bytes, lc.line_start, end);
-    line.concat("\n").concat(pad).concat(" | ")
-        .concat(String.repeat(" ", lc.col - 1)).concat("^\n")
+    let text = diagnostic_text(append_diagnostic_line("", bytes, lc.line_start, end));
+    let prefix = expand_diagnostic_tabs(text.slice(0, lc.col - 1));
+    let column = Terminal.display_width(prefix);
+    heading.concat(expand_diagnostic_tabs(text)).concat("\n").concat(pad).concat(" | ")
+        .concat(String.repeat(" ", column)).concat("^\n")
 }
 
 // --- Rendering (must match `plum_syntax::render::render_tokens`) ---
@@ -1558,7 +1589,12 @@ pub let test_diagnostic_line_preserves_control_units_and_caret (): Unit = {
     let raw = str_of_bytes_raw(Bytes.from_array([65, 9, 0, 194, 133, 66, 13, 10, 67]));
     assert_eq(
         render_at(raw, "raw.plum", 4, "example"),
-        "error: example\n  --> raw.plum:1:5\n  |\n1 | A\t��B\n  |     ^\n"
+        "error: example\n  --> raw.plum:1:5\n  |\n1 | A       ��B\n  |           ^\n"
+    );
+    let malformed = str_of_bytes_raw(Bytes.from_array([195, 66]));
+    assert_eq(
+        render_at(malformed, "raw.plum", 1, "example"),
+        "error: example\n  --> raw.plum:1:2\n  |\n1 | �B\n  |  ^\n"
     );
 }
 

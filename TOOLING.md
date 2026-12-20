@@ -13,6 +13,9 @@ plum fmt --write .
 a project directory or a single source file. See [Running programs](RUNNING.md)
 for how to compile and run your code.
 
+The terminal preview expands tabs at eight-column stops and uses display
+cells to place the caret. The location in the heading uses source columns.
+
 ### JSON diagnostics
 
 ```sh
