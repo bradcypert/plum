@@ -1,5 +1,5 @@
-// Plain relex works in byte positions. The character scanner remains the
-// full-token and spelling path. The two paths share character classification,
+// Plain relex and spelling comparison work in byte positions. The character
+// scanner renders spellings and full tokens. The paths share classification,
 // decimal conversion, escape packing, token kinds, and diagnostic rendering.
 
 let is_continuation (byte: Int): Bool = byte >= 128 && byte < 192
@@ -398,6 +398,35 @@ let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): 
         IdentStart => byte_scan_ident_chars(bytes, size, pos),
         OperatorStart => pos + operator_width(byte_lex_operator(ctx, bytes, size, pos)),
     }
+
+let compare_byte_spellings
+    (bytes: Bytes)
+    (size: Int)
+    (ctx: LexContext)
+    (spellings: Bytes)
+    (spelling_size: Int)
+    (pos: Int)
+    (expected_at: Int): Bool
+= {
+    let start = byte_skip_ws_and_comments(bytes, size, pos);
+    let end = byte_lex_token_end(ctx, bytes, size, start);
+    // A mismatch stops comparisons. The lexer still validates subsequent
+    // tokens so a later diagnostic retains precedence over the mismatch.
+    let next_expected = if expected_at < 0 || end - start >= spelling_size - expected_at { -1 }
+    else {
+        let newline = expected_at + (end - start);
+        if bytes_at_raw(spellings, newline) == 10
+            && same_spelling(bytes, start, end, spellings, expected_at) { newline + 1 }
+        else { -1 }
+    };
+    if start == size { next_expected == spelling_size }
+    else { compare_byte_spellings(bytes, size, ctx, spellings, spelling_size, end, next_expected) }
+}
+
+let same_spelling (bytes: Bytes) (at: Int) (end: Int) (other: Bytes) (i: Int): Bool =
+    if at >= end { true }
+    else if bytes_at_raw(bytes, at) != bytes_at_raw(other, i) { false }
+    else { same_spelling(bytes, at + 1, end, other, i + 1) }
 
 let check_byte_coverage
     (bytes: Bytes)
