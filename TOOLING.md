@@ -38,6 +38,9 @@ position includes a method receiver when it supplies the first parameter.
 `CALL_ARITY_MISMATCH` includes the expected and actual argument counts in
 `data.expected` and `data.actual`. An implicit receiver contributes to the
 count when the method is checked against a signature that includes it.
+`UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
+lookup kind in `data.kind`. The kind is `variable` for a value lookup and
+`function` for a bare call.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
