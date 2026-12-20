@@ -40,7 +40,8 @@ position includes a method receiver when it supplies the first parameter.
 count when the method is checked against a signature that includes it.
 `UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
-`function` for a bare call.
+`function` for a bare call. When Plum finds close names in scope, it includes
+up to three in `data.suggestions`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
@@ -135,6 +136,12 @@ is missing, it points to the argument list's closing parenthesis when
 present. Calls written without an argument list, such as `value |> f`,
 use the enclosing statement's source position. When the parameter
 declaration is available, the diagnostic links to the first missing parameter.
+
+For an unresolved name, Plum suggests names in scope that differ by one
+insertion, deletion, substitution, or adjacent swap. Names shorter than
+three characters are ignored. Call suggestions account for the number of
+arguments supplied. When there is a single match, choose
+**Replace with `name`** to replace the identifier.
 
 For a non-exhaustive match, choose **Add missing match arms** from your
 editor's quick fixes. Plum inserts each missing variant with wildcards

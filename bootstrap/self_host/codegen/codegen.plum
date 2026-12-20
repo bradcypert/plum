@@ -12552,6 +12552,23 @@ pub let cg_emit_program_entry
     (program0: parser.ProgramNode)
     (entry: String)
     (resolve_target: () -> String): String
+=
+    cg_emit_module(program0, entry, resolve_target, false)
+
+pub let cg_write_program_entry
+    (program: parser.ProgramNode)
+    (entry: String)
+    (resolve_target: () -> String): Unit
+= {
+    let ignored = cg_emit_module(program, entry, resolve_target, true);
+    ()
+}
+
+let cg_emit_module
+    (program0: parser.ProgramNode)
+    (entry: String)
+    (resolve_target: () -> String)
+    (write_stdout: Bool): String
 = {
     cg_dbg_reset(());
     EQ_TYPES.set(cg_empty_type_set(()));
@@ -12644,14 +12661,28 @@ pub let cg_emit_program_entry
         // emitted and nothing knows the full set until they are.
         metadata,
     ];
-    // Join function fragments with the rest of the module in one pass.
-    let result = Array.concat_all(Array.concat(Array.concat(prefix, functions), suffix));
-    buildcache.finish("IR join", join_time);
-    buildcache.count("IR bytes", result.len());
-    if CORE_RUNTIME.get() {
-        cg_core_runtime(result, cg_core_user_externs(program0), Array.map(exports, |f| f.name))
+    let fragments = Array.concat(Array.concat(prefix, functions), suffix);
+    if write_stdout {
+        // Emit-only callers can write the fragments directly instead of
+        // holding a second copy of the whole module during the join.
+        let mut size = 0;
+        for fragment in fragments {
+            size = size + fragment.len();
+            print(fragment);
+        };
+        println("");
+        buildcache.finish("IR write", join_time);
+        buildcache.count("IR bytes", size);
+        ""
     } else {
-        result
+        let result = Array.concat_all(fragments);
+        buildcache.finish("IR join", join_time);
+        buildcache.count("IR bytes", result.len());
+        if CORE_RUNTIME.get() {
+            cg_core_runtime(result, cg_core_user_externs(program0), Array.map(exports, |f| f.name))
+        } else {
+            result
+        }
     }
 }
 

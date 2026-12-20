@@ -327,34 +327,108 @@ def check_unresolved_name_diagnostics(compiler):
         path = project / "main.plum"
         clean = "let main (): Unit = ()\r\n"
         path.write_bytes(clean.encode())
+        sibling = project / "sibling"
+        sibling.mkdir()
+        (sibling / "sibling.plum").write_text(
+            "pub let suggset (n: Int): Int = n\n"
+            "let adjutx (n: Int): Int = n\n"
+            "enum HiddenSignal { HiddenCase }\n"
+        )
         cases = (
             ('let demo (total: Int): Int = { let label = "😀"; total + totla }\r\n',
-             "totla", "variable", "unbound variable: totla"),
+             "totla", "variable", "unbound variable: totla", ["total"]),
             ('let repeat (n: Int): Int = n\r\n'
              'let demo (): Int = { let label = "😀"; 1 + repeet(42) }\r\n',
-             "repeet", "function", "unbound function: repeet"),
+             "repeet", "function", "unbound function: repeet", ["repeat"]),
             ('let demo (): Int = 42 |> repeet\n',
-             "repeet", "function", "unbound function: repeet"),
+             "repeet", "function", "unbound function: repeet", []),
             ('let TOTAL: Int = 42\nlet demo (): Int = TOTLA\n',
-             "TOTLA", "variable", "unbound variant/function: TOTLA"),
+             "TOTLA", "variable", "unbound variant/function: TOTLA", ["TOTAL"]),
             ('let Repeat (n: Int): Int = n\nlet demo (): Int = Repeet(42)\n',
-             "Repeet", "function", "unbound variant/function: Repeet"),
+             "Repeet", "function", "unbound variant/function: Repeet", ["Repeat"]),
+            ('let demo (totals: Int) (costals: Int): Int = cotals\n',
+             "cotals", "variable", "unbound variable: cotals", ["costals", "totals"]),
+            ('let demo (zotals: Int) (totals: Int) (notals: Int) (costals: Int): Int = cotals\n',
+             "cotals", "variable", "unbound variable: cotals", ["costals", "notals", "totals"]),
+            ('let first: Int = globla\nlet global: Int = 42\n',
+             "globla", "variable", "unbound variable: globla", []),
+            ('let demo (): Int = { let ignored = { let balance = 41; balance }; balnace }\n',
+             "balnace", "variable", "unbound variable: balnace", []),
+            ('use sibling;\nlet demo (): Int = suggest(42)\n',
+             "suggest", "function", "unbound function: suggest", []),
+            ('use sibling;\nlet adjust (n: Int): Int = n\nlet demo (): Int = adjuts(42)\n',
+             "adjuts", "function", "unbound function: adjuts", ["adjust"]),
+            ('let transform (n: Int): Int = n\n'
+             'let demo (transform: Int): Int = tranfsorm(42)\n',
+             "tranfsorm", "function", "unbound function: tranfsorm", []),
+            ('let demo (total: Int): Int = { let total = total + 1; totla }\n',
+             "totla", "variable", "unbound variable: totla", ["total"]),
+            ('let demo (apply: (Int) -> Int): Int = aapply(42)\n',
+             "aapply", "function", "unbound function: aapply", ["apply"]),
+            ('let demo (): Unit = priintln("hello")\n',
+             "priintln", "function", "unbound function: priintln", ["println"]),
+            ('enum Signal { Waiting }\nlet demo (): Signal = Waiitng\n',
+             "Waiitng", "variable", "unbound variant/function: Waiitng", ["Waiting"]),
+            ('use sibling;\nlet demo () = HiddneCase\n',
+             "HiddneCase", "variable", "unbound variant/function: HiddneCase", []),
+            ('enum Left { Collision }\nenum Right { Collision }\nlet demo () = Collisoin\n',
+             "Collisoin", "variable", "unbound variant/function: Collisoin", []),
+            ('extern "C" { fn ref(value: Int) -> Int; }\nlet demo (): Int = reff(42)\n',
+             "reff", "function", "unbound function: reff", []),
+            ('extern "C" { fn ref(value: Int) -> Int; }\nlet demo (): Int = unsafe { reff(42) }\n',
+             "reff", "function", "unbound function: reff", ["ref"]),
+            ('let follow (n: Int): Int = n\nlet demo (): Int = fololw(3, 4)\n',
+             "fololw", "function", "unbound function: fololw", []),
+            ('let hello (): Int = 42\nlet demo (): Int = helo()\n',
+             "helo", "function", "unbound function: helo", ["hello"]),
+            ('let sum_two (a: Int) (b: Int): Int = a + b\n'
+             'let demo (): (Int) -> Int = sum_tow(42)\n',
+             "sum_tow", "function", "unbound function: sum_tow", ["sum_two"]),
+            ('let Nete (n: Int): Int = n\nlet demo (): Int = Net(42)\n',
+             "Net", "function", "unbound variant/function: Net -- `Net` is a standard library "
+             "module; add `use Net;` to this file", ["Nete"]),
         )
         client = Client(compiler, scratch)
+        document = {"uri": uri(path)}
+
+        def change(source, version):
+            client.send("textDocument/didChange", {
+                "textDocument": {**document, "version": version},
+                "contentChanges": [{"text": source}],
+            })
+            client.request("textDocument/formatting")
+            notice = client.notifications[-1]["params"]
+            assert notice["uri"] == document["uri"], notice
+            return notice["diagnostics"]
+
+        def actions(diagnostic):
+            return client.request("textDocument/codeAction", {
+                "textDocument": document,
+                "range": diagnostic["range"],
+                "context": {"only": ["quickfix"], "diagnostics": [diagnostic]},
+            })
+
         try:
-            client.request("initialize")
-            client.notify("didOpen", path, clean)
-            for source, name, kind, message in cases:
-                start = source.index(name)
+            client.request("initialize", {
+                "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
+            })
+            client.send("textDocument/didOpen", {
+                "textDocument": {**document, "text": clean, "version": 0}
+            })
+            for i, (source, name, kind, message, suggestions) in enumerate(cases):
+                version = i * 2 + 1
+                start = source.rindex(name)
                 end = start + len(name)
-                client.notify("didChange", path, source)
-                client.request("textDocument/formatting")
-                notice = client.notifications[-1]["params"]
-                assert notice["uri"] == uri(path), notice
-                [editor] = notice["diagnostics"]
+                [editor] = change(source, version)
                 assert editor["code"] == "UNRESOLVED_NAME", editor
-                assert editor["message"] == message, editor
-                assert editor["data"] == {"name": name, "kind": kind}, editor
+                data = {"name": name, "kind": kind}
+                if suggestions:
+                    quoted = [f"`{candidate}`" for candidate in suggestions]
+                    alternatives = " or ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
+                    message += f". Did you mean {alternatives}?"
+                    data["suggestions"] = suggestions
+                editor_data = {key: value for key, value in editor["data"].items() if key != "fix"}
+                assert editor["message"] == message and editor_data == data, editor
                 assert editor["range"] == {
                     "start": diagnostic_position(source, start),
                     "end": diagnostic_position(source, end),
@@ -362,16 +436,35 @@ def check_unresolved_name_diagnostics(compiler):
                 assert path.read_bytes() == clean.encode()
 
                 path.write_bytes(source.encode())
-                [report] = cli_json_report(compiler, 1, native_path(path), "--diagnostics=json")["diagnostics"]
+                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
                 path.write_bytes(clean.encode())
-                for field in ("code", "data", "message"):
+                for field in ("code", "message"):
                     assert report[field] == editor[field], report
+                assert report["data"] == editor_data, report
                 location = report["location"]
                 assert (location["start"], location["end"]) == (start, end), report
 
-            client.notify("didChange", path, clean)
-            client.request("textDocument/formatting")
-            assert client.notifications[-1]["params"]["diagnostics"] == []
+                if len(suggestions) == 1:
+                    [replacement] = suggestions
+                    title = f"Replace with `{replacement}`"
+                    assert report["fix"] == {
+                        "title": title,
+                        "edits": [{"start": start, "end": end, "text": replacement}],
+                    }, report
+                    [action] = actions(editor)
+                    assert action["title"] == title and action["kind"] == "quickfix", action
+                    assert action["edit"]["documentChanges"] == [{
+                        "textDocument": {**document, "version": version},
+                        "edits": [{"range": editor["range"], "newText": replacement}],
+                    }], action
+                    assert change(source[:start] + replacement + source[end:], version + 1) == []
+                    assert actions(editor) == []
+                else:
+                    assert "fix" not in report and "fix" not in editor["data"], (report, editor)
+                    assert actions(editor) == []
+                assert path.read_bytes() == clean.encode()
+
+            assert change(clean, len(cases) * 2 + 1) == []
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)

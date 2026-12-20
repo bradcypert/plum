@@ -180,20 +180,6 @@ let note_scope (env: TyEnv) (start: Int) (end: Int): Unit =
 // and they were on that one. See issue #40.
 let fail_tc (msg: String): Unit = fail_at_err(msg)
 
-let fail_unresolved_name (name: String) (kind: String) (offset: Int): Unit =
-    fail_type_diagnostic(diagnostic.Diagnostic {
-        code: "UNRESOLVED_NAME",
-        message: if lexer.is_capitalized(name) { unbound_message(name) }
-        else { "unbound ${kind}: ${name}" },
-        location: identifier_error_location(name, offset),
-        data: JsonObject([
-            JsonEntry { key: "name", value: JsonString(name) },
-            JsonEntry { key: "kind", value: JsonString(kind) },
-        ]),
-        fix: None,
-        related: [],
-    })
-
 // --- Fresh type variables ---
 
 pub struct FreshState { pub next: Int }
@@ -2107,12 +2093,15 @@ let infer_ident
                         sig,
                         parser.synthetic_arguments([])
                     ),
-                    None => if lexer.is_capitalized(name) {
-                        infer_variant_ref(p2, state, acc, name, offset)
-                    } else {
-                        {
-                            fail_unresolved_name(name, "variable", offset);
-                            ir_unsupported(acc, state, "unbound variable ".concat(name))
+                    None => {
+                        let variant = if lexer.is_capitalized(name) { resolve_variant(p2, name) }
+                        else { None };
+                        match variant {
+                            Some(v) => infer_variant_ref_v(p2, state, acc, name, v),
+                            None => {
+                                fail_unresolved_name(p2, env, acc, name, ValueLookup, offset);
+                                ir_unsupported(acc, state, "unbound name ".concat(name))
+                            },
                         }
                     },
                 },
@@ -3427,25 +3416,21 @@ let unbound_message (tag: String): String =
 // prelude type -- and if that does not narrow it to one, the program
 // has to say which, because guessing is how the checker and the
 // backend came to disagree in the first place.
-let resolve_variant (p2: Program2) (tag: String): Option[VariantLookup] = {
+let preferred_variants (p2: Program2) (tag: String): Array[VariantLookup] = {
     let cands = variant_candidates(p2.ctx, tag);
-    if Array.is_empty(cands) { None }
-    else if cands.len() == 1 { Some(cands[0]) }
+    if cands.len() <= 1 { cands }
     else {
         let mine = variants_in_module(cands, p2.current, 0, []);
-        if mine.len() == 1 { Some(mine[0]) }
-        else if Array.is_empty(mine) {
-            {
-                fail_tc(ambiguous_tag_message(tag, cands));
-                Some(cands[0])
-            }
-        }
-        else {
-            {
-                fail_tc(ambiguous_tag_message(tag, mine));
-                Some(mine[0])
-            }
-        }
+        if Array.is_empty(mine) { cands } else { mine }
+    }
+}
+
+let resolve_variant (p2: Program2) (tag: String): Option[VariantLookup] = {
+    let cands = preferred_variants(p2, tag);
+    if Array.is_empty(cands) { None }
+    else {
+        if cands.len() > 1 { fail_tc(ambiguous_tag_message(tag, cands)) };
+        Some(cands[0])
     }
 }
 
@@ -3466,24 +3451,7 @@ let join_enum_names (cands: Array[VariantLookup]) (i: Int) (acc: String): String
         else { join_enum_names(cands, i + 1, acc.concat(", ").concat(name)) }
     }
 
-let infer_variant_ref
-    (p2: Program2)
-    (state: FreshState)
-    (acc: Subst)
-    (tag: String)
-    (offset: Int): InferResult
-=
-    match resolve_variant(p2, tag) {
-        None => {
-            fail_unresolved_name(tag, "variable", offset);
-            ir_unsupported(acc, state, "unbound variant ".concat(tag))
-        },
-        Some(v) => infer_variant_ref_v(p2, state, acc, tag, v),
-    }
-
-// The same, for a variant that has ALREADY been resolved -- `Shade.
-// Light` names its enum outright, so there is nothing left to look up
-// and nothing that could look it up differently.
+// A resolved variant used as a value or constructor function.
 let infer_variant_ref_v
     (p2: Program2)
     (state: FreshState)
@@ -4263,7 +4231,7 @@ let infer_closure_call
 = {
     match subst_apply(acc, fn_ty) {
         ITFunction(ptys, ret) =>
-            if !Array.is_empty(args.values) && args.values.len() < ptys.len() {
+            if is_partial_application(args.values.len(), ptys.len()) {
                 infer_partial_closure_call(
                     p2,
                     state,
@@ -4604,28 +4572,30 @@ let infer_named_call
                     );
                     ir_leaf(ITRef(subst_apply(r.subst, r.ty)), r.subst, r.state, TRefNew(r.texpr))
                 } else {
-                    if lexer.is_capitalized(name) {
-                        match resolve_variant(p2, name) {
-                            Some(v) => infer_variant_call_expected(
+                    let variant = if lexer.is_capitalized(name) { resolve_variant(p2, name) }
+                    else { None };
+                    match variant {
+                        Some(v) => infer_variant_call_expected(
+                            p2,
+                            state,
+                            env,
+                            acc,
+                            name,
+                            args,
+                            v,
+                            expected
+                        ),
+                        None => {
+                            fail_unresolved_name(
                                 p2,
-                                state,
                                 env,
                                 acc,
                                 name,
-                                args,
-                                v,
-                                expected
-                            ),
-                            None => {
-                                fail_unresolved_name(name, "function", offset);
-                                ir_unsupported(acc, state, "unbound variant ".concat(name))
-                            },
-                        }
-                    } else {
-                        {
-                            fail_unresolved_name(name, "function", offset);
+                                CallLookup(args.values.len()),
+                                offset
+                            );
                             ir_unsupported(acc, state, "unbound function ".concat(name))
-                        }
+                        },
                     }
                 },
             },
@@ -4831,6 +4801,12 @@ let is_explicit_unsafe_call (sig: FnSig): Bool =
     ) ||
         (sig.module == "NativeBuffer" && (sig.name == "with_mut" || sig.name == "with_text"))
 
+let uses_unit_shorthand (params: Array[ITy]) (supplied: Int): Bool =
+    supplied == 0 && params.len() == 1 && is_unit_ty(params[0])
+
+let is_partial_application (supplied: Int) (expected: Int): Bool =
+    supplied > 0 && supplied < expected
+
 let infer_fn_call
     (p2: Program2)
     (state: FreshState)
@@ -4891,7 +4867,7 @@ let infer_resolved_call
             []
         );
         ir_leaf(function_return(p2, sig), ar.subst, ar.state, TExternCall(sig.name, ar.texprs))
-    } else if Array.is_empty(args.values) && sig.params.len() == 1 && is_unit_ty(sig.params[0]) {
+    } else if uses_unit_shorthand(sig.params, args.values.len()) {
         // `f()` where `f` was declared `let f (): T`. That declaration
         // has ONE parameter -- the empty-tuple pattern -- so the call
         // needs one argument, and the real compiler synthesizes it
@@ -4917,7 +4893,7 @@ let infer_resolved_call
             receiver
         )
     } else {
-        if !Array.is_empty(args.values) && args.values.len() < sig.params.len() {
+        if is_partial_application(args.values.len(), sig.params.len()) {
             infer_partial_call_expected(p2, state, env, acc, sig, args, expected, receiver)
         } else {
             if sig.params.len() != args.values.len() {

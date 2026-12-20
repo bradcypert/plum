@@ -1,0 +1,214 @@
+use diagnostic;
+use lexer;
+
+enum NameLookup { ValueLookup, CallLookup(Int) }
+
+let fail_unresolved_name
+    (p2: Program2)
+    (env: TyEnv)
+    (acc: Subst)
+    (name: String)
+    (lookup: NameLookup)
+    (offset: Int): Unit
+= {
+    let kind = match lookup {
+        ValueLookup => "variable",
+        CallLookup(_) => "function",
+    };
+    let message = if lexer.is_capitalized(name) { unbound_message(name) }
+    else { "unbound ${kind}: ${name}" };
+    let location = identifier_error_location(name, offset);
+    let suggestions = if offset < 0 || name.len() < 3 { [] }
+    else { name_suggestions(p2, env, acc, name, lookup) };
+    let entries = [
+        JsonEntry { key: "name", value: JsonString(name) },
+        JsonEntry { key: "kind", value: JsonString(kind) },
+    ];
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "UNRESOLVED_NAME",
+        message: if Array.is_empty(suggestions) { message } else {
+            "${message}. Did you mean ${join_alternatives(suggestions, 0, "")}?"
+        },
+        location: location,
+        data: JsonObject(
+            if Array.is_empty(suggestions) { entries } else {
+                entries.push(JsonEntry {
+                    key: "suggestions",
+                    value: JsonArray(Array.map(suggestions, |s| JsonString(s)))
+                })
+            }
+        ),
+        fix: match location {
+            Some(loc) if suggestions.len() == 1 => {
+                let replacement = suggestions[0];
+                Option.map(loc.end, |end| diagnostic.Fix {
+                    title: "Replace with `${replacement}`",
+                    edits: [
+                        diagnostic.SourceEdit {
+                            start: loc.start,
+                            end: end,
+                            text: replacement
+                        }
+                    ]
+                })
+            },
+            _ => None,
+        },
+        related: [],
+    })
+}
+
+let name_suggestions
+    (p2: Program2)
+    (env: TyEnv)
+    (acc: Subst)
+    (name: String)
+    (lookup: NameLookup): Array[String]
+= {
+    let locals = Array.map(env.bindings, |b| b.name);
+    let functions = Array.map(p2.sigs, |sig| sig.name);
+    let builtins = Array.map(builtin_functions(), |entry| entry.name);
+    let tags = Array.fold(
+        p2.ctx.enums,
+        [],
+        |names, info|
+            Array.fold(info.variants, names, |tags, variant| tags.push(variant.tag))
+    );
+    let other = match lookup {
+        ValueLookup => Array.map(Array.slice(p2.globals, 0, p2.global_limit), |g| g.def.name),
+        CallLookup(_) => ["println", "ref"],
+    };
+    let names = Array.fold(
+        [locals, functions, builtins, tags, other],
+        [],
+        |all, group|
+            Array.concat(all, group)
+    );
+    let written = chars_of(name);
+    let nearby = Array.filter(
+        names,
+        |candidate|
+            candidate.len() >= 3 && candidate.len() >= name.len() - 1
+                && candidate.len() <= name.len() + 1 && !candidate.contains(".")
+                && one_name_edit(written, chars_of(candidate))
+    );
+    let matches = [];
+    let previous = "";
+    for candidate in Array.sort_string(nearby) {
+        if matches.len() < 3 && previous != candidate
+            && name_can_replace(p2, env, acc, candidate, lookup) {
+                matches = matches.push(candidate);
+            };
+        previous = candidate;
+    };
+    matches
+}
+
+// Use the bare-name lookup order from inference. A local wins even
+// when the call cannot use it with the supplied arguments.
+let name_can_replace
+    (p2: Program2)
+    (env: TyEnv)
+    (acc: Subst)
+    (name: String)
+    (lookup: NameLookup): Bool
+=
+    match tyenv_lookup(env, name) {
+        Some(binding) => match lookup {
+            ValueLookup => true,
+            CallLookup(count) => match subst_apply(acc, binding.ty) {
+                ITFunction(params, _) =>
+                    count == params.len() || is_partial_application(count, params.len()),
+                ITVar(_) => true,
+                _ => false,
+            },
+        },
+        None => {
+            let direct = match lookup {
+                ValueLookup => if Option.is_some(find_global_def(p2, name)) { Some(true) }
+                else { None },
+                CallLookup(count) => if name == "println" { Some(count == 1) } else { None },
+            };
+            match direct {
+                Some(ok) => ok,
+                None => {
+                    let declared = find_sig(p2, name);
+                    let signature = if Option.is_some(declared) { declared }
+                    else { builtin_sig(name) };
+                    match signature {
+                        Some(sig) => {
+                            let needs_unsafe = sig.is_extern || is_explicit_unsafe_call(sig);
+                            match lookup {
+                                ValueLookup => !needs_unsafe,
+                                CallLookup(count) => (!needs_unsafe || UNSAFE.get())
+                                    && (
+                                        count == sig.params.len()
+                                            || (
+                                                !sig.is_extern
+                                                    && uses_unit_shorthand(sig.params, count)
+                                            )
+                                            || (
+                                                !needs_unsafe
+                                                    && is_partial_application(
+                                                        count,
+                                                        sig.params.len()
+                                                    )
+                                            )
+                                    ),
+                            }
+                        },
+                        None => match lookup {
+                            CallLookup(count) if name == "ref" => count == 1,
+                            _ => lexer.is_capitalized(name)
+                                && visible_bare_variant(p2, name, lookup),
+                        },
+                    }
+                },
+            }
+        },
+    }
+
+let visible_bare_variant (p2: Program2) (name: String) (lookup: NameLookup): Bool = {
+    let variants = preferred_variants(p2, name);
+    if variants.len() != 1 { false }
+    else {
+        let variant = variants[0];
+        let fits = match lookup {
+            ValueLookup => true,
+            CallLookup(count) => count == variant.payload.len(),
+        };
+        match find_enum(p2.ctx, variant.enum_name) {
+            Some(info) => fits && type_is_visible(p2.current, info.module, info.is_pub),
+            None => false,
+        }
+    }
+}
+
+// One substitution, insertion, deletion, or swap of adjacent characters.
+// Skip the common prefix, then check the suffix with the edit applied.
+let one_name_edit (written: Array[String]) (candidate: Array[String]): Bool = {
+    let mismatch = name_prefix_length(written, candidate, 0);
+    if written.len() < candidate.len() {
+        name_suffix_equal(written, mismatch, candidate, mismatch + 1)
+    }
+    else if written.len() > candidate.len() {
+        name_suffix_equal(written, mismatch + 1, candidate, mismatch)
+    }
+    else if mismatch == written.len() { false }
+    else {
+        name_suffix_equal(written, mismatch + 1, candidate, mismatch + 1)
+            || (
+                mismatch + 1 < written.len() && written[mismatch] == candidate[mismatch + 1]
+                    && written[mismatch + 1] == candidate[mismatch]
+                    && name_suffix_equal(written, mismatch + 2, candidate, mismatch + 2)
+            )
+    }
+}
+
+let name_prefix_length (a: Array[String]) (b: Array[String]) (i: Int): Int =
+    if i >= a.len() || i >= b.len() || a[i] != b[i] { i }
+    else { name_prefix_length(a, b, i + 1) }
+
+let name_suffix_equal (a: Array[String]) (i: Int) (b: Array[String]) (j: Int): Bool =
+    if i >= a.len() || j >= b.len() { i == a.len() && j == b.len() }
+    else { a[i] == b[j] && name_suffix_equal(a, i + 1, b, j + 1) }
