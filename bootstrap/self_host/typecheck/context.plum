@@ -909,6 +909,9 @@ pub let resolve_ann (ctx: TyContext) (in_scope: Array[String]) (t: parser.Ty): I
 // A type is private unless declared `pub`, exactly as a function is.
 // This only ever refuses to resolve a name the looking module has no
 // business naming; it never changes which type a name means.
+let type_is_visible (viewer: String) (owner: String) (is_pub: Bool): Bool =
+    is_pub || viewer == ANY_MODULE() || viewer == owner
+
 pub let check_type_visible
     (viewer: String)
     (owner: String)
@@ -916,7 +919,7 @@ pub let check_type_visible
     (kind: String)
     (name: String): Unit
 =
-    if is_pub || viewer == ANY_MODULE() || viewer == owner { () }
+    if type_is_visible(viewer, owner, is_pub) { () }
     else {
         fail_ctx(
             kind.concat(" ").concat(name).concat(" is private to ").concat(module_label(owner))
