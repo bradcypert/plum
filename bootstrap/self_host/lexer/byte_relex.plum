@@ -1,5 +1,5 @@
-// Plain relex and spelling comparison work in byte positions. The character
-// scanner renders spellings and full tokens. The paths share classification,
+// Plain relex and spelling operations work in byte positions. The character
+// scanner renders full tokens. The paths share classification,
 // decimal conversion, escape packing, token kinds, and diagnostic rendering.
 
 let is_continuation (byte: Int): Bool = byte >= 128 && byte < 192
@@ -79,11 +79,14 @@ let byte_skip_ws_and_comments (bytes: Bytes) (size: Int) (pos: Int): Int = {
     } else { pos }
 }
 
-let byte_scan_digit_run (bytes: Bytes) (size: Int) (pos: Int): Int =
+// An ASCII run can use raw byte loads. A continuation at the stopping
+// point belongs to the preceding source unit, so leave that unit untouched.
+let byte_scan_digit_run (bytes: Bytes) (size: Int) (start: Int) (pos: Int): Int =
     if pos >= size { pos }
     else {
-        let byte = byte_lookahead(bytes, size, pos);
-        if ascii_digit(byte) || byte == 95 { byte_scan_digit_run(bytes, size, pos + 1) }
+        let byte = bytes_at_raw(bytes, pos);
+        if ascii_digit(byte) || byte == 95 { byte_scan_digit_run(bytes, size, start, pos + 1) }
+        else if pos > start && is_continuation(byte) { pos - 1 }
         else { pos }
     }
 
@@ -128,7 +131,7 @@ let byte_scan_exponent (bytes: Bytes) (size: Int) (pos: Int): Int = {
         let signed = sign == 43 || sign == 45;
         let digit_start = if signed { pos + 2 } else { pos + 1 };
         if ascii_digit(byte_lookahead(bytes, size, digit_start)) {
-            byte_scan_digit_run(bytes, size, digit_start)
+            byte_scan_digit_run(bytes, size, digit_start, digit_start)
         } else {
             pos
         }
@@ -138,7 +141,7 @@ let byte_scan_exponent (bytes: Bytes) (size: Int) (pos: Int): Int = {
 let byte_scan_number_suffix (bytes: Bytes) (size: Int) (int_end: Int): Int = {
     let has_point = byte_lookahead(bytes, size, int_end) == 46
         && ascii_digit(byte_lookahead(bytes, size, int_end + 1));
-    let mantissa_end = if has_point { byte_scan_digit_run(bytes, size, int_end + 1) } else {
+    let mantissa_end = if has_point { byte_scan_digit_run(bytes, size, int_end + 1, int_end + 1) } else {
         int_end
     };
     byte_scan_exponent(bytes, size, mantissa_end)
@@ -170,7 +173,7 @@ let byte_validate_integer_span
 }
 
 let byte_scan_number_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int = {
-    let int_end = byte_scan_digit_run(bytes, size, pos);
+    let int_end = byte_scan_digit_run(bytes, size, pos, pos);
     let end = byte_scan_number_suffix(bytes, size, int_end);
     if end == int_end { byte_validate_integer_span(ctx, bytes, size, pos, end) }
     else { read_byte_float(ctx, bytes, pos, end) };
@@ -322,82 +325,110 @@ let byte_scan_string_end (ctx: LexContext) (open: Int) (bytes: Bytes) (size: Int
     }
 }
 
-let byte_scan_ident_chars (bytes: Bytes) (size: Int) (pos: Int): Int = {
-    let byte = byte_lookahead(bytes, size, pos);
-    if ascii_ident_start(byte) || ascii_digit(byte) { byte_scan_ident_chars(bytes, size, pos + 1) }
-    else { pos }
-}
+let byte_scan_ident_chars (bytes: Bytes) (size: Int) (start: Int) (pos: Int): Int =
+    if pos >= size { pos }
+    else {
+        let byte = bytes_at_raw(bytes, pos);
+        if ascii_ident_start(byte) || ascii_digit(byte) {
+            byte_scan_ident_chars(bytes, size, start, pos + 1)
+        }
+        else if pos > start && is_continuation(byte) { pos - 1 }
+        else { pos }
+    }
 
 let byte_scan_builtin_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int = {
-    let end = byte_scan_ident_chars(bytes, size, pos + 1);
+    let end = byte_scan_ident_chars(bytes, size, pos + 1, pos + 1);
     if end == pos + 1 { fail_byte(ctx, pos, "expected a builtin name after `@`") };
     end
 }
 
-let byte_lex_operator (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Token =
-    match byte_lookahead(bytes, size, pos) {
-        40 => TokLParen,
-        41 => TokRParen,
-        123 => TokLBrace,
-        125 => TokRBrace,
-        91 => TokLBracket,
-        93 => TokRBracket,
-        44 => TokComma,
-        59 => TokSemicolon,
-        58 => TokColon,
-        46 => if byte_lookahead(bytes, size, pos + 1) == 46 { TokDotDot } else { TokDot },
-        61 => match byte_lookahead(bytes, size, pos + 1) {
-            61 => TokEqEq,
-            62 => TokFatArrow,
-            _ => TokEq,
+let byte_operator_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (c: Int): Int = {
+    let next = pos + 1;
+    let wide = match c {
+        46 => byte_lookahead(bytes, size, next) == 46,
+        61 => {
+            let lookahead = byte_lookahead(bytes, size, next);
+            lookahead == 61 || lookahead == 62
         },
-        33 => if byte_lookahead(bytes, size, pos + 1) == 61 { TokNotEq } else { TokBang },
-        60 => match byte_lookahead(bytes, size, pos + 1) {
-            61 => TokLtEq,
-            60 => TokShl,
-            _ => TokLt,
+        33 => byte_lookahead(bytes, size, next) == 61,
+        60 => {
+            let lookahead = byte_lookahead(bytes, size, next);
+            lookahead == 61 || lookahead == 60
         },
-        62 => match byte_lookahead(bytes, size, pos + 1) {
-            61 => TokGtEq,
-            62 => TokShr,
-            _ => TokGt,
+        62 => {
+            let lookahead = byte_lookahead(bytes, size, next);
+            lookahead == 61 || lookahead == 62
         },
-        43 => TokPlus,
-        45 => if byte_lookahead(bytes, size, pos + 1) == 62 { TokArrow } else { TokMinus },
-        42 => TokStar,
-        47 => TokSlash,
-        37 => TokPercent,
-        94 => TokCaret,
-        126 => TokTilde,
-        38 => if byte_lookahead(bytes, size, pos + 1) == 38 { TokAndAnd } else { TokAmp },
-        124 => match byte_lookahead(bytes, size, pos + 1) {
-            62 => TokPipeGt,
-            124 => TokOrOr,
-            _ => TokPipe,
+        45 => byte_lookahead(bytes, size, next) == 62,
+        38 => byte_lookahead(bytes, size, next) == 38,
+        124 => {
+            let lookahead = byte_lookahead(bytes, size, next);
+            lookahead == 62 || lookahead == 124
         },
-        _ => unexpected_byte(ctx, pos, byte_text(bytes, pos, byte_unit_end(bytes, size, pos))),
-    }
-
-let byte_token_start (bytes: Bytes) (size: Int) (pos: Int): TokenStart =
-    if pos >= size { EndOfInput }
-    else {
-        let c = byte_lookahead(bytes, size, pos);
-        if ascii_digit(c) { NumberStart }
-        else if c == 34 { StringStart }
-        else if c == 64 { BuiltinStart }
-        else if ascii_ident_start(c) { IdentStart }
-        else { OperatorStart }
-    }
+        40 => false,
+        41 => false,
+        123 => false,
+        125 => false,
+        91 => false,
+        93 => false,
+        44 => false,
+        59 => false,
+        58 => false,
+        43 => false,
+        42 => false,
+        47 => false,
+        37 => false,
+        94 => false,
+        126 => false,
+        _ => {
+            unexpected_byte(ctx, pos, byte_text(bytes, pos, byte_unit_end(bytes, size, pos)));
+            false
+        },
+    };
+    if wide { next + 1 } else { next }
+}
 
 let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int =
-    match byte_token_start(bytes, size, pos) {
-        EndOfInput => pos,
-        NumberStart => byte_scan_number_end(ctx, bytes, size, pos),
-        StringStart => byte_scan_string_end(ctx, pos, bytes, size, pos + 1),
-        BuiltinStart => byte_scan_builtin_end(ctx, bytes, size, pos),
-        IdentStart => byte_scan_ident_chars(bytes, size, pos),
-        OperatorStart => pos + operator_width(byte_lex_operator(ctx, bytes, size, pos)),
+    if pos >= size { pos }
+    else {
+        let c = byte_lookahead(bytes, size, pos);
+        if ascii_digit(c) { byte_scan_number_end(ctx, bytes, size, pos) }
+        else if c == 34 { byte_scan_string_end(ctx, pos, bytes, size, pos + 1) }
+        else if c == 64 { byte_scan_builtin_end(ctx, bytes, size, pos) }
+        else if ascii_ident_start(c) { byte_scan_ident_chars(bytes, size, pos + 1, pos + 1) }
+        else { byte_operator_end(ctx, bytes, size, pos, c) }
     }
+
+struct SpellingPrefix {
+    text: String,
+    last_start: Int,
+    last_end: Int
+}
+
+// Delay each append until the following token has been validated. The
+// caller appends the last spelling after the scan releases its context.
+let byte_spelling_prefix
+    (bytes: Bytes)
+    (size: Int)
+    (ctx: LexContext)
+    (start: Int)
+    (end: Int)
+    (out: String): SpellingPrefix
+= {
+    let next = byte_skip_ws_and_comments(bytes, size, end);
+    if next == size {
+        SpellingPrefix {
+            text: out,
+            last_start: start,
+            last_end: end
+        }
+    } else {
+        let next_end = byte_lex_token_end(ctx, bytes, size, next);
+        let prefix = if start < end { append_byte_range(out, bytes, start, end).concat("\n") }
+        else { out };
+        byte_spelling_prefix(bytes, size, ctx, next, next_end, prefix)
+    }
+}
 
 let compare_byte_spellings
     (bytes: Bytes)
