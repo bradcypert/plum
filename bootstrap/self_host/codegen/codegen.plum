@@ -4763,7 +4763,8 @@ let cg_fn_call_real
                     args,
                     a.vals,
                     if merge_arrays { 2 } else if permute || slice || bytes_concat || string_reverse
-                        || byte_range || name == "plum__string_pad_raw" { 1 } else { 0 },
+                        || byte_range || name == "plum__string_pad_raw"
+                        || sym == "@plum_str_append_scalar" { 1 } else { 0 },
                     ""
                 )
             } else { "" }
@@ -5029,6 +5030,9 @@ let cg_runtime_fn (module_name: String) (name: String): Option[String] =
     else if name == "os_copy_tree_raw" { Some("@plum_os_copy_tree") }
     else if name == "os_platform_raw" { Some("@plum_os_platform") }
     else if name == "parse_float_raw" { Some("@plum_parse_float_raw") }
+    else if module_name == "lexer" && name == "plum__lexer_append_scalar_raw" {
+        Some("@plum_str_append_scalar")
+    }
     else { None }
 
 let cg_concrete_list
