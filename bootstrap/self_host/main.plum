@@ -4453,15 +4453,19 @@ let c_abi_target (target: String): String = {
 
 // Apply generation policy for every entry point, including file emission and
 // test dispatchers. Instrument the complete module so helpers are covered too.
+let configure_emission (mode: buildmode.Options): Unit = {
+    codegen.set_heap_stats(mode.heap);
+    codegen.set_debug_frames(mode.trace);
+    codegen.set_debug_info(buildmode.symbols(mode));
+}
+
 let emit_program
     (program: parser.ProgramNode)
     (entry: String)
     (mode: buildmode.Options)
     (target: String): String
 = {
-    codegen.set_heap_stats(mode.heap);
-    codegen.set_debug_frames(mode.trace);
-    codegen.set_debug_info(buildmode.symbols(mode));
+    configure_emission(mode);
     let ir = codegen.cg_emit_program_entry(program, entry, || c_abi_target(target));
     if mode.address { codegen.cg_sanitize_address(ir) } else { ir }
 }
@@ -4477,8 +4481,13 @@ let emit_llvm_command (program: parser.ProgramNode) (argv: Array[String]): Unit 
         fail_cmd("freestanding IR emission does not support --trace or --memory-stats");
     };
     codegen.set_core_runtime(core);
-    let ir = emit_program(program, "main", mode, target);
-    println(if core { codegen.cg_freestanding(ir) } else { ir });
+    if core || mode.address {
+        let ir = emit_program(program, "main", mode, target);
+        println(if core { codegen.cg_freestanding(ir) } else { ir });
+    } else {
+        configure_emission(mode);
+        codegen.cg_write_program_entry(program, "main", || c_abi_target(target));
+    };
     codegen.set_core_runtime(false);
 }
 
