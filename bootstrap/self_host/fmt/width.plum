@@ -41,7 +41,6 @@ let format_width_kept (path: String) (src: String) (kept: Array[KeptRange]): Str
 // Comments, multiline literals and expanded braces are hard boundaries. Measure
 // each token/gap once; nested groups never rescan their entire contents.
 struct FlatLayout {
-    gaps: Array[String],
     columns: Array[Int],
     hard: Array[Int],
     suffix: Array[Int]
@@ -52,7 +51,6 @@ let measure_flat_layout
     (lexed: lexer.LexedSource)
     (closes: Map[Int, Int]): FlatLayout
 = {
-    let gaps: Array[String] = [];
     let columns = [0];
     let hard = [0];
     let previous = "";
@@ -60,25 +58,26 @@ let measure_flat_layout
     for i in 0..lexed.tokens.len() {
         let text = lexer.token_text_at(source.text, lexed, i);
         let gap = lexer.trivia_before_at(source.text, lexed, i);
-        let inline_gap = if !gap.contains("\n") || gap.contains("//") { gap }
-        else if text == "." || previous == "." { "" }
+        let comment = gap.contains("//");
+        let gap_width = if !gap.contains("\n") || comment { String.char_len(gap) }
+        else if text == "." || previous == "." { 0 }
         else {
             canonical_gap(
                 if text == "(" || text == "[" { "" } else { " " },
                 previous,
                 text,
                 before_previous
-            )
+            ).len()
         };
         let expanded_brace = lexed.tokens[i] == TokLBrace && match Map.get(closes, i) {
             Some(close) => line_start_of(source, lexed.starts[i])
                 != line_start_of(source, lexed.starts[close]),
             None => false
         };
-        gaps = gaps.push(inline_gap);
-        columns = columns.push(columns[i] + String.char_len(inline_gap) + String.char_len(text));
+        let token_width = lexed.ends[i] - lexed.starts[i];
+        columns = columns.push(columns[i] + gap_width + token_width);
         hard = hard.push(
-            hard[i] + if gap.contains("//") || text.contains("\n")
+            hard[i] + if comment || text.contains("\n")
                 || expanded_brace { 1 } else { 0 }
         );
         before_previous = previous;
@@ -97,15 +96,16 @@ let measure_flat_layout
         else { 0 };
     };
     FlatLayout {
-        gaps: gaps,
         columns: columns,
         hard: hard,
         suffix: suffix
     }
 }
 
-let flat_span_size (flat: FlatLayout) (start: Int) (end: Int): Int =
-    flat.columns[end] - flat.columns[start] - String.char_len(flat.gaps[start])
+// Columns count flattened text through the end of each token. Start at
+// the first token's end, then add its width to exclude its leading gap.
+let flat_span_size (flat: FlatLayout) (lexed: lexer.LexedSource) (start: Int) (end: Int): Int =
+    flat.columns[end] - flat.columns[start + 1] + lexed.ends[start] - lexed.starts[start]
 
 let flat_group (x: WidthLayout) (open: Int) (close: Int): Bool =
     !kept_token(x.kept, open) && x.flat.hard[close + 1] == x.flat.hard[open + 1]
@@ -212,7 +212,7 @@ let signature_breaks
             let start = if i > 0 && lexed.tokens[i - 1] == TokPub { i - 1 } else { i };
             let eq = header_equals(lexed, closes, i, source.text.len());
             if eq < 0 { acc }
-            else if flat_span_size(flat, start, eq + 1) - 1 > 100 {
+            else if flat_span_size(flat, lexed, start, eq + 1) - 1 > 100 {
                 let params = header_parameters(
                     lexed,
                     closes,
@@ -277,7 +277,9 @@ let header_parameters
 =
     if i >= eq { acc }
     else if lexed.tokens[i] == TokColon {
-        if last >= 0 && flat_span_size(flat, last, eq + 1) + 3 > 100 { Map.insert(acc, i, 4) } else {
+        if last >= 0 && flat_span_size(flat, lexed, last, eq + 1) + 3 > 100 {
+            Map.insert(acc, i, 4)
+        } else {
             acc
         }
     } else {
@@ -335,19 +337,27 @@ let width_token (x: WidthLayout) (i: Int): Unit = {
 let width_gap
     (x: WidthLayout)
     (i: Int)
+    (gap: String)
     (forced: Int)
     (closing: Bool)
     (shift: Int)
     (inline: Bool): Unit
 = {
-    let gap = lexer.trivia_before_at(x.source.text, x.lexed, i);
     let header = Map.get(x.headers, i);
     let col = match header {
         Some(c) => c,
         None => forced
     };
     let formatted = if col >= 0 { expanded_gap(gap, col, false, closing, x.newline) }
-    else if inline && !gap.contains("//") { x.flat.gaps[i] }
+    else if inline && !gap.contains("//") {
+        // The measured flattening of an uncommented line break is either
+        // empty or a single space. A single-line gap uses its original text.
+        if !gap.contains("\n") { gap }
+        else {
+            let token_width = x.lexed.ends[i] - x.lexed.starts[i];
+            if x.flat.columns[i + 1] - x.flat.columns[i] == token_width { "" } else { " " }
+        }
+    }
     else if shift != 0 && gap.contains("\n") {
         expanded_gap(gap, Int.max(0, trailing_indent(gap) + shift), false, closing, x.newline)
     } else { gap };
@@ -451,7 +461,7 @@ let width_range
             };
             let link = if chain { link_end(x, i + 1, end) } else { i };
             let size = if link > i {
-                flat_span_size(x.flat, i, link)
+                flat_span_size(x.flat, x.lexed, i, link)
                     + x.flat.suffix[x.lexed.tokens.len() - link]
             } else { 0 };
             let multiline_link = link > i && x.flat.hard[link] != x.flat.hard[i + 1];
@@ -463,6 +473,7 @@ let width_range
             width_gap(
                 x,
                 i,
+                gap,
                 if next_indent >= 0 { next_indent }
                 else if tok == TokElse && !if_indents.is_empty() && gap.contains("\n") {
                     if_indents[if_indents.len() - 1]
@@ -508,6 +519,7 @@ let width_range
                     width_gap(
                         x,
                         close,
+                        lexer.trivia_before_at(x.source.text, x.lexed, close),
                         if wrap { anchor } else { -1 },
                         true,
                         expression_shift,
@@ -522,7 +534,8 @@ let width_range
                     };
                     for p in i..(Int.min(close + 1, end)) {
                         if p != i {
-                            width_gap(x, p, -1, false, shift, p < compact_until);
+                            let gap = lexer.trivia_before_at(x.source.text, x.lexed, p);
+                            width_gap(x, p, gap, -1, false, shift, p < compact_until);
                         };
                         width_token(x, p);
                     };
