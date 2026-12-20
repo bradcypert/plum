@@ -222,27 +222,6 @@ let integer_magnitude_start (chars: Array[String]) (pos: Int) (end: Int): Int =
 
 let max_integer_magnitude = "18446744073709551615"
 
-// Only the digit count and the first difference from U64's maximum
-// matter. The caller has already identified a digit-and-separator run.
-let integer_magnitude_fits
-    (chars: Array[String])
-    (pos: Int)
-    (end: Int)
-    (limit: Bytes)
-    (digits: Int)
-    (order: Int): Bool
-=
-    if pos == end { digits < limit.len() || order <= 0 }
-    else {
-        let byte = ascii_char_byte(chars[pos]);
-        if byte == 95 { integer_magnitude_fits(chars, pos + 1, end, limit, digits, order) }
-        else if digits == limit.len() { false }
-        else {
-            let next_order = if order == 0 { byte - bytes_at_raw(limit, digits) } else { order };
-            integer_magnitude_fits(chars, pos + 1, end, limit, digits + 1, next_order)
-        }
-    }
-
 // Join the source range once, then remove ASCII separators from the spelling.
 let number_text (chars: Array[String]) (from: Int) (end: Int): String =
     String.replace(slice_chars(chars, from, end), "_", "")
@@ -310,17 +289,6 @@ let read_integer_literal (ctx: LexContext) (chars: Array[String]) (pos: Int) (en
     magnitude
 }
 
-let validate_integer_span (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): Unit = {
-    let max_digits = max_integer_magnitude.len();
-    if end - pos >= max_digits {
-        let first = integer_magnitude_start(chars, pos, end);
-        if end - first >= max_digits
-            && !integer_magnitude_fits(chars, first, end, max_integer_magnitude.as_bytes(), 0, 0) {
-                fail_integer_range(ctx, pos, number_text(chars, pos, end));
-            };
-    };
-}
-
 let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult = {
     let int_end = scan_digit_run(chars, pos);
     let end = scan_number_suffix(chars, int_end);
@@ -330,17 +298,6 @@ let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult = 
         let value = read_float_literal(ctx, chars, pos, end);
         LexResult { token: TokFloat(value), next_pos: end }
     }
-}
-
-let scan_number_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int = {
-    let int_end = scan_digit_run(chars, pos);
-    let end = scan_number_suffix(chars, int_end);
-    if end == int_end { validate_integer_span(ctx, chars, pos, end) }
-    else {
-        let _ = read_float_literal(ctx, chars, pos, end);
-        ()
-    };
-    end
 }
 
 // --- Strings (including `${...}` interpolation) ---
@@ -570,24 +527,6 @@ let scan_string_body
 let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
     scan_string_body(ctx, pos, chars, pos + 1, "", [], false)
 
-let scan_string_end (ctx: LexContext) (open: Int) (chars: Array[String]) (pos: Int): Int = {
-    let end = scan_literal_run(chars, pos);
-    if end >= chars.len() {
-        fail_lex(ctx, open, "unterminated string literal");
-        end
-    } else {
-        let marker = chars[end];
-        if marker == "\"" { end + 1 }
-        else if marker == "\\" {
-            let escape = scan_escape(ctx, chars, end + 1, end);
-            scan_string_end(ctx, open, chars, end + 1 + escape_width(escape))
-        } else {
-            let close = scan_interp_expr(ctx, end, chars, end + 2, 0);
-            scan_string_end(ctx, open, chars, close + 1)
-        }
-    }
-}
-
 // --- Identifiers and keywords ---
 
 let scan_ident_chars (chars: Array[String]) (pos: Int): Int =
@@ -775,18 +714,6 @@ let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
             let token = lex_operator(ctx, chars, pos);
             LexResult { token: token, next_pos: pos + operator_width(token) }
         },
-    }
-
-// Spelling and coverage checks need the boundary only. Keep the same
-// classification, operator rules, and diagnostics as full tokenization.
-let lex_token_end (ctx: LexContext) (chars: Array[String]) (pos: Int): Int =
-    match token_start(chars, pos) {
-        EndOfInput => pos,
-        NumberStart => scan_number_end(ctx, chars, pos),
-        StringStart => scan_string_end(ctx, pos, chars, pos + 1),
-        BuiltinStart => scan_builtin_end(ctx, chars, pos),
-        IdentStart => scan_ident_chars(chars, pos),
-        OperatorStart => pos + operator_width(lex_operator(ctx, chars, pos)),
     }
 
 // `let mut`/`for` (a bounded loop, NOT the original's unbounded
@@ -994,7 +921,13 @@ pub let advance_source_units (bytes: Bytes) (at: Int) (count: Int): Int = {
 let advance_units (bytes: Bytes) (size: Int) (at: Int) (count: Int): Int =
     if count == 0 { at }
     else if at >= size { -1 }
-    else { advance_units(bytes, size, unit_end(bytes, size, at + 1), count - 1) }
+    else {
+        let next = at + 1;
+        // Count a source unit at its last byte, after any continuation bytes.
+        let remaining = if next < size && is_continuation(bytes_at_raw(bytes, next)) { count }
+        else { count - 1 };
+        advance_units(bytes, size, next, remaining)
+    }
 
 struct TriviaPrefix {
     byte: Int,
@@ -1255,14 +1188,14 @@ pub struct IdentSpan { pub name: String, pub start: Int }
 // The identifier and its original offset, when the cursor is on its name.
 // Validate the whole file so later lexer errors still reach the caller.
 pub let ident_span_at (source: String) (offset: Int): Option[IdentSpan] = {
-    let fragment = prepare_fragment(source);
+    let bytes = source.as_bytes();
+    let cursor = advance_source_units(bytes, 0, offset);
     let ctx = LexContext {
         source: source,
         path: "<source>",
-        base: fragment.offset
+        base: 0
     };
-    let local = if offset < fragment.offset { -1 } else { offset - fragment.offset };
-    ident_span_at_acc(ctx, fragment.chars, local, 0, None)
+    byte_ident_span_at(ctx, bytes, bytes.len(), offset, cursor, 0, None)
 }
 
 pub let ident_at (source: String) (offset: Int): String =
@@ -1270,27 +1203,6 @@ pub let ident_at (source: String) (offset: Int): String =
         Some(ident) => ident.name,
         None => "",
     }
-
-let ident_span_at_acc
-    (ctx: LexContext)
-    (chars: Array[String])
-    (offset: Int)
-    (pos: Int)
-    (found: Option[IdentSpan]): Option[IdentSpan]
-= {
-    let start = skip_ws_and_comments(chars, pos);
-    if start == chars.len() { found }
-    else {
-        let end = lex_token_end(ctx, chars, start);
-        let span = if offset >= start && offset < end && token_start(chars, start) == IdentStart {
-            match keyword_or_ident(slice_chars(chars, start, end)) {
-                TokIdent(name) => Some(IdentSpan { name: name, start: ctx.base + start }),
-                _ => None,
-            }
-        } else { found };
-        ident_span_at_acc(ctx, chars, offset, end, span)
-    }
-}
 
 // The text of the line containing offset, without its newline.
 pub let line_text (source: String) (offset: Int): String = {
@@ -1790,6 +1702,12 @@ pub let test_ident_at_token_boundaries (): Unit = {
     assert_eq(ident_at(source, offset_of(source, 2, 3)), "");
     assert_eq(ident_at(source, offset_of(source, 2, 8)), "beta");
     assert_eq(ident_at(source, offset_of(source, 2, 12)), "");
+
+    let raw_prefix = str_of_bytes_raw(Bytes.from_array([47, 47, 32, 65, 128, 129, 13, 10]));
+    assert_eq(
+        ident_span_at(raw_prefix.concat("name other"), 8),
+        Some(IdentSpan { name: "name", start: 6 })
+    );
 }
 
 pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {

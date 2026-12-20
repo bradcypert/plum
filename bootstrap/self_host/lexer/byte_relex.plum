@@ -1,5 +1,5 @@
-// Plain relex and spelling operations work in byte positions. The character
-// scanner renders full tokens. The paths share classification,
+// Plain relex, spelling operations, and identifier lookup scan bytes.
+// The character scanner renders full tokens. The paths share classification,
 // decimal conversion, escape packing, token kinds, and diagnostic rendering.
 
 let is_continuation (byte: Int): Bool = byte >= 128 && byte < 192
@@ -398,6 +398,34 @@ let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): 
         else if ascii_ident_start(c) { byte_scan_ident_chars(bytes, size, pos + 1, pos + 1) }
         else { byte_operator_end(ctx, bytes, size, pos, c) }
     }
+
+let byte_ident_span_at
+    (ctx: LexContext)
+    (bytes: Bytes)
+    (size: Int)
+    (offset: Int)
+    (cursor: Int)
+    (pos: Int)
+    (found: Option[IdentSpan]): Option[IdentSpan]
+= {
+    let start = byte_skip_ws_and_comments(bytes, size, pos);
+    if start == size { found }
+    else {
+        let end = byte_lex_token_end(ctx, bytes, size, start);
+        let span = if cursor >= start && cursor < end
+            && ascii_ident_start(byte_lookahead(bytes, size, start)) {
+                match keyword_or_ident(byte_text(bytes, start, end)) {
+                    // Identifier units are ASCII, so this byte distance is
+                    // also the difference between the two source offsets.
+                    TokIdent(name) => Some(
+                        IdentSpan { name: name, start: offset - (cursor - start) }
+                    ),
+                    _ => None,
+                }
+            } else { found };
+        byte_ident_span_at(ctx, bytes, size, offset, cursor, end, span)
+    }
+}
 
 struct SpellingPrefix {
     text: String,
