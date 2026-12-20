@@ -489,7 +489,17 @@ let scan_literal_run (chars: Array[String]) (pos: Int): Int =
         else { scan_literal_run(chars, pos + 1) }
     }
 
-// Join each uninterrupted run once when retaining the token.
+// Older seeds use the ordinary join. The current compiler copies the run
+// into the consuming String append without first building a separate String.
+let plum__lexer_append_run_raw
+    (out: String) (chars: Array[String]) (from: Int) (to: Int): String
+= out.concat(slice_chars(chars, from, to))
+
+let append_literal_run (out: String) (chars: Array[String]) (from: Int) (to: Int): String =
+    if from == to { out }
+    else if out.len() == 0 { slice_chars(chars, from, to) }
+    else { plum__lexer_append_run_raw(out, chars, from, to) }
+
 let scan_string_body
     (ctx: LexContext)
     (open: Int)
@@ -504,7 +514,7 @@ let scan_string_body
         fail_lex(ctx, open, "unterminated string literal");
         finish_string(pieces, acc, has_interp, end)
     } else {
-        let literal = acc.concat(slice_chars(chars, pos, end));
+        let literal = append_literal_run(acc, chars, pos, end);
         let marker = chars[end];
         if marker == "\"" { finish_string(pieces, literal, has_interp, end + 1) }
         else if marker == "\\" {
@@ -1801,6 +1811,20 @@ pub let test_lexer_scalar_append_preserves_shared_prefix (): Unit = {
     let result = plum__lexer_append_scalar_raw(prefix, 128038);
     assert_eq(result, prefix.concat("🐦"));
     assert_eq(prefix, String.repeat("prefix", 24));
+}
+
+pub let test_lexer_append_run_preserves_shared_storage (): Unit = {
+    let prefix = String.repeat("prefix", 24);
+    let raw = str_of_bytes_raw(Bytes.from_array([0, 65, 128, 129]));
+    let chars = source_chars("x".concat(raw).concat("🐦z"));
+    let result = append_literal_run(prefix, chars, 1, chars.len() - 1);
+    assert_eq(result, prefix.concat(raw).concat("🐦"));
+    assert_eq(prefix, String.repeat("prefix", 24));
+    assert_eq(Array.concat_all(chars), "x".concat(raw).concat("🐦z"));
+    match tokenize("\"\\nplain\\t中🐦\\rx\"")[0] {
+        TokStr(value) => assert_eq(value, "\nplain\t中🐦\rx"),
+        _ => assert(false),
+    }
 }
 
 pub let test_large_leading_trivia_preserves_spans (): Unit = {
