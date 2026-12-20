@@ -342,13 +342,14 @@ let escape_error (ctx: LexContext) (slash: Int) (msg: String): Int = {
     1
 }
 
-// scan_escape validates the scalar. This encoding always yields valid UTF-8.
-let scalar_string (n: Int): String = {
+// The runtime appends validated scalars directly. Keep the Plum definition
+// so seeds built before that lowering can still compile the lexer.
+let plum__lexer_append_scalar_raw (out: String) (n: Int): String = {
     let bs = if n <= 127 { [n] }
     else if n <= 2047 { [192 + n / 64, 128 + n % 64] }
     else if n <= 65535 { [224 + n / 4096, 128 + (n / 64) % 64, 128 + n % 64] }
     else { [240 + n / 262144, 128 + (n / 4096) % 64, 128 + (n / 64) % 64, 128 + n % 64] };
-    str_of_bytes_raw(Bytes.from_array(bs))
+    out.concat(str_of_bytes_raw(Bytes.from_array(bs)))
 }
 
 let scan_hex (chars: Array[String]) (pos: Int) (end: Int) (value: Int): Int =
@@ -408,19 +409,21 @@ let scan_escape (ctx: LexContext) (chars: Array[String]) (pos: Int) (slash: Int)
         }
     }
 
-let escape_text (escape: Int): String = {
+let append_escape (out: String) (escape: Int): String = {
     let code = escape / escape_width_base;
-    if escape_width(escape) > 1 { scalar_string(code) }
+    if escape_width(escape) > 1 { plum__lexer_append_scalar_raw(out, code) }
     else {
-        match code {
-            10 => "\n",
-            9 => "\t",
-            13 => "\r",
-            92 => "\\",
-            34 => "\"",
-            36 => "$",
-            _ => "",
-        }
+        out.concat(
+            match code {
+                10 => "\n",
+                9 => "\t",
+                13 => "\r",
+                92 => "\\",
+                34 => "\"",
+                36 => "$",
+                _ => "",
+            }
+        )
     }
 }
 
@@ -511,7 +514,7 @@ let scan_string_body
                 open,
                 chars,
                 end + 1 + escape_width(escape),
-                literal.concat(escape_text(escape)),
+                append_escape(literal, escape),
                 pieces,
                 has_interp
             )
@@ -1791,6 +1794,13 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
         ),
         _ => assert(false),
     }
+}
+
+pub let test_lexer_scalar_append_preserves_shared_prefix (): Unit = {
+    let prefix = String.repeat("prefix", 24);
+    let result = plum__lexer_append_scalar_raw(prefix, 128038);
+    assert_eq(result, prefix.concat("🐦"));
+    assert_eq(prefix, String.repeat("prefix", 24));
 }
 
 pub let test_large_leading_trivia_preserves_spans (): Unit = {
