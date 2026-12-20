@@ -17,15 +17,62 @@ let fail_unresolved_name
     };
     let message = if lexer.is_capitalized(name) { unbound_message(name) }
     else { "unbound ${kind}: ${name}" };
-    let location = identifier_error_location(name, offset);
     let suggestions = if offset < 0 || name.len() < 3 { [] }
     else { name_suggestions(p2, env, acc, name, lookup) };
-    let entries = [
-        JsonEntry { key: "name", value: JsonString(name) },
-        JsonEntry { key: "kind", value: JsonString(kind) },
-    ];
+    fail_suggested_identifier(
+        "UNRESOLVED_NAME",
+        message,
+        name,
+        offset,
+        [
+            JsonEntry { key: "name", value: JsonString(name) },
+            JsonEntry { key: "kind", value: JsonString(kind) },
+        ],
+        suggestions
+    )
+}
+
+let fail_unknown_field
+    (viewer: String)
+    (info: StructInfo)
+    (receiver_type: ITy)
+    (name: String)
+    (offset: Int): Unit
+= {
+    let suggestions = if offset < 0 || name.len() < 3 { [] }
+    else {
+        let accessible = Array.filter(
+            info.fields,
+            |field| type_is_visible(viewer, info.module, field.is_pub)
+        );
+        identifier_suggestions(name, Array.map(accessible, |field| field.name), |_field| true)
+    };
+    let message = "struct ${info.name} has no field named ${name}";
+    let receiver = diagnostic_type_name(render_ty(receiver_type));
+    fail_suggested_identifier(
+        "UNKNOWN_FIELD",
+        message,
+        name,
+        offset,
+        [
+            JsonEntry { key: "field", value: JsonString(name) },
+            JsonEntry { key: "receiverType", value: JsonString(receiver) },
+        ],
+        suggestions
+    )
+}
+
+let fail_suggested_identifier
+    (code: String)
+    (message: String)
+    (name: String)
+    (offset: Int)
+    (entries: Array[JsonEntry])
+    (suggestions: Array[String]): Unit
+= {
+    let location = identifier_error_location(name, offset);
     fail_type_diagnostic(diagnostic.Diagnostic {
-        code: "UNRESOLVED_NAME",
+        code: code,
         message: if Array.is_empty(suggestions) { message } else {
             "${message}. Did you mean ${join_alternatives(suggestions, 0, "")}?"
         },
@@ -84,6 +131,18 @@ let name_suggestions
         |all, group|
             Array.concat(all, group)
     );
+    identifier_suggestions(
+        name,
+        names,
+        |candidate| name_can_replace(p2, env, acc, candidate, lookup)
+    )
+}
+
+let identifier_suggestions
+    (name: String)
+    (names: Array[String])
+    (can_replace: (String) -> Bool): Array[String]
+= {
     let written = chars_of(name);
     let nearby = Array.filter(
         names,
@@ -95,10 +154,9 @@ let name_suggestions
     let matches = [];
     let previous = "";
     for candidate in Array.sort_string(nearby) {
-        if matches.len() < 3 && previous != candidate
-            && name_can_replace(p2, env, acc, candidate, lookup) {
-                matches = matches.push(candidate);
-            };
+        if matches.len() < 3 && previous != candidate && can_replace(candidate) {
+            matches = matches.push(candidate);
+        };
         previous = candidate;
     };
     matches

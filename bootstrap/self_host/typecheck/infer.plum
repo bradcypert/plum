@@ -1835,7 +1835,7 @@ let infer_expr_inner
             parser.desugar_pipe(lhs, rhs, receiver)
         ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
-        EField(base, name, _) => infer_field(p2, state, env, acc, base, name),
+        EField(base, name, offset) => infer_field(p2, state, env, acc, base, name, offset),
         ECall(callee, args, receiver, close) => infer_call(
             p2,
             state,
@@ -3045,7 +3045,8 @@ let infer_field
     (env: TyEnv)
     (acc: Subst)
     (base: parser.PExpr)
-    (name: String): InferResult
+    (name: String)
+    (offset: Int): InferResult
 = {
     // `String.len` as a VALUE -- a qualified function name, not a field
     // read. Checked BEFORE the base is inferred, because inferring
@@ -3078,7 +3079,7 @@ let infer_field
             },
             None => match qualified_variant(p2, env, base, name) {
                 Some(v) => infer_variant_ref_v(p2, state, acc, name, v),
-                None => infer_field_read(p2, state, env, acc, base, name),
+                None => infer_field_read(p2, state, env, acc, base, name, offset),
             },
         },
     }
@@ -3213,7 +3214,8 @@ let infer_field_read
     (env: TyEnv)
     (acc: Subst)
     (base: parser.PExpr)
-    (name: String): InferResult
+    (name: String)
+    (offset: Int): InferResult
 = {
     let r = infer_expr(p2, state, env, acc, base);
     let base_ty = subst_apply(r.subst, r.ty);
@@ -3226,7 +3228,7 @@ let infer_field_read
             Some(info) => match infer_struct_field(p2, r, info, args, name) {
                 Some(field) => field,
                 None => {
-                    fail_tc("struct ${struct_name} has no field named ${name}");
+                    fail_unknown_field(p2.current, info, base_ty, name, offset);
                     ir_unsupported(r.subst, r.state, "bad field access")
                 },
             },
