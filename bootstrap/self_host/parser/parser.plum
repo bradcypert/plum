@@ -213,7 +213,11 @@ pub struct SelectArmNode {
     pub scope: ExprSpan
 }
 
-pub struct FieldPatternNode { pub name: String, pub pattern: PPattern }
+pub struct FieldPatternNode {
+    pub name: String,
+    pub pattern: PPattern,
+    pub offset: Int
+}
 
 pub enum PPattern {
     PInt(String, Int),
@@ -1794,18 +1798,24 @@ struct FieldPatResult { value: FieldPatternNode, next_pos: Int }
 
 let parse_field_pattern (tokens: Array[lexer.Token]) (pos: Int): FieldPatResult = {
     let name_tok = expect_ident(tokens, pos);
+    let offset = offset_at(pos);
     let colon_b = bump_if(tokens, name_tok.next_pos, TokColon);
     if colon_b.matched {
         let pat_r = parse_pattern(tokens, colon_b.next_pos);
         FieldPatResult {
-            value: FieldPatternNode { name: name_tok.name, pattern: pat_r.value },
+            value: FieldPatternNode {
+                name: name_tok.name,
+                pattern: pat_r.value,
+                offset: offset
+            },
             next_pos: pat_r.next_pos
         }
     } else {
         FieldPatResult {
             value: FieldPatternNode {
                 name: name_tok.name,
-                pattern: PIdent(name_tok.name, offset_at(pos))
+                pattern: PIdent(name_tok.name, offset),
+                offset: offset
             },
             next_pos: colon_b.next_pos
         }

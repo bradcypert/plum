@@ -389,28 +389,75 @@ def check_identifier_diagnostics(compiler):
              "Net", "function", "unbound variant/function: Net -- `Net` is a standard library "
              "module; add `use Net;` to this file", ["Nete"]),
         )
-        unknown_fields = (
+        field_reads = (
             ('struct User { name: String }\r\nstruct Other { naze: String }\r\n'
              'let demo (user: User): String = { let label = "😀 nane"; user.nane }\r\n',
-             "nane", "User", "User", ["name"]),
+             "nane", "User", ["name"]),
             ('struct User { naze: String, name: String }\n'
              'let demo (user: User): String = user.nane\n',
-             "nane", "User", "User", ["name", "naze"]),
+             "nane", "User", ["name", "naze"]),
             ('use sibling as cards;\nlet demo (card: cards.Card): String = card.nane\n',
-             "nane", "sibling.Card", "sibling.Card", ["name"]),
+             "nane", "sibling.Card", ["name"]),
             ('use sibling;\nlet demo (card: sibling.Card): String = card.sercet\n',
-             "sercet", "sibling.Card", "sibling.Card", []),
+             "sercet", "sibling.Card", []),
             ('struct Box[T] { value: T }\nstruct Outer { box: Box[Int] }\n'
              'let demo (outer: Outer): Int = outer.box.vaule\n',
-             "vaule", "Box[Int]", "Box", ["value"]),
+             "vaule", "Box[Int]", ["value"]),
         )
+        user = "struct User { name: String }\n"
+        field_labels = (
+            (user.replace("\n", "\r\n") +
+             'let demo (): User = { let label = "😀"; User { nmae: "Ada" } }\r\n',
+             'nmae: "Ada"', "nmae", "User", ["name"], ""),
+            (user + 'let demo (nmae: String): User = User { nmae }\n',
+             "nmae }", "nmae", "User", ["name"], ": nmae"),
+            (user + 'let demo (nmae: String): User = User { nmae: nmae }\n',
+             "nmae: nmae", "nmae", "User", ["name"], ""),
+            (user + 'let demo (base: User) (nmae: String): User = User { nmae, ..base }\n',
+             "nmae, ..base", "nmae", "User", ["name"], ": nmae"),
+            ('struct Box[T] { value: T }\n'
+             'let demo (base: Box[U8]): Box[U8] = { let box: Box[U8] = Box { vaule: 1, ..base }; box }\n',
+             "vaule: 1", "vaule", "Box[U8]", ["value"], ""),
+            ('struct Box[T] { value: T }\n'
+             'let demo (base: Box[Int]): Unit = { let box = Box { vaule: 1, ..base }; () }\n',
+             "vaule: 1", "vaule", "Box[T]", ["value"], ""),
+            (user + 'let demo (base: User): User = User { nmae: "Ada", name: "Al", ..base }\n',
+             'nmae: "Ada"', "nmae", "User", [], ""),
+            (user + 'let demo (value: User): String = match value { User { nmae: x } => x, }\n',
+             "nmae: x", "nmae", "User", ["name"], ""),
+            (user + 'let demo (value: User): String = match value { User { nmae } => nmae, }\n',
+             "nmae }", "nmae", "User", ["name"], ": nmae"),
+            ('struct Src { Nmae: String }\nstruct User { Name: String }\n'
+             'let demo (source: Src): User = match source { Src { Nmae } => User { Nmae }, }\n',
+             "Nmae },", "Nmae", "User", ["Name"], ": Nmae"),
+            ('struct User { Name: String }\n'
+             'let demo (value: User): String = match value { User { Nmae } => Nmae, }\n',
+             "Nmae }", "Nmae", "User", ["Name"], None),
+            (user + 'let demo (value: User): String = match value { User { name: x, nmae } => x, }\n',
+             "nmae }", "nmae", "User", [], ""),
+            ("use sibling;\n"
+             "let demo (card: sibling.Card): String = match card { sibling.Card { sercet, .. } => sercet, }\n",
+             "sercet, ..", "sercet", "sibling.Card", [], ""),
+            ('struct User { naze: String, name: String }\n'
+             'let demo (value: User): String = match value { User { nane, .. } => nane, }\n',
+             "nane, ..", "nane", "User", ["name", "naze"], ""),
+        )
+
+        def field_case(source, start, name, receiver, suggestions, suffix=""):
+            struct = receiver.split("[", 1)[0]
+            return (source, start, name, "UNKNOWN_FIELD", f"struct {struct} has no field named {name}",
+                    {"field": name, "receiverType": receiver}, suggestions, suffix)
+
         cases = [
-            (source, "UNRESOLVED_NAME", name, message, {"name": name, "kind": kind}, suggestions)
+            (source, source.rindex(name), name, "UNRESOLVED_NAME",
+             message, {"name": name, "kind": kind}, suggestions, "")
             for source, name, kind, message, suggestions in unresolved_names
         ] + [
-            (source, "UNKNOWN_FIELD", name, f"struct {struct} has no field named {name}",
-             {"field": name, "receiverType": receiver}, suggestions)
-            for source, name, receiver, struct, suggestions in unknown_fields
+            field_case(source, source.rindex(name), name, receiver, suggestions)
+            for source, name, receiver, suggestions in field_reads
+        ] + [
+            field_case(source, source.index(marker), name, receiver, suggestions, suffix)
+            for source, marker, name, receiver, suggestions, suffix in field_labels
         ]
         client = Client(compiler, scratch)
         document = {"uri": uri(path)}
@@ -439,9 +486,8 @@ def check_identifier_diagnostics(compiler):
             client.send("textDocument/didOpen", {
                 "textDocument": {**document, "text": clean, "version": 0}
             })
-            for i, (source, code, name, message, data, suggestions) in enumerate(cases):
+            for i, (source, start, name, code, message, data, suggestions, suffix) in enumerate(cases):
                 version = i * 2 + 1
-                start = source.rindex(name)
                 end = start + len(name)
                 [editor] = change(source, version)
                 assert editor["code"] == code, editor
@@ -477,8 +523,8 @@ def check_identifier_diagnostics(compiler):
                 location = report["location"]
                 assert (location["start"], location["end"]) == (start, end), report
 
-                if len(suggestions) == 1:
-                    [replacement] = suggestions
+                if len(suggestions) == 1 and suffix is not None:
+                    replacement = suggestions[0] + suffix
                     title = f"Replace with `{replacement}`"
                     assert report["fix"] == {
                         "title": title,
