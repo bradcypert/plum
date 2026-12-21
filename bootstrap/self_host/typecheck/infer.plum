@@ -3237,7 +3237,7 @@ let infer_field_read
                             offset: offset,
                             edit: RenameField
                         },
-                        []
+                        |_candidate| true
                     );
                     ir_unsupported(r.subst, r.state, "bad field access")
                 },
@@ -6418,11 +6418,12 @@ let expand_nested_updates
     (p2: Program2)
     (info: StructInfo)
     (fields: Array[parser.FieldInitNode])
-    (spread: Option[parser.PExpr]): Array[parser.FieldInitNode]
+    (spread: Option[parser.PExpr])
+    (expected: Option[ITy]): Array[parser.FieldInitNode]
 =
     match spread {
         None => fields,
-        Some(base) => expand_nested_acc(p2, info, fields, base, 0, []),
+        Some(base) => expand_nested_acc(p2, info, fields, base, expected, 0, []),
     }
 
 let expand_nested_acc
@@ -6430,21 +6431,24 @@ let expand_nested_acc
     (info: StructInfo)
     (fields: Array[parser.FieldInitNode])
     (base: parser.PExpr)
+    (expected: Option[ITy])
     (i: Int)
     (acc: Array[parser.FieldInitNode]): Array[parser.FieldInitNode]
 =
     if i >= fields.len() { acc }
     else if Array.is_empty(fields[i].extra_path) {
-        expand_nested_acc(p2, info, fields, base, i + 1, acc.push(fields[i]))
+        expand_nested_acc(p2, info, fields, base, expected, i + 1, acc.push(fields[i]))
     }
     else {
-        let outer = fields[i].name;
+        let field = fields[i];
+        if field.offset >= 0 { check_dotted_update(p2, info, field, fields, expected) };
+        let outer = field.name;
         check_field_visible(p2.ctx, p2.current, info.name, outer);
         let inner_name = match find_field_template(info.fields, outer) {
             Some(ITStruct(sn, _)) => sn,
             _ => {
                 fail_tc(
-                    "'${outer}." .concat(fields[i].extra_path[0]).concat("' needs '").concat(outer)
+                    "'${outer}." .concat(field.extra_path[0].name).concat("' needs '").concat(outer)
                         .concat("' to be a struct")
                 );
                 ""
@@ -6453,15 +6457,15 @@ let expand_nested_acc
         // The inner literal updates ONE field of `base.outer`, spreading
         // the rest -- and recurses, so `a.b.c: v` nests twice.
         let inner_field = parser.FieldInitNode {
-            // The parsed offset locates the outer name only.
+            // The original path was checked before expansion.
             offset: -1,
-            name: fields[i].extra_path[0],
-            extra_path: Array.slice(fields[i].extra_path, 1, fields[i].extra_path.len()),
-            value: fields[i].value,
+            name: field.extra_path[0].name,
+            extra_path: Array.slice(field.extra_path, 1, field.extra_path.len()),
+            value: field.value,
         };
         let inner = EStructLit([inner_name], [inner_field], Some(EField(base, outer, 0 - 1)));
-        expand_nested_acc(p2, info, fields, base, i + 1, acc.push(parser.FieldInitNode {
-            offset: fields[i].offset,
+        expand_nested_acc(p2, info, fields, base, expected, i + 1, acc.push(parser.FieldInitNode {
+            offset: field.offset,
             name: outer,
             extra_path: [],
             value: inner
@@ -6512,7 +6516,7 @@ let infer_struct_lit_expected
     } else { () };
     match best_struct(p2.ctx, p2.current, name) {
         Some(info) => {
-            let fields = expand_nested_updates(p2, info, fields0, spread);
+            let fields = expand_nested_updates(p2, info, fields0, spread, expected);
             let fr = fresh_list(state, info.generics.len());
             let seeded = seed_expected_result(acc, ITStruct(info.name, fr.tys), expected);
             let r = infer_struct_fields(p2, fr.state, env, seeded, info, fr.tys, fields, 0, []);
@@ -6617,7 +6621,7 @@ let infer_struct_fields
                             offset: field.offset,
                             edit: edit
                         },
-                        Array.map(fields, |other| other.name)
+                        |candidate| !Array.any(fields, |other| other.name == candidate)
                     );
                 };
                 ITUnit
@@ -7809,7 +7813,7 @@ let bind_struct_field_pats
                         offset: field.offset,
                         edit: edit
                     },
-                    Array.map(field_pats, |other| other.name)
+                    |candidate| !Array.any(field_pats, |other| other.name == candidate)
                 );
                 ITUnit
             },

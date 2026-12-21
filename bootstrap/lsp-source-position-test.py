@@ -334,6 +334,7 @@ def check_identifier_diagnostics(compiler):
             "let adjutx (n: Int): Int = n\n"
             "enum HiddenSignal { HiddenCase }\n"
             "pub struct Card { pub name: String, naze: String, secret: String }\n"
+            "pub struct Folder { pub card: Card }\n"
         )
         unresolved_names = (
             ('let demo (total: Int): Int = { let label = "😀"; total + totla }\r\n',
@@ -448,6 +449,39 @@ def check_identifier_diagnostics(compiler):
             return (source, start, name, "UNKNOWN_FIELD", f"struct {struct} has no field named {name}",
                     {"field": name, "receiverType": receiver}, suggestions, suffix)
 
+        def dotted_update(fields, declarations="struct User { profile: Profile, active: Bool }\r\n"):
+            return ('struct Address { name: String, city: String }\r\n'
+                    'struct Profile { address: Address }\r\n' + declarations +
+                    'let demo (base: User): User = { let emoji = "😀"; '
+                    f'User {{ {fields}, ..base }} }}\r\n')
+
+        dotted_paths = (
+            (dotted_update('porfile.address.name: "Ada"'), "porfile", "User", ["profile"]),
+            (dotted_update('profile.adderss.name: "Ada"'), "adderss", "Profile", ["address"]),
+            (dotted_update('profile.address.nmae: "Ada", active: true'), "nmae", "Address", ["name"]),
+            (dotted_update('profilx.address.name: "Ada"',
+                           'struct User { profila: Int, profile: Profile }\r\n'),
+             "profilx", "User", ["profile"]),
+            (dotted_update('profilx.address.name: "Ada"',
+                           'struct User { profila: Profile, profile: Profile }\r\n'),
+             "profilx", "User", ["profila", "profile"]),
+            (dotted_update('porfile.address.missing: "Ada"'), "porfile", "User", []),
+            (dotted_update('porfile.address.name: "Ada", profile: base.profile'), "porfile", "User", []),
+            (dotted_update('profile.address.nmae: "Ada", profile.address.name: "Al"'), "nmae", "Address", []),
+            (dotted_update('profile.address.nmae: "Ada", profile.address.city: "Paris"'), "nmae", "Address", []),
+            ('use sibling as records;\nlet demo (base: records.Folder): records.Folder = '
+             'records.Folder { crad.secret: "x", ..base }\n', "crad", "sibling.Folder", []),
+            ('use sibling;\nlet demo (base: sibling.Folder): sibling.Folder = '
+             'sibling.Folder { card.sercet: "x", ..base }\n', "sercet", "sibling.Card", []),
+            ('struct Box[T] { value: T }\nstruct User { box: Box[Int] }\n'
+             'let demo (base: User): User = User { box.vaule: 1, ..base }\n',
+             "vaule", "Box[Int]", ["value"]),
+            ('struct Box[T] { value: T }\nstruct User[T] { box: Box[T] }\n'
+             'let demo (base: User[U8]): User[U8] = '
+             '{ let updated: User[U8] = User { box.vaule: 1, ..base }; updated }\n',
+             "vaule", "Box[U8]", ["value"]),
+        )
+
         cases = [
             (source, source.rindex(name), name, "UNRESOLVED_NAME",
              message, {"name": name, "kind": kind}, suggestions, "")
@@ -458,6 +492,9 @@ def check_identifier_diagnostics(compiler):
         ] + [
             field_case(source, source.index(marker), name, receiver, suggestions, suffix)
             for source, marker, name, receiver, suggestions, suffix in field_labels
+        ] + [
+            field_case(source, source.rindex(name), name, receiver, suggestions)
+            for source, name, receiver, suggestions in dotted_paths
         ]
         client = Client(compiler, scratch)
         document = {"uri": uri(path)}
@@ -552,6 +589,21 @@ def check_identifier_diagnostics(compiler):
             if client.proc.poll() is None:
                 client.proc.kill()
                 client.proc.wait()
+
+        # Nested lowering would resolve the root Profile as sibling.Profile
+        # below. The similar outer field would leave the update invalid.
+        path.write_text("use sibling;\npub struct Profile { pub name: String }\n"
+                        "pub struct User { pub profile: Profile }\n")
+        for update, name, owner in (("porfile.name", "porfile", "User"), ("profile.nmae", "nmae", "Profile")):
+            shadowed = ("struct Profile { pub name: String }\n"
+                        f'let demo (base: User): User = User {{ {update}: "Ada", ..base }}\n')
+            (sibling / "sibling.plum").write_bytes(shadowed.encode())
+            [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+            assert report["code"] == "UNKNOWN_FIELD", report
+            start = shadowed.index(name)
+            assert (report["location"]["start"], report["location"]["end"]) == (start, start + len(name)), report
+            assert report["data"] == {"field": name, "receiverType": owner}, report
+            assert "fix" not in report, report
 
 
 def check_call_arity_diagnostics(compiler):
