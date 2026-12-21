@@ -45,11 +45,14 @@ count when the method is checked against a signature that includes it.
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
 `function` for a bare call. When Plum finds close names in scope, it includes
 up to three in `data.suggestions`.
-`UNKNOWN_FIELD` identifies a missing field in a struct field read. It
-includes the spelling in `data.field` and the receiver's resolved type
-in `data.receiverType`. Suggestions use the same one-edit match for names
-of at least three characters and list only fields accessible from the
-current module. A single match can be applied as a quick fix.
+`UNKNOWN_FIELD` identifies an unknown name in a struct field read,
+literal, update, or pattern. It includes the spelling in `data.field`
+and the struct type known at the error in `data.receiverType`.
+Suggestions use the same one-edit match for names of at least three characters.
+Candidates must be accessible from the current module and unused in
+the same literal, update, or pattern. A single match can be applied
+as a quick fix when the edit can preserve any shorthand variable or
+binding, for example by expanding `{ nmae }` to `{ name: nmae }`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,

@@ -3228,7 +3228,17 @@ let infer_field_read
             Some(info) => match infer_struct_field(p2, r, info, args, name) {
                 Some(field) => field,
                 None => {
-                    fail_unknown_field(p2.current, info, base_ty, name, offset);
+                    fail_unknown_field(
+                        p2.current,
+                        info,
+                        base_ty,
+                        FieldNameSite {
+                            name: name,
+                            offset: offset,
+                            edit: RenameField
+                        },
+                        []
+                    );
                     ir_unsupported(r.subst, r.state, "bad field access")
                 },
             },
@@ -6443,7 +6453,8 @@ let expand_nested_acc
         // The inner literal updates ONE field of `base.outer`, spreading
         // the rest -- and recurses, so `a.b.c: v` nests twice.
         let inner_field = parser.FieldInitNode {
-            offset: fields[i].offset,
+            // The parsed offset locates the outer name only.
+            offset: -1,
             name: fields[i].extra_path[0],
             extra_path: Array.slice(fields[i].extra_path, 1, fields[i].extra_path.len()),
             value: fields[i].value,
@@ -6586,31 +6597,50 @@ let infer_struct_fields
         }
     }
     else {
+        let field = fields[i];
+        let template = find_field_template(info.fields, field.name);
+        let field_ty = match template {
+            Some(t) => instantiate_template(info.generics, gen_args, t),
+            None => {
+                if field.offset >= 0 && Array.is_empty(field.extra_path) {
+                    let edit = match field.value {
+                        EIdent(name, offset) if name == field.name && offset == field.offset =>
+                            ExpandShorthand,
+                        _ => RenameField,
+                    };
+                    fail_unknown_field(
+                        p2.current,
+                        info,
+                        diagnostic_struct_type(info, gen_args, acc),
+                        FieldNameSite {
+                            name: field.name,
+                            offset: field.offset,
+                            edit: edit
+                        },
+                        Array.map(fields, |other| other.name)
+                    );
+                };
+                ITUnit
+            },
+        };
         // A field's DECLARED type seeds a closure literal's parameters,
         // the same way a call argument's does — which is what makes
         // `Ops { add: |a, b| a + b }` infer.
-        let field_ty0 = match find_field_template(info.fields, fields[i].name) {
-            Some(t) => instantiate_template(info.generics, gen_args, t),
-            None => ITUnit,
-        };
-        let r = match subst_apply(acc, field_ty0) {
+        let r = match subst_apply(acc, field_ty) {
             ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
-                infer_expected(p2, state, env, acc, fields[i].value, ITFunction(ptys, ret))
-            } else { infer_closure_seeded(p2, state, env, acc, fields[i].value, ptys) },
-            want => infer_expected(p2, state, env, acc, fields[i].value, want),
+                infer_expected(p2, state, env, acc, field.value, ITFunction(ptys, ret))
+            } else { infer_closure_seeded(p2, state, env, acc, field.value, ptys) },
+            want => infer_expected(p2, state, env, acc, field.value, want),
         };
-        check_field_visible(p2.ctx, p2.current, info.name, fields[i].name);
-        let field_ty = match find_field_template(info.fields, fields[i].name) {
-            Some(t) => instantiate_template(info.generics, gen_args, t),
-            None => {
-                fail_tc("struct ${info.name} has no field named ${fields[i].name}");
-                ITUnit
-            },
+        check_field_visible(p2.ctx, p2.current, info.name, field.name);
+        if Option.is_none(template) {
+            // Dotted updates can have synthetic labels without a source span.
+            fail_tc("struct ${info.name} has no field named ${field.name}");
         };
         let s2 = match unify(subst_apply(r.subst, r.ty), subst_apply(r.subst, field_ty)) {
             Ok(s) => subst_compose(s, r.subst),
             Err(e) => {
-                fail_tc("field ${fields[i].name}: ${e}");
+                fail_tc("field ${field.name}: ${e}");
                 r.subst
             }
         };
@@ -7759,22 +7789,32 @@ let bind_struct_field_pats
         }
     }
     else {
-        check_field_visible(p2.ctx, p2.current, info.name, field_pats[i].name);
-        let field_ty = match find_field_template(info.fields, field_pats[i].name) {
+        let field = field_pats[i];
+        check_field_visible(p2.ctx, p2.current, info.name, field.name);
+        let field_ty = match find_field_template(info.fields, field.name) {
             Some(t) => instantiate_template(info.generics, gen_args, t),
             None => {
-                fail_tc("struct ${info.name} has no field named ${field_pats[i].name}");
+                let edit = match field.pattern {
+                    PIdent(name, offset) if name == field.name && offset == field.offset =>
+                        // A capitalized explicit subpattern parses as a variant.
+                        if lexer.is_capitalized(name) { NoFieldEdit } else { ExpandShorthand },
+                    _ => RenameField,
+                };
+                fail_unknown_field(
+                    p2.current,
+                    info,
+                    diagnostic_struct_type(info, gen_args, acc),
+                    FieldNameSite {
+                        name: field.name,
+                        offset: field.offset,
+                        edit: edit
+                    },
+                    Array.map(field_pats, |other| other.name)
+                );
                 ITUnit
             },
         };
-        let r = bind_pattern_ty(
-            p2,
-            state,
-            acc,
-            env,
-            field_pats[i].pattern,
-            subst_apply(acc, field_ty)
-        );
+        let r = bind_pattern_ty(p2, state, acc, env, field.pattern, subst_apply(acc, field_ty));
         bind_struct_field_pats(
             p2,
             r.state,
@@ -7784,7 +7824,7 @@ let bind_struct_field_pats
             gen_args,
             field_pats,
             i + 1,
-            out.push(TFieldPattern { name: field_pats[i].name, pattern: r.pattern })
+            out.push(TFieldPattern { name: field.name, pattern: r.pattern })
         )
     }
 

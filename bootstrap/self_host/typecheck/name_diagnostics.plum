@@ -28,24 +28,49 @@ let fail_unresolved_name
             JsonEntry { key: "name", value: JsonString(name) },
             JsonEntry { key: "kind", value: JsonString(kind) },
         ],
-        suggestions
+        suggestions,
+        Some("")
     )
 }
+
+// The parser gives a shorthand EIdent or PIdent the same offset as its label.
+enum FieldNameEdit { RenameField, ExpandShorthand, NoFieldEdit }
+
+struct FieldNameSite {
+    name: String,
+    offset: Int,
+    edit: FieldNameEdit
+}
+
+let diagnostic_struct_type (info: StructInfo) (args: Array[ITy]) (subst: Subst): ITy =
+    ITStruct(info.name, Array.map(
+        Array.zip(info.generics, args),
+        |pair|
+            match subst_apply(subst, pair.second) {
+                ITVar(_) => ITParam(pair.first),
+                ty => ty,
+            }
+    ))
 
 let fail_unknown_field
     (viewer: String)
     (info: StructInfo)
     (receiver_type: ITy)
-    (name: String)
-    (offset: Int): Unit
+    (site: FieldNameSite)
+    (used_fields: Array[String]): Unit
 = {
-    let suggestions = if offset < 0 || name.len() < 3 { [] }
+    let name = site.name;
+    let suggestions = if site.offset < 0 || name.len() < 3 { [] }
     else {
         let accessible = Array.filter(
             info.fields,
             |field| type_is_visible(viewer, info.module, field.is_pub)
         );
-        identifier_suggestions(name, Array.map(accessible, |field| field.name), |_field| true)
+        identifier_suggestions(
+            name,
+            Array.map(accessible, |field| field.name),
+            |candidate| !Array.contains(used_fields, candidate)
+        )
     };
     let message = "struct ${info.name} has no field named ${name}";
     let receiver = diagnostic_type_name(render_ty(receiver_type));
@@ -53,12 +78,17 @@ let fail_unknown_field
         "UNKNOWN_FIELD",
         message,
         name,
-        offset,
+        site.offset,
         [
             JsonEntry { key: "field", value: JsonString(name) },
             JsonEntry { key: "receiverType", value: JsonString(receiver) },
         ],
-        suggestions
+        suggestions,
+        match site.edit {
+            RenameField => Some(""),
+            ExpandShorthand => Some(": ${name}"),
+            NoFieldEdit => None,
+        }
     )
 }
 
@@ -68,7 +98,8 @@ let fail_suggested_identifier
     (name: String)
     (offset: Int)
     (entries: Array[JsonEntry])
-    (suggestions: Array[String]): Unit
+    (suggestions: Array[String])
+    (replacement_suffix: Option[String]): Unit
 = {
     let location = identifier_error_location(name, offset);
     fail_type_diagnostic(diagnostic.Diagnostic {
@@ -85,9 +116,9 @@ let fail_suggested_identifier
                 })
             }
         ),
-        fix: match location {
-            Some(loc) if suggestions.len() == 1 => {
-                let replacement = suggestions[0];
+        fix: match (location, replacement_suffix) {
+            (Some(loc), Some(suffix)) if suggestions.len() == 1 => {
+                let replacement = suggestions[0].concat(suffix);
                 Option.map(loc.end, |end| diagnostic.Fix {
                     title: "Replace with `${replacement}`",
                     edits: [
