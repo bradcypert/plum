@@ -37,31 +37,31 @@ let byte_offset_to_character (bytes: Bytes) (end: Int) (at: Int) (count: Int): I
     if at >= end { count }
     else { count_source_units(bytes, end, at + 1, count + 1) }
 
-let diagnostic_offset (ctx: LexContext) (pos: Int): Int = {
-    let bytes = ctx.source.as_bytes();
+// Byte positions belong to the scanned fragment. The context supplies
+// its source-unit base and the original source for diagnostics.
+let diagnostic_offset (bytes: Bytes) (pos: Int): Int =
     byte_offset_to_character(bytes, pos, 0, 0)
-}
 
-let fail_byte (ctx: LexContext) (pos: Int) (msg: String): Unit =
-    fail_lex(ctx, diagnostic_offset(ctx, pos), msg)
+let fail_byte (ctx: LexContext) (bytes: Bytes) (pos: Int) (msg: String): Unit =
+    fail_lex(ctx, diagnostic_offset(bytes, pos), msg)
 
-let byte_escape_error (ctx: LexContext) (slash: Int) (msg: String): Int =
-    escape_error(ctx, diagnostic_offset(ctx, slash), msg)
+let byte_escape_error (ctx: LexContext) (bytes: Bytes) (slash: Int) (msg: String): Int =
+    escape_error(ctx, diagnostic_offset(bytes, slash), msg)
 
-let fail_byte_integer_range (ctx: LexContext) (pos: Int) (text: String): Unit =
-    fail_integer_range(ctx, diagnostic_offset(ctx, pos), text)
+let fail_byte_integer_range (ctx: LexContext) (bytes: Bytes) (pos: Int) (text: String): Unit =
+    fail_integer_range(ctx, diagnostic_offset(bytes, pos), text)
 
 let read_byte_float (ctx: LexContext) (bytes: Bytes) (pos: Int) (end: Int): Float = {
     let text = byte_number_text(bytes, pos, end);
     let value = parse_float_raw(text);
     if !Float.is_finite(value) {
-        fail_byte(ctx, pos, "float literal out of range: ".concat(text));
+        fail_byte(ctx, bytes, pos, "float literal out of range: ".concat(text));
     };
     value
 }
 
-let unexpected_byte (ctx: LexContext) (pos: Int) (text: String): Token =
-    unexpected_char(ctx, diagnostic_offset(ctx, pos), text)
+let unexpected_byte (ctx: LexContext) (bytes: Bytes) (pos: Int) (text: String): Token =
+    unexpected_char(ctx, diagnostic_offset(bytes, pos), text)
 
 let ascii_hex_digit (byte: Int): Int =
     if ascii_digit(byte) { byte - 48 }
@@ -176,7 +176,7 @@ let byte_validate_integer_span
                 0,
                 0
             ) {
-                fail_byte_integer_range(ctx, pos, byte_number_text(bytes, pos, end));
+                fail_byte_integer_range(ctx, bytes, pos, byte_number_text(bytes, pos, end));
             };
     };
 }
@@ -215,7 +215,7 @@ let byte_scan_unicode_escape (bytes: Bytes) (size: Int) (pos: Int) (digits: Int)
     }
 
 let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (slash: Int): Int =
-    if pos >= size { byte_escape_error(ctx, slash, "incomplete escape sequence") }
+    if pos >= size { byte_escape_error(ctx, bytes, slash, "incomplete escape sequence") }
     else {
         match byte_lookahead(bytes, size, pos) {
             110 => pack_escape(10, 1),
@@ -230,6 +230,7 @@ let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (sl
                 if code < 0 {
                     byte_escape_error(
                         ctx,
+                        bytes,
                         slash,
                         "\\x escape requires exactly two hexadecimal digits"
                     )
@@ -237,23 +238,30 @@ let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (sl
             },
             117 => {
                 if pos + 1 >= size || byte_lookahead(bytes, size, pos + 1) != 123 {
-                    byte_escape_error(ctx, slash, "\\u escape must use the form \\u{...}")
+                    byte_escape_error(ctx, bytes, slash, "\\u escape must use the form \\u{...}")
                 } else {
                     let escape = byte_scan_unicode_escape(bytes, size, pos + 2, 0, 0);
                     let code = escape / escape_width_base;
                     if escape < 0 {
                         byte_escape_error(
                             ctx,
+                            bytes,
                             slash,
                             "\\u escape requires 1 to 6 hexadecimal digits in braces"
                         )
                     } else if code > 1114111 || (code >= 55296 && code <= 57343) {
-                        byte_escape_error(ctx, slash, "\\u escape is not a Unicode scalar value")
+                        byte_escape_error(
+                            ctx,
+                            bytes,
+                            slash,
+                            "\\u escape is not a Unicode scalar value"
+                        )
                     } else { escape }
                 }
             },
             _ => byte_escape_error(
                 ctx,
+                bytes,
                 slash,
                 "unknown escape ".concat("\\")
                     .concat(byte_text(bytes, pos, byte_unit_end(bytes, size, pos)))
@@ -270,7 +278,7 @@ let byte_scan_nested_string_body
     (pos: Int): Int
 =
     if pos >= size {
-        fail_byte(ctx, open, "unterminated string literal");
+        fail_byte(ctx, bytes, open, "unterminated string literal");
         pos
     } else {
         let c = byte_lookahead(bytes, size, pos);
@@ -293,7 +301,7 @@ let byte_scan_interp_expr
     (depth: Int): Int
 =
     if pos >= size {
-        fail_byte(ctx, open, "unterminated string interpolation");
+        fail_byte(ctx, bytes, open, "unterminated string interpolation");
         pos
     } else {
         let c = byte_lookahead(bytes, size, pos);
@@ -326,7 +334,7 @@ let byte_scan_literal_run (bytes: Bytes) (size: Int) (pos: Int): Int =
 let byte_scan_string_end (ctx: LexContext) (open: Int) (bytes: Bytes) (size: Int) (pos: Int): Int = {
     let end = byte_scan_literal_run(bytes, size, pos);
     if end >= size {
-        fail_byte(ctx, open, "unterminated string literal");
+        fail_byte(ctx, bytes, open, "unterminated string literal");
         end
     } else {
         let marker = byte_lookahead(bytes, size, end);
@@ -354,7 +362,7 @@ let byte_scan_ident_chars (bytes: Bytes) (size: Int) (start: Int) (pos: Int): In
 
 let byte_scan_builtin_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): Int = {
     let end = byte_scan_ident_chars(bytes, size, pos + 1, pos + 1);
-    if end == pos + 1 { fail_byte(ctx, pos, "expected a builtin name after `@`") };
+    if end == pos + 1 { fail_byte(ctx, bytes, pos, "expected a builtin name after `@`") };
     end
 }
 
@@ -400,7 +408,12 @@ let byte_operator (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (c: In
         37 => TokPercent,
         94 => TokCaret,
         126 => TokTilde,
-        _ => unexpected_byte(ctx, pos, byte_text(bytes, pos, byte_unit_end(bytes, size, pos))),
+        _ => unexpected_byte(
+            ctx,
+            bytes,
+            pos,
+            byte_text(bytes, pos, byte_unit_end(bytes, size, pos))
+        ),
     }
 }
 
@@ -580,7 +593,7 @@ pub let test_byte_relex_matches_token_boundaries (): Unit = {
             path: "<source>",
             base: 0
         };
-        let expected = tokenize_spanned(source);
+        let expected = tokenize_chars_at(source, ctx.path, source_chars(source));
         let mut at = 0;
         let mut offset = 0;
         for i in 0..expected.starts.len() {
