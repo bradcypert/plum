@@ -56,6 +56,10 @@ binding, for example by expanding `{ nmae }` to `{ name: nmae }`.
 For dotted updates, the range covers the unknown path segment. A replacement
 must resolve the remaining path and avoid overwriting another update to the
 same outer field.
+`CONFLICTING_FIELD_UPDATE` identifies repeated or overlapping field paths
+in a struct literal or update. The range covers the later path, and
+`related` points to the earlier one. The paths are reported as strings in
+`data.path` and `data.previousPath`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,

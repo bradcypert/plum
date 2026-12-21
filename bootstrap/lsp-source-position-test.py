@@ -192,6 +192,7 @@ def check(compiler):
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
     check_identifier_diagnostics(compiler)
+    check_field_update_conflicts(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -604,6 +605,100 @@ def check_identifier_diagnostics(compiler):
             assert (report["location"]["start"], report["location"]["end"]) == (start, start + len(name)), report
             assert report["data"] == {"field": name, "receiverType": owner}, report
             assert "fix" not in report, report
+
+
+def check_field_update_conflicts(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-field-update-conflicts-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        types = ("struct Address { name: String, city: String }\r\n"
+                 "struct Profile { address: Address }\r\n"
+                 "struct User { profile: Profile }\r\n")
+        update = 'let demo (base: User): User = { let label = "😀"; User { '
+        clean = types + update + 'profile.address.name: "Ada", profile.address.city: "Paris", ..base } }\r\n'
+        path.write_bytes(clean.encode())
+        cases = (
+            ('struct Point { x: Int }\r\nlet demo (): Point = Point { x: 1, x: 2 }\r\n',
+             "x: 1", "x: 2", "x", "x"),
+            (types + update + 'profile.address.name: "first", profile . address . name: "second", ..base } }\r\n',
+             'profile.address.name:', 'profile . address . name:', "profile.address.name", "profile.address.name"),
+            (types + update + 'profile: base.profile, profile.address.name: "Ada", ..base } }\r\n',
+             "profile: base", 'profile.address.name: "Ada"', "profile", "profile.address.name"),
+            (types + update + 'profile.address.name: "Ada", profile.address: base.profile.address, ..base } }\r\n',
+             'profile.address.name: "Ada"', "profile.address: base", "profile.address.name", "profile.address"),
+            (types + update + 'profile.address.name: "Ada", profile.address.city: "Paris", '
+             'profile: base.profile, ..base } }\r\n',
+             'profile.address.name: "Ada"', "profile: base", "profile.address.name", "profile"),
+        )
+        client = Client(compiler, scratch)
+        document = {"uri": uri(path)}
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for source, earlier, later, previous, written in cases:
+                first, start = source.index(earlier), source.index(later)
+                first_end = first + earlier.index(":")
+                end = start + later.index(":")
+                message = f"field update `{written}` conflicts with earlier update `{previous}`"
+                note = f"Earlier update to `{previous}`"
+                data = {"path": written, "previousPath": previous}
+                expected_range = {"start": diagnostic_position(source, start),
+                                  "end": diagnostic_position(source, end)}
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                published = client.notifications[-1]["params"]
+                assert published["uri"] == uri(path), published
+                [editor] = published["diagnostics"]
+                assert (editor["code"], editor["message"], editor["data"]) == (
+                    "CONFLICTING_FIELD_UPDATE", message, data), editor
+                assert editor["range"] == expected_range, editor
+                assert editor["relatedInformation"] == [{
+                    "location": {"uri": uri(path), "range": {
+                        "start": diagnostic_position(source, first),
+                        "end": diagnostic_position(source, first_end),
+                    }},
+                    "message": note,
+                }], editor
+                assert client.request("textDocument/codeAction", {
+                    "textDocument": document, "range": expected_range,
+                    "context": {"only": ["quickfix"], "diagnostics": [editor]},
+                }) == []
+                assert path.read_bytes() == clean.encode()
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                assert (report["code"], report["message"], report["data"]) == (
+                    "CONFLICTING_FIELD_UPDATE", message, data), report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), report
+                assert report["related"] == [{
+                    "location": {"pathHex": location["pathHex"], "start": first, "end": first_end},
+                    "message": note,
+                }], report
+                assert "fix" not in report, report
+                terminal = subprocess.run([compiler, "check", native_path(project)], capture_output=True,
+                                          timeout=60, text=True, encoding="utf-8")
+                line = source.count("\n", 0, start) + 1
+                column = start - source.rfind("\n", 0, start)
+                assert terminal.returncode == 1 and message in terminal.stdout + terminal.stderr, terminal
+                assert f"main.plum:{line}:{column}" in terminal.stdout + terminal.stderr, terminal
+                path.write_bytes(clean.encode())
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
 
 
 def check_call_arity_diagnostics(compiler):

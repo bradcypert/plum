@@ -6516,6 +6516,7 @@ let infer_struct_lit_expected
     } else { () };
     match best_struct(p2.ctx, p2.current, name) {
         Some(info) => {
+            check_field_update_conflicts(fields0);
             let fields = expand_nested_updates(p2, info, fields0, spread, expected);
             let fr = fresh_list(state, info.generics.len());
             let seeded = seed_expected_result(acc, ITStruct(info.name, fr.tys), expected);
