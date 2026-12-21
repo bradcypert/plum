@@ -350,14 +350,13 @@ let move_ship (g: Game) (nx: Float) (ny: Float): Game =
     Game { ship.position.x: nx, ship.position.y: ny, ..g }
 ```
 
-This desugars, before type inference runs, into the fully-nested
-version you'd otherwise write by hand (`Game { ship: Ship { position:
-Vec2 { x: nx, y: ny, ..g.ship.position }, ..g.ship }, ..g }`); paths
-sharing a prefix merge into one nested literal per level. Requires the
-literal to also have a `..` spread (nothing else to read the
-intermediate values from), and every intermediate segment (`ship`,
-`position`) must have a concrete struct type, not a still-generic type
-parameter.
+Paths sharing a prefix merge into one nested update per level. In this
+example, both changes to `position` are applied to the same copy of the
+original position. Plum evaluates the field values once in source order,
+then evaluates the `..` spread once to supply the untouched fields.
+Every intermediate segment (`ship`, `position`) must have a declared
+struct type. A field declared as a type parameter cannot be an
+intermediate segment.
 
 ## Generics
 

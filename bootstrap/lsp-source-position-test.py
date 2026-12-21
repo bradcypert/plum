@@ -469,7 +469,13 @@ def check_identifier_diagnostics(compiler):
             (dotted_update('porfile.address.missing: "Ada"'), "porfile", "User", []),
             (dotted_update('porfile.address.name: "Ada", profile: base.profile'), "porfile", "User", []),
             (dotted_update('profile.address.nmae: "Ada", profile.address.name: "Al"'), "nmae", "Address", []),
-            (dotted_update('profile.address.nmae: "Ada", profile.address.city: "Paris"'), "nmae", "Address", []),
+            (dotted_update('profile.address.nmae: "Ada", profile.address.city: "Paris"'), "nmae", "Address", ["name"]),
+            (dotted_update('profile.adderss.name: "Ada", profile.address.city: "Paris"'),
+             "adderss", "Profile", ["address"]),
+            (dotted_update('porfile.address.name: "Ada", profile.address.city: "Paris"'),
+             "porfile", "User", ["profile"]),
+            (dotted_update('profile.adderss.name: "Ada", profile.address: base.profile.address'),
+             "adderss", "Profile", []),
             ('use sibling as records;\nlet demo (base: records.Folder): records.Folder = '
              'records.Folder { crad.secret: "x", ..base }\n', "crad", "sibling.Folder", []),
             ('use sibling;\nlet demo (base: sibling.Folder): sibling.Folder = '
@@ -591,11 +597,12 @@ def check_identifier_diagnostics(compiler):
                 client.proc.kill()
                 client.proc.wait()
 
-        # Nested lowering would resolve the root Profile as sibling.Profile
-        # below. The similar outer field would leave the update invalid.
+        # Dotted lowering keeps the field's declared type identity even
+        # when an imported module defines a struct with the same name.
         path.write_text("use sibling;\npub struct Profile { pub name: String }\n"
                         "pub struct User { pub profile: Profile }\n")
-        for update, name, owner in (("porfile.name", "porfile", "User"), ("profile.nmae", "nmae", "Profile")):
+        for update, name, owner, replacement in (("porfile.name", "porfile", "User", "profile"),
+                                                  ("profile.nmae", "nmae", "Profile", "name")):
             shadowed = ("struct Profile { pub name: String }\n"
                         f'let demo (base: User): User = User {{ {update}: "Ada", ..base }}\n')
             (sibling / "sibling.plum").write_bytes(shadowed.encode())
@@ -603,8 +610,11 @@ def check_identifier_diagnostics(compiler):
             assert report["code"] == "UNKNOWN_FIELD", report
             start = shadowed.index(name)
             assert (report["location"]["start"], report["location"]["end"]) == (start, start + len(name)), report
-            assert report["data"] == {"field": name, "receiverType": owner}, report
-            assert "fix" not in report, report
+            assert report["data"] == {"field": name, "receiverType": owner, "suggestions": [replacement]}, report
+            assert report["fix"]["edits"] == [{"start": start, "end": start + len(name), "text": replacement}]
+            fixed = shadowed[:start] + replacement + shadowed[start + len(name):]
+            (sibling / "sibling.plum").write_bytes(fixed.encode())
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
 
 
 def check_field_update_conflicts(compiler):

@@ -1,0 +1,14 @@
+name
+score
+rank
+city
+base
+Ada
+Paris
+keep me
+7
+2
+old name
+old city
+3
+41

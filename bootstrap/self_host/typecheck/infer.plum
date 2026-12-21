@@ -4204,7 +4204,7 @@ let infer_partial_closure_call
     let ret_ty = subst_apply(ar.subst, ret);
     let fn_ty = ITFunction(res_tys, ret_ty);
     // The callee is a value too: evaluate it before the supplied arguments.
-    let captured = partial_capture_values(
+    let captured = capture_values(
         Array.concat([callee_texpr], ar.texprs),
         ar.subst,
         ar.state,
@@ -4703,7 +4703,7 @@ let infer_partial_call_expected
     let res_tys = Array.map(residual, |t| subst_apply(ar.subst, t));
     let ret_ty = subst_apply(ar.subst, inst_ret);
     let fn_ty = ITFunction(res_tys, ret_ty);
-    let captured = partial_capture_values(ar.texprs, ar.subst, ar.state, 0, [], []);
+    let captured = capture_values(ar.texprs, ar.subst, ar.state, 0, [], []);
     let body_args = Array.concat(captured.refs, partial_param_refs(names, res_tys, 0, []));
     InferResult {
         ty: fn_ty,
@@ -4719,36 +4719,34 @@ let infer_partial_call_expected
     }
 }
 
-// Shared lowering for named and closure-valued partial calls. Existing
-// block lets establish evaluation order; existing closures own the captures.
-// Reserve each synthetic name in FreshState so nested partial applications
-// cannot shadow a value that another generated closure needs to capture.
-struct PartialCaptures {
+// Block lets preserve the evaluation order of captured expressions. Each
+// generated name is unspellable in source and unique within FreshState.
+struct CapturedValues {
     stmts: Array[TStmt],
     refs: Array[TExpr],
     state: FreshState
 }
 
-let partial_capture_values
+let capture_values
     (values: Array[TExpr])
     (subst: Subst)
     (state: FreshState)
     (i: Int)
     (stmts: Array[TStmt])
-    (refs: Array[TExpr]): PartialCaptures
+    (refs: Array[TExpr]): CapturedValues
 =
     if i >= values.len() {
-        PartialCaptures {
+        CapturedValues {
             stmts: stmts,
             refs: refs,
             state: state
         }
     }
     else {
-        let name = "__partial_value".concat(state.next.to_string());
+        let name = "(capture${state.next})";
         let value = values[i];
         let value_ref = TExpr { ty: subst_apply(subst, value.ty), node: TIdent(name) };
-        partial_capture_values(
+        capture_values(
             values,
             subst,
             FreshState { next: state.next + 1 },
@@ -6400,78 +6398,6 @@ let infer_for
 let check_loop_pattern (pattern: TPattern): Unit =
     if pattern_is_binding(pattern) { () } else { fail_tc("for-loop pattern must be a binding") }
 
-// `Game { ship.rotation: r, ..g }` -- the nested field-update sugar the
-// parser records as a FieldInitNode with a non-empty `extra_path`.
-// Expanded to what it means before anything else looks at it:
-//
-//     Game { ship: Ship { rotation: r, ..g.ship }, ..g }
-//
-// The expansion needs the INNER struct's name, which only the context
-// knows, which is why this lives in the checker rather than in the
-// parser (the real compiler's `plumc::nested_struct_update` runs after
-// declarations are collected, for the same reason).
-//
-// A nested update with no `..base` cannot be expanded -- there would be
-// nothing to copy the inner struct's other fields from -- and is left
-// alone to fail as an ordinary "missing field" error.
-let expand_nested_updates
-    (p2: Program2)
-    (info: StructInfo)
-    (fields: Array[parser.FieldInitNode])
-    (spread: Option[parser.PExpr])
-    (expected: Option[ITy]): Array[parser.FieldInitNode]
-=
-    match spread {
-        None => fields,
-        Some(base) => expand_nested_acc(p2, info, fields, base, expected, 0, []),
-    }
-
-let expand_nested_acc
-    (p2: Program2)
-    (info: StructInfo)
-    (fields: Array[parser.FieldInitNode])
-    (base: parser.PExpr)
-    (expected: Option[ITy])
-    (i: Int)
-    (acc: Array[parser.FieldInitNode]): Array[parser.FieldInitNode]
-=
-    if i >= fields.len() { acc }
-    else if Array.is_empty(fields[i].extra_path) {
-        expand_nested_acc(p2, info, fields, base, expected, i + 1, acc.push(fields[i]))
-    }
-    else {
-        let field = fields[i];
-        if field.offset >= 0 { check_dotted_update(p2, info, field, fields, expected) };
-        let outer = field.name;
-        check_field_visible(p2.ctx, p2.current, info.name, outer);
-        let inner_name = match find_field_template(info.fields, outer) {
-            Some(ITStruct(sn, _)) => sn,
-            _ => {
-                fail_tc(
-                    "'${outer}." .concat(field.extra_path[0].name).concat("' needs '").concat(outer)
-                        .concat("' to be a struct")
-                );
-                ""
-            },
-        };
-        // The inner literal updates ONE field of `base.outer`, spreading
-        // the rest -- and recurses, so `a.b.c: v` nests twice.
-        let inner_field = parser.FieldInitNode {
-            // The original path was checked before expansion.
-            offset: -1,
-            name: field.extra_path[0].name,
-            extra_path: Array.slice(field.extra_path, 1, field.extra_path.len()),
-            value: field.value,
-        };
-        let inner = EStructLit([inner_name], [inner_field], Some(EField(base, outer, 0 - 1)));
-        expand_nested_acc(p2, info, fields, base, expected, i + 1, acc.push(parser.FieldInitNode {
-            offset: field.offset,
-            name: outer,
-            extra_path: [],
-            value: inner
-        }))
-    }
-
 let infer_struct_lit
     (p2: Program2)
     (state: FreshState)
@@ -6493,9 +6419,6 @@ let infer_struct_lit_expected
     (spread: Option[parser.PExpr])
     (expected: Option[ITy]): InferResult
 = {
-    // The parser splits qualified source paths into segments. expand_nested_acc
-    // passes the field's already resolved name (e.g. "shapes.Point") as one
-    // segment, so the updating file's aliases must leave it alone.
     let name = if path.len() == 1 { path[0] } else { rewrite_type_path(parser.join_dot(path)) };
     if Option.is_some(best_native_record_named(p2.ctx, p2.current, name)) {
         fail_tc("native record ${name} cannot be built with a struct literal");
@@ -6517,43 +6440,30 @@ let infer_struct_lit_expected
     match best_struct(p2.ctx, p2.current, name) {
         Some(info) => {
             check_field_update_conflicts(fields0);
-            let fields = expand_nested_updates(p2, info, fields0, spread, expected);
             let fr = fresh_list(state, info.generics.len());
             let seeded = seed_expected_result(acc, ITStruct(info.name, fr.tys), expected);
-            let r = infer_struct_fields(p2, fr.state, env, seeded, info, fr.tys, fields, 0, []);
-            let lit_ty = ITStruct(info.name, Array.map(fr.tys, |t| subst_apply(r.subst, t)));
-            // The spread base must be the SAME struct type -- `Game {
-            // ..point }` is a type error, not a partial copy.
             match spread {
-                None => ir_leaf(
-                    lit_ty,
-                    r.subst,
-                    r.state,
-                    TStructLit(info.name, cg_zip_field_inits(fields, r.texprs, 0, []), None)
+                Some(base) if Array.any(fields0, |field| !Array.is_empty(field.extra_path)) =>
+                    infer_dotted_struct_update(
+                        p2,
+                        fr.state,
+                        env,
+                        seeded,
+                        info,
+                        fr.tys,
+                        fields0,
+                        base
+                    ),
+                _ => infer_flat_struct_lit(
+                    p2,
+                    fr.state,
+                    env,
+                    seeded,
+                    info,
+                    fr.tys,
+                    fields0,
+                    spread
                 ),
-                Some(base) => {
-                    let br = infer_expr(p2, r.state, env, r.subst, base);
-                    let s2 = match unify(
-                        subst_apply(br.subst, br.ty),
-                        subst_apply(br.subst, lit_ty)
-                    ) {
-                        Ok(x) => subst_compose(x, br.subst),
-                        Err(e) => {
-                            fail_tc("struct-literal '..' base: ".concat(e));
-                            br.subst
-                        },
-                    };
-                    ir_leaf(
-                        subst_apply(s2, lit_ty),
-                        s2,
-                        br.state,
-                        TStructLit(
-                            info.name,
-                            cg_zip_field_inits(fields, r.texprs, 0, []),
-                            Some(br.texpr)
-                        )
-                    )
-                },
             }
         },
         None => {
@@ -6562,6 +6472,43 @@ let infer_struct_lit_expected
         },
     }
 }
+
+let infer_flat_struct_lit
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (info: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldInitNode])
+    (spread: Option[parser.PExpr]): InferResult
+= {
+    let r = infer_struct_fields(p2, state, env, acc, info, args, fields, 0, []);
+    let lit_ty = ITStruct(info.name, Array.map(args, |t| subst_apply(r.subst, t)));
+    let inits = cg_zip_field_inits(fields, r.texprs, 0, []);
+    match spread {
+        None => ir_leaf(lit_ty, r.subst, r.state, TStructLit(info.name, inits, None)),
+        Some(base) => {
+            let br = infer_expr(p2, r.state, env, r.subst, base);
+            let s2 = unify_struct_spread(lit_ty, br);
+            ir_leaf(
+                subst_apply(s2, lit_ty),
+                s2,
+                br.state,
+                TStructLit(info.name, inits, Some(br.texpr))
+            )
+        },
+    }
+}
+
+let unify_struct_spread (lit_ty: ITy) (base: InferResult): Subst =
+    match unify(subst_apply(base.subst, base.ty), subst_apply(base.subst, lit_ty)) {
+        Ok(s) => subst_compose(s, base.subst),
+        Err(e) => {
+            fail_tc("struct-literal '..' base: ".concat(e));
+            base.subst
+        },
+    }
 
 // Pairs each field-init's NAME with its typed value, in the order the
 // literal wrote them. The backend reorders to declaration order itself,
@@ -6608,47 +6555,26 @@ let infer_struct_fields
             Some(t) => instantiate_template(info.generics, gen_args, t),
             None => {
                 if field.offset >= 0 && Array.is_empty(field.extra_path) {
-                    let edit = match field.value {
-                        EIdent(name, offset) if name == field.name && offset == field.offset =>
-                            ExpandShorthand,
-                        _ => RenameField,
-                    };
                     fail_unknown_field(
                         p2.current,
                         info,
                         diagnostic_struct_type(info, gen_args, acc),
-                        FieldNameSite {
-                            name: field.name,
-                            offset: field.offset,
-                            edit: edit
-                        },
+                        update_field_site(
+                            field,
+                            parser.FieldPathSegment { name: field.name, offset: field.offset }
+                        ),
                         |candidate| !Array.any(fields, |other| other.name == candidate)
                     );
                 };
                 ITUnit
             },
         };
-        // A field's DECLARED type seeds a closure literal's parameters,
-        // the same way a call argument's does — which is what makes
-        // `Ops { add: |a, b| a + b }` infer.
-        let r = match subst_apply(acc, field_ty) {
-            ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
-                infer_expected(p2, state, env, acc, field.value, ITFunction(ptys, ret))
-            } else { infer_closure_seeded(p2, state, env, acc, field.value, ptys) },
-            want => infer_expected(p2, state, env, acc, field.value, want),
-        };
+        let r = infer_struct_field_value(p2, state, env, acc, field.value, field_ty);
         check_field_visible(p2.ctx, p2.current, info.name, field.name);
         if Option.is_none(template) {
-            // Dotted updates can have synthetic labels without a source span.
             fail_tc("struct ${info.name} has no field named ${field.name}");
         };
-        let s2 = match unify(subst_apply(r.subst, r.ty), subst_apply(r.subst, field_ty)) {
-            Ok(s) => subst_compose(s, r.subst),
-            Err(e) => {
-                fail_tc("field ${field.name}: ${e}");
-                r.subst
-            }
-        };
+        let s2 = unify_struct_field_value(field.name, field_ty, r);
         infer_struct_fields(
             p2,
             r.state,
@@ -6660,6 +6586,31 @@ let infer_struct_fields
             i + 1,
             texprs.push(r.texpr)
         )
+    }
+
+// A declared function field supplies context for its closure's parameters.
+let infer_struct_field_value
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (value: parser.PExpr)
+    (field_ty: ITy): InferResult
+=
+    match subst_apply(acc, field_ty) {
+        ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
+            infer_expected(p2, state, env, acc, value, ITFunction(ptys, ret))
+        } else { infer_closure_seeded(p2, state, env, acc, value, ptys) },
+        want => infer_expected(p2, state, env, acc, value, want),
+    }
+
+let unify_struct_field_value (name: String) (field_ty: ITy) (value: InferResult): Subst =
+    match unify(subst_apply(value.subst, value.ty), subst_apply(value.subst, field_ty)) {
+        Ok(s) => subst_compose(s, value.subst),
+        Err(e) => {
+            fail_tc("field ${name}: ${e}");
+            value.subst
+        },
     }
 
 let infer_match

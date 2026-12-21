@@ -10,35 +10,56 @@ struct WrittenFieldPath {
 // Exact writes conflict with either kind of entry; descendant writes
 // conflict only with an earlier exact write to the same prefix.
 let check_field_update_conflicts (fields: Array[parser.FieldInitNode]): Unit = {
-    if fields.len() < 2 { () }
-    else {
-        let mut seen: Map[String, WrittenFieldPath] = Map.new(());
-        for i in 0..fields.len() {
-            seen = record_field_path(fields, i, fields[i].name, 0, seen);
-        }
+    if fields.len() >= 2 {
+        index_field_writes(fields, -1);
     }
 }
 
-let record_field_path
+let index_field_writes
     (fields: Array[parser.FieldInitNode])
+    (skip: Int): Map[String, WrittenFieldPath]
+= {
+    let mut seen: Map[String, WrittenFieldPath] = Map.new(());
+    for i in 0..fields.len() {
+        if i != skip {
+            let field = fields[i];
+            match record_field_path(field, i, field.name, 0, seen) {
+                Ok(next) => {
+                    seen = next;
+                },
+                Err(first) => fail_conflicting_field_update(fields[first], field),
+            };
+        };
+    };
+    seen
+}
+
+let record_field_path
+    (field: parser.FieldInitNode)
     (index: Int)
     (prefix: String)
     (depth: Int)
-    (seen: Map[String, WrittenFieldPath]): Map[String, WrittenFieldPath]
+    (seen: Map[String, WrittenFieldPath]): Result[Map[String, WrittenFieldPath], Int]
 = {
-    let path = fields[index].extra_path;
+    let path = field.extra_path;
     let exact = depth == path.len();
     let next = match Map.get(seen, prefix) {
-        Some(first) => {
-            if exact || first.exact {
-                fail_conflicting_field_update(fields[first.index], fields[index])
-            };
-            seen
-        },
-        None => Map.insert(seen, prefix, WrittenFieldPath { index: index, exact: exact }),
+        Some(first) => if exact || first.exact { Err(first.index) } else { Ok(seen) },
+        None => Ok(Map.insert(seen, prefix, WrittenFieldPath { index: index, exact: exact })),
     };
     if exact { next }
-    else { record_field_path(fields, index, "${prefix}.${path[depth].name}", depth + 1, next) }
+    else {
+        match next {
+            Ok(writes) => record_field_path(
+                field,
+                index,
+                "${prefix}.${path[depth].name}",
+                depth + 1,
+                writes
+            ),
+            Err(first) => Err(first),
+        }
+    }
 }
 
 let field_write_location (field: parser.FieldInitNode): Option[diagnostic.Location] = {
