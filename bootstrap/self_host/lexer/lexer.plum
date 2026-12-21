@@ -726,7 +726,7 @@ let token_start (chars: Array[String]) (pos: Int): TokenStart =
 pub let tokenize (source: String): Array[Token] = tokenize_at(source, "<source>")
 
 pub let tokenize_at (source: String) (path: String): Array[Token] =
-    scan_fragment(source, source, path, 0, false).tokens
+    tokenize_bytes_at(source, path)
 
 // The tokens PLUS where each one starts, as a character offset into
 // `chars_of(source)`. Kept as a PARALLEL array rather than as a field
@@ -736,10 +736,7 @@ pub let tokenize_at (source: String) (path: String): Array[Token] =
 // nothing, and the parser already threads the token INDEX everywhere,
 // so `starts[pos]` is exactly the handle it needs.
 //
-// Offsets are CHARACTER indices, not byte indices, because that is the
-// space this whole lexer works in (`chars_of`). `line_col` reads the
-// source the same way, so the two agree by construction; nothing here
-// ever needs a byte offset.
+// Spans count source units in the same way as `chars_of` and `line_col`.
 //
 // `ends` is what makes the token stream LOSSLESS, and it costs one
 // field. The scanner already computes where a token stops. With both
@@ -766,77 +763,33 @@ pub let tokenize_spanned (source: String): LexedSource = tokenize_spanned_at(sou
 pub let tokenize_spanned_at (source: String) (path: String): LexedSource =
     tokenize_fragment_at(source, source, path, 0)
 
-// Fragment spans stay local to the fragment; only diagnostics use `base`.
-// The parser maps these spans back to the original file when re-parsing.
+// Fragment spans stay local. Diagnostics and nested interpolation
+// expressions use `base` to keep positions in the original file.
 pub let tokenize_fragment_at
     (fragment: String)
     (source: String)
     (path: String)
     (base: Int): LexedSource
-= scan_fragment(fragment, source, path, base, true)
-
-let scan_fragment
-    (fragment: String)
-    (source: String)
-    (path: String)
-    (base: Int)
-    (record_spans: Bool): LexedSource
-= {
-    let prepared = prepare_fragment(fragment);
-    tokenize_chars(
-        prepared.chars,
-        LexContext {
-            source: source,
-            path: path,
-            base: base + prepared.offset
-        },
-        prepared.offset,
-        record_spans
-    )
-}
-
-struct LexFragment {
-    chars: Array[String],
-    offset: Int
-}
-
-let prepare_fragment (fragment: String): LexFragment
-= {
-    let bytes = fragment.as_bytes();
-    let size = bytes.len();
-    let leading = if size >= 1024 { leading_trivia(bytes, size, 0, 0, false) } else { None };
-    let prefix = match leading {
-        Some(prefix) => prefix,
-        None => TriviaPrefix { byte: 0, offset: 0 },
-    };
-    let chars = if prefix.byte == 0 { chars_of(fragment) }
-    else { chars_of(str_of_bytes_raw(Bytes.slice(bytes, prefix.byte, size))) };
-    LexFragment {
-        chars: chars,
-        offset: prefix.offset
-    }
-}
+= scan_byte_tokens(
+    fragment.as_bytes(),
+    LexContext {
+        source: source,
+        path: path,
+        base: base
+    },
+    true
+)
 
 // A caller with random-access text can tokenize its existing character
 // units. The source is the String from which it obtained those units.
 pub let tokenize_chars_at (source: String) (path: String) (chars: Array[String]): LexedSource =
-    tokenize_chars(
-        chars,
-        LexContext {
-            source: source,
-            path: path,
-            base: 0
-        },
-        0,
-        true
-    )
+    tokenize_chars(chars, LexContext {
+        source: source,
+        path: path,
+        base: 0
+    })
 
-let tokenize_chars
-    (chars: Array[String])
-    (ctx: LexContext)
-    (source_offset: Int)
-    (record_spans: Bool): LexedSource
-= {
+let tokenize_chars (chars: Array[String]) (ctx: LexContext): LexedSource = {
     let size = chars.len();
     let mut pos = 0;
     let mut acc = [];
@@ -888,11 +841,9 @@ let tokenize_chars
                 },
             };
             acc = acc.push(token);
-            if record_spans {
-                // EOF is empty at the end of the final trivia gap.
-                starts = starts.push(source_offset + start);
-                ends = ends.push(source_offset + pos);
-            };
+            // EOF is empty at the end of the final trivia gap.
+            starts = starts.push(start);
+            ends = ends.push(pos);
             done = start >= size;
         };
     };
@@ -944,16 +895,6 @@ let advance_units (bytes: Bytes) (size: Int) (at: Int) (count: Int): Int =
         advance_units(bytes, size, next, remaining)
     }
 
-struct TriviaPrefix {
-    byte: Int,
-    offset: Int
-}
-
-// Scan large prefixes before building the suffix's character array.
-let usable_trivia_prefix (at: Int) (count: Int): Option[TriviaPrefix] =
-    if count >= 1024 { Some(TriviaPrefix { byte: at, offset: count }) }
-    else { None }
-
 let trivia_ascii (bytes: Bytes) (at: Int) (next: Int): Int =
     if next == at + 1 { bytes_at_raw(bytes, at) } else { -1 }
 
@@ -962,27 +903,6 @@ let trivia_whitespace (byte: Int): Bool = byte == 32 || byte == 9 || byte == 10 
 let starts_line_comment (bytes: Bytes) (size: Int) (next: Int) (byte: Int): Bool =
     byte == 47 && next < size && bytes_at_raw(bytes, next) == 47
         && unit_end(bytes, size, next + 1) == next + 1
-
-let leading_trivia
-    (bytes: Bytes)
-    (size: Int)
-    (at: Int)
-    (count: Int)
-    (comment: Bool): Option[TriviaPrefix]
-=
-    if at >= size { usable_trivia_prefix(at, count) }
-    else {
-        let next = unit_end(bytes, size, at + 1);
-        let byte = trivia_ascii(bytes, at, next);
-        if comment {
-            leading_trivia(bytes, size, next, count + 1, byte != 10 && byte != 13)
-        }
-        else if trivia_whitespace(byte) { leading_trivia(bytes, size, next, count + 1, false) }
-        else if starts_line_comment(bytes, size, next, byte) {
-            leading_trivia(bytes, size, next + 1, count + 2, true)
-        }
-        else { usable_trivia_prefix(at, count) }
-    }
 
 // Seek to the end of a gap while checking that it contains only
 // whitespace and line comments. A group with continuation bytes is

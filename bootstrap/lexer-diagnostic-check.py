@@ -62,6 +62,24 @@ def check(compiler):
                     assert all(part in output for part in expected), (command, literal, expected, output)
                     assert '<source>' not in output, output
                     count += 1
+        # Lex errors from byte-backed fragments must count units in the
+        # fragment before adding its start in the original source.
+        fragment_cases = [
+            ('"${call("界😀", 1e400)}"', '1e400', 'float literal out of range'),
+            ('"${call("界😀", `)}"', '`', 'unexpected character'),
+            ('"${"🐦 ${99999999999999999999}"}"', '99999999999999999999',
+             'integer literal out of range'),
+        ]
+        for ending in ('\n', '\r', '\r\n'):
+            for literal, marker, message in fragment_cases:
+                source = (prefix + literal + ';\n    ""\n}\n').replace('\n', ending)
+                path.write_bytes(source.encode())
+                result = run(compiler, 'check', project, '--diagnostics=json')
+                assert result.returncode == 1, result
+                [diagnostic] = json.loads(result.stdout)['diagnostics']
+                assert message in diagnostic['message'], diagnostic
+                assert diagnostic['location']['start'] == source.index(marker), diagnostic
+                count += 1
         caret_cases = [
             ('\t1 + ', ' ' * 8 + '1 + ', 12, '`', 'unexpected character'),
             ('\tlet label = "界😀"; ', ' ' * 8 + 'let label = "界😀"; ',
