@@ -1,0 +1,110 @@
+use parser;
+
+enum DottedUpdateResolution {
+    DottedUpdateResolved,
+    DottedUpdateBlocked,
+    DottedUpdateMissing(StructInfo, Array[ITy], Int),
+}
+
+let resolve_dotted_update
+    (p2: Program2)
+    (info: StructInfo)
+    (args: Array[ITy])
+    (path: Array[parser.FieldPathSegment])
+    (index: Int)
+    (replacement: Option[(Int, String)]): DottedUpdateResolution
+= {
+    let name = match replacement {
+        Some((at, name)) if at == index => name,
+        _ => path[index].name,
+    };
+    match Array.find(info.fields, |field| field.name == name) {
+        None => DottedUpdateMissing(info, args, index),
+        Some(field) => if !type_is_visible(p2.current, info.module, field.is_pub) {
+            DottedUpdateBlocked
+        } else if index + 1 == path.len() {
+            DottedUpdateResolved
+        } else {
+            match field.ty {
+                // Diagnostics use the declared identity. A fix must also
+                // survive the name lookup of the synthesized nested literal.
+                ITStruct(inner_name, inner_args) => match find_struct(p2.ctx, inner_name) {
+                    Some(inner) if type_is_visible(p2.current, inner.module, inner.is_pub)
+                        && !ctx_is_handle(p2.ctx, inner_name)
+                        && (
+                            Option.is_none(replacement)
+                                || best_type_name(p2.ctx, p2.current, inner_name)
+                                == Some(inner_name)
+                        ) => {
+                            let next_args = Array.map(
+                                inner_args,
+                                |arg| instantiate_template(info.generics, args, arg)
+                            );
+                            resolve_dotted_update(
+                                p2,
+                                inner,
+                                next_args,
+                                path,
+                                index + 1,
+                                replacement
+                            )
+                        },
+                    _ => DottedUpdateBlocked,
+                },
+                _ => DottedUpdateBlocked,
+            }
+        },
+    }
+}
+
+let check_dotted_update
+    (p2: Program2)
+    (info: StructInfo)
+    (field: parser.FieldInitNode)
+    (fields: Array[parser.FieldInitNode])
+    (expected: Option[ITy]): Unit
+= {
+    let path = [parser.FieldPathSegment { name: field.name, offset: field.offset }]
+        .concat(field.extra_path);
+    let args = match expected {
+        Some(ITStruct(name, args)) if name == info.name => args,
+        _ => Array.map(info.generics, |name| ITParam(name)),
+    };
+    match resolve_dotted_update(p2, info, args, path, 0, None) {
+        DottedUpdateMissing(owner, receiver_args, index) => {
+            let segment = path[index];
+            let can_replace = |candidate: String| {
+                let root = if index == 0 { candidate } else { field.name };
+                // Each written path lowers to an assignment of its outer field.
+                let overlaps = Array.any(
+                    fields,
+                    |other| other.offset != field.offset && other.name == root
+                );
+                !overlaps
+                    && match resolve_dotted_update(
+                        p2,
+                        info,
+                        args,
+                        path,
+                        0,
+                        Some((index, candidate))
+                    ) {
+                        DottedUpdateResolved => true,
+                        _ => false,
+                    }
+            };
+            fail_unknown_field(
+                p2.current,
+                owner,
+                ITStruct(owner.name, receiver_args),
+                FieldNameSite {
+                    name: segment.name,
+                    offset: segment.offset,
+                    edit: RenameField
+                },
+                can_replace
+            );
+        },
+        _ => (),
+    }
+}

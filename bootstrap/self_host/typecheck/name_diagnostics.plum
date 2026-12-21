@@ -57,7 +57,7 @@ let fail_unknown_field
     (info: StructInfo)
     (receiver_type: ITy)
     (site: FieldNameSite)
-    (used_fields: Array[String]): Unit
+    (can_replace: (String) -> Bool): Unit
 = {
     let name = site.name;
     let suggestions = if site.offset < 0 || name.len() < 3 { [] }
@@ -66,11 +66,7 @@ let fail_unknown_field
             info.fields,
             |field| type_is_visible(viewer, info.module, field.is_pub)
         );
-        identifier_suggestions(
-            name,
-            Array.map(accessible, |field| field.name),
-            |candidate| !Array.contains(used_fields, candidate)
-        )
+        identifier_suggestions(name, Array.map(accessible, |field| field.name), can_replace)
     };
     let message = "struct ${info.name} has no field named ${name}";
     let receiver = diagnostic_type_name(render_ty(receiver_type));

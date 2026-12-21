@@ -53,6 +53,9 @@ Candidates must be accessible from the current module and unused in
 the same literal, update, or pattern. A single match can be applied
 as a quick fix when the edit can preserve any shorthand variable or
 binding, for example by expanding `{ nmae }` to `{ name: nmae }`.
+For dotted updates, the range covers the unknown path segment. A replacement
+must resolve the remaining path and avoid overwriting another update to the
+same outer field.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,

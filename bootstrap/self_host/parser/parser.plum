@@ -77,9 +77,11 @@ pub enum BOp {
     BShr
 }
 
+pub struct FieldPathSegment { pub name: String, pub offset: Int }
+
 pub struct FieldInitNode {
     pub name: String,
-    pub extra_path: Array[String],
+    pub extra_path: Array[FieldPathSegment],
     pub value: PExpr,
     pub offset: Int
 }
@@ -2820,12 +2822,21 @@ let parse_field_init (tokens: Array[lexer.Token]) (pos: Int): FieldInitResult = 
     }
 }
 
-let parse_extra_path_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[String]): PathResult = {
+struct FieldPathResult { value: Array[FieldPathSegment], next_pos: Int }
+
+let parse_extra_path_acc
+    (tokens: Array[lexer.Token])
+    (pos: Int)
+    (acc: Array[FieldPathSegment]): FieldPathResult
+= {
     let b = bump_if(tokens, pos, TokDot);
-    if !b.matched { PathResult { value: acc, next_pos: pos } }
+    if !b.matched { FieldPathResult { value: acc, next_pos: pos } }
     else {
         let seg = expect_ident(tokens, b.next_pos);
-        parse_extra_path_acc(tokens, seg.next_pos, acc.push(seg.name))
+        parse_extra_path_acc(tokens, seg.next_pos, acc.push(FieldPathSegment {
+            name: seg.name,
+            offset: offset_at(b.next_pos)
+        }))
     }
 }
 
@@ -3393,7 +3404,7 @@ let render_expr (e: PExpr): String = match e {
 }
 
 let render_field_init (f: FieldInitNode): String = {
-    let key = Array.fold(f.extra_path, f.name, |acc, seg| acc.concat(".").concat(seg));
+    let key = Array.fold(f.extra_path, f.name, |acc, seg| acc.concat(".").concat(seg.name));
     key.concat("=").concat(render_expr(f.value))
 }
 
