@@ -174,7 +174,7 @@ pub let tokenize_bytes_at (source: String) (path: String): Array[Token] = {
 pub let test_byte_tokens_match_source_unit_offsets (): Unit = {
     let raw = str_of_bytes_raw(Bytes.from_array([65, 128, 129, 0]));
     let source = "// é鳥🐦\r\nlet name = \"".concat(raw)
-        .concat(" long\\x00 ")
+        .concat(" long\\x00\\u{1F426} ")
         .concat("$").concat("{f([\"nested }\"])}\"\rlet next = \"🐦 ")
         .concat("$").concat("{abc}λ").concat("$").concat("{xyz}\" @f 000_42 1.e2 7.5e-2");
     assert_eq(tokenize_bytes_at(source, "tokens.plum"), tokenize_at(source, "tokens.plum"));

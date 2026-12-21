@@ -198,9 +198,21 @@ let byte_scan_hex (bytes: Bytes) (size: Int) (pos: Int) (end: Int) (value: Int):
         if digit < 0 { -1 } else { byte_scan_hex(bytes, size, pos + 1, end, value * 16 + digit) }
     }
 
-let byte_unicode_escape_end (bytes: Bytes) (size: Int) (pos: Int) (limit: Int): Int =
-    if pos >= size || pos >= limit || byte_lookahead(bytes, size, pos) == 125 { pos }
-    else { byte_unicode_escape_end(bytes, size, byte_unit_end(bytes, size, pos), limit) }
+// A continuation after a digit fails the next digit read. The closing
+// brace also needs to be a single-byte source unit.
+let byte_scan_unicode_escape (bytes: Bytes) (size: Int) (pos: Int) (digits: Int) (value: Int): Int =
+    if pos >= size { -1 }
+    else {
+        let c = bytes_at_raw(bytes, pos);
+        if c == 125 && digits > 0 && byte_lookahead(bytes, size, pos) == 125 {
+            pack_escape(value, digits + 3)
+        } else if digits == 6 { -1 }
+        else {
+            let digit = ascii_hex_digit(c);
+            if digit < 0 { -1 }
+            else { byte_scan_unicode_escape(bytes, size, pos + 1, digits + 1, value * 16 + digit) }
+        }
+    }
 
 let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (slash: Int): Int =
     if pos >= size { byte_escape_error(ctx, slash, "incomplete escape sequence") }
@@ -227,14 +239,9 @@ let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (sl
                 if pos + 1 >= size || byte_lookahead(bytes, size, pos + 1) != 123 {
                     byte_escape_error(ctx, slash, "\\u escape must use the form \\u{...}")
                 } else {
-                    let hex_end = byte_unicode_escape_end(bytes, size, pos + 2, pos + 9);
-                    let count = hex_end - (pos + 2);
-                    let code = if count > 0 && count <= 6 && hex_end < size
-                        && byte_lookahead(bytes, size, hex_end) == 125 {
-                            byte_scan_hex(bytes, size, pos + 2, hex_end, 0)
-                        }
-                    else { -1 };
-                    if code < 0 {
+                    let escape = byte_scan_unicode_escape(bytes, size, pos + 2, 0, 0);
+                    let code = escape / escape_width_base;
+                    if escape < 0 {
                         byte_escape_error(
                             ctx,
                             slash,
@@ -242,7 +249,7 @@ let byte_scan_escape (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int) (sl
                         )
                     } else if code > 1114111 || (code >= 55296 && code <= 57343) {
                         byte_escape_error(ctx, slash, "\\u escape is not a Unicode scalar value")
-                    } else { pack_escape(code, hex_end + 1 - pos) }
+                    } else { escape }
                 }
             },
             _ => byte_escape_error(
