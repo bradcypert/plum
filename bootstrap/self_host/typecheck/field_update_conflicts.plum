@@ -1,0 +1,80 @@
+use diagnostic;
+use parser;
+
+struct WrittenFieldPath {
+    index: Int,
+    exact: Bool
+}
+
+// The map records the first write at or below each path prefix.
+// Exact writes conflict with either kind of entry; descendant writes
+// conflict only with an earlier exact write to the same prefix.
+let check_field_update_conflicts (fields: Array[parser.FieldInitNode]): Unit = {
+    if fields.len() < 2 { () }
+    else {
+        let mut seen: Map[String, WrittenFieldPath] = Map.new(());
+        for i in 0..fields.len() {
+            seen = record_field_path(fields, i, fields[i].name, 0, seen);
+        }
+    }
+}
+
+let record_field_path
+    (fields: Array[parser.FieldInitNode])
+    (index: Int)
+    (prefix: String)
+    (depth: Int)
+    (seen: Map[String, WrittenFieldPath]): Map[String, WrittenFieldPath]
+= {
+    let path = fields[index].extra_path;
+    let exact = depth == path.len();
+    let next = match Map.get(seen, prefix) {
+        Some(first) => {
+            if exact || first.exact {
+                fail_conflicting_field_update(fields[first.index], fields[index])
+            };
+            seen
+        },
+        None => Map.insert(seen, prefix, WrittenFieldPath { index: index, exact: exact }),
+    };
+    if exact { next }
+    else { record_field_path(fields, index, "${prefix}.${path[depth].name}", depth + 1, next) }
+}
+
+let field_write_location (field: parser.FieldInitNode): Option[diagnostic.Location] = {
+    let path = field.extra_path;
+    let end = if Array.is_empty(path) { field.offset + String.char_len(field.name) }
+    else {
+        let last = path[path.len() - 1];
+        last.offset + String.char_len(last.name)
+    };
+    type_error_location(field.offset, Some(end))
+}
+
+let fail_conflicting_field_update
+    (earlier: parser.FieldInitNode)
+    (later: parser.FieldInitNode): Unit
+= {
+    let previous = parser.field_init_path(earlier);
+    let path = parser.field_init_path(later);
+    let related = match field_write_location(earlier) {
+        Some(loc) => [
+            diagnostic.RelatedLocation {
+                location: loc,
+                message: "Earlier update to `${previous}`"
+            }
+        ],
+        None => [],
+    };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "CONFLICTING_FIELD_UPDATE",
+        message: "field update `${path}` conflicts with earlier update `${previous}`",
+        location: field_write_location(later),
+        data: JsonObject([
+            JsonEntry { key: "path", value: JsonString(path) },
+            JsonEntry { key: "previousPath", value: JsonString(previous) },
+        ]),
+        fix: None,
+        related: related,
+    })
+}

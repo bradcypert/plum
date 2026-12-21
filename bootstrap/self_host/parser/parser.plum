@@ -3403,10 +3403,11 @@ let render_expr (e: PExpr): String = match e {
     ESelect(arms, _) => sexpr(Array.concat(["select"], Array.map(arms, |a| render_select_arm(a)))),
 }
 
-let render_field_init (f: FieldInitNode): String = {
-    let key = Array.fold(f.extra_path, f.name, |acc, seg| acc.concat(".").concat(seg.name));
-    key.concat("=").concat(render_expr(f.value))
-}
+pub let field_init_path (field: FieldInitNode): String =
+    Array.fold(field.extra_path, field.name, |prefix, seg| "${prefix}.${seg.name}")
+
+let render_field_init (f: FieldInitNode): String =
+    field_init_path(f).concat("=").concat(render_expr(f.value))
 
 let render_block (b: PBlock): String = {
     let stmt_strs = Array.map(b.stmts, |s| render_stmt(s));
