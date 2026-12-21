@@ -39,14 +39,17 @@ let byte_offset_to_character (bytes: Bytes) (end: Int) (at: Int) (count: Int): I
 
 // Byte positions belong to the scanned fragment. The context supplies
 // its source-unit base and the original source for diagnostics.
+let diagnostic_offset (bytes: Bytes) (pos: Int): Int =
+    byte_offset_to_character(bytes, pos, 0, 0)
+
 let fail_byte (ctx: LexContext) (bytes: Bytes) (pos: Int) (msg: String): Unit =
-    fail_lex(ctx, byte_offset_to_character(bytes, pos, 0, 0), msg)
+    fail_lex(ctx, diagnostic_offset(bytes, pos), msg)
 
 let byte_escape_error (ctx: LexContext) (bytes: Bytes) (slash: Int) (msg: String): Int =
-    escape_error(ctx, byte_offset_to_character(bytes, slash, 0, 0), msg)
+    escape_error(ctx, diagnostic_offset(bytes, slash), msg)
 
 let fail_byte_integer_range (ctx: LexContext) (bytes: Bytes) (pos: Int) (text: String): Unit =
-    fail_integer_range(ctx, byte_offset_to_character(bytes, pos, 0, 0), text)
+    fail_integer_range(ctx, diagnostic_offset(bytes, pos), text)
 
 let read_byte_float (ctx: LexContext) (bytes: Bytes) (pos: Int) (end: Int): Float = {
     let text = byte_number_text(bytes, pos, end);
@@ -58,7 +61,7 @@ let read_byte_float (ctx: LexContext) (bytes: Bytes) (pos: Int) (end: Int): Floa
 }
 
 let unexpected_byte (ctx: LexContext) (bytes: Bytes) (pos: Int) (text: String): Token =
-    unexpected_char(ctx, byte_offset_to_character(bytes, pos, 0, 0), text)
+    unexpected_char(ctx, diagnostic_offset(bytes, pos), text)
 
 let ascii_hex_digit (byte: Int): Int =
     if ascii_digit(byte) { byte - 48 }
@@ -590,7 +593,7 @@ pub let test_byte_relex_matches_token_boundaries (): Unit = {
             path: "<source>",
             base: 0
         };
-        let expected = tokenize_spanned(source);
+        let expected = tokenize_chars_at(source, ctx.path, source_chars(source));
         let mut at = 0;
         let mut offset = 0;
         for i in 0..expected.starts.len() {
