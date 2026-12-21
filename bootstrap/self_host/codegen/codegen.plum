@@ -4764,7 +4764,9 @@ let cg_fn_call_real
                     a.vals,
                     if merge_arrays { 2 } else if permute || slice || bytes_concat || string_reverse
                         || byte_range || name == "plum__string_pad_raw"
-                        || sym == "@plum_str_append_scalar" { 1 } else { 0 },
+                        || sym == "@plum_str_append_scalar" || sym == "@plum_str_append_array_range" {
+                            1
+                        } else { 0 },
                     ""
                 )
             } else { "" }
@@ -5032,6 +5034,9 @@ let cg_runtime_fn (module_name: String) (name: String): Option[String] =
     else if name == "parse_float_raw" { Some("@plum_parse_float_raw") }
     else if module_name == "lexer" && name == "plum__lexer_append_scalar_raw" {
         Some("@plum_str_append_scalar")
+    }
+    else if module_name == "lexer" && name == "plum__lexer_append_run_raw" {
+        Some("@plum_str_append_array_range")
     }
     else { None }
 
