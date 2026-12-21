@@ -179,4 +179,16 @@ pub let test_byte_tokens_match_source_unit_offsets (): Unit = {
         .concat("$").concat("{abc}λ").concat("$").concat("{xyz}\" @f 000_42 1.e2 7.5e-2");
     assert_eq(tokenize_bytes_at(source, "tokens.plum"), tokenize_at(source, "tokens.plum"));
     assert_eq(tokenize_bytes_at("// 🐦\r\n", "empty.plum"), [TokEof]);
+
+    // The first newline and the apparent escape, quote, and interpolation
+    // markers carry continuation bytes. They remain comment or literal text.
+    let comment = str_of_bytes_raw(Bytes.from_array([47, 47, 10, 128, 64, 13, 10]));
+    let literal = str_of_bytes_raw(Bytes.from_array([34, 92, 128, 34, 129, 36, 130, 123, 34]));
+    let grouped = comment.concat(literal);
+    assert_eq(tokenize_bytes_at(grouped, "grouped.plum"), tokenize_at(grouped, "grouped.plum"));
+}
+
+pub let test_byte_tokens_match_operator_spellings (): Unit = {
+    let source = "( ) { } [ ] , ; : . .. = == => ! != < <= << > >= >> + - -> * / % ^ ~ & && | |> ||";
+    assert_eq(tokenize_bytes_at(source, "operators.plum"), tokenize_at(source, "operators.plum"));
 }
