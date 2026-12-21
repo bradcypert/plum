@@ -206,8 +206,6 @@ let fail_lex_at (ctx: LexContext) (offset: Int) (width: Option[Int]) (msg: Strin
 
 // --- Numbers ---
 
-struct LexResult { token: Token, next_pos: Int }
-
 let scan_digit_run (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
     else if is_digit_char(chars[pos]) || chars[pos] == "_" { scan_digit_run(chars, pos + 1) }
@@ -290,18 +288,9 @@ let read_integer_literal (ctx: LexContext) (chars: Array[String]) (pos: Int) (en
     magnitude
 }
 
-let lex_number (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult = {
-    let int_end = scan_digit_run(chars, pos);
-    let end = scan_number_suffix(chars, int_end);
-    if end == int_end {
-        LexResult { token: TokInt(read_integer_literal(ctx, chars, pos, end)), next_pos: end }
-    } else {
-        let value = read_float_literal(ctx, chars, pos, end);
-        LexResult { token: TokFloat(value), next_pos: end }
-    }
-}
-
 // --- Strings (including `${...}` interpolation) ---
+
+struct StringLexResult { token: Token, next_pos: Int }
 
 let hex_digit (c: String): Int = match c {
     "0" => 0,
@@ -474,12 +463,12 @@ let finish_string
     (pieces: Array[InterpPiece])
     (acc: String)
     (has_interp: Bool)
-    (next_pos: Int): LexResult
+    (next_pos: Int): StringLexResult
 =
     if has_interp {
-        LexResult { token: TokInterpStr(pieces.push(PieceLiteral(acc))), next_pos: next_pos }
+        StringLexResult { token: TokInterpStr(pieces.push(PieceLiteral(acc))), next_pos: next_pos }
     }
-    else { LexResult { token: TokStr(acc), next_pos: next_pos } }
+    else { StringLexResult { token: TokStr(acc), next_pos: next_pos } }
 
 let scan_literal_run (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
@@ -507,7 +496,7 @@ let scan_string_body
     (pos: Int)
     (acc: String)
     (pieces: Array[InterpPiece])
-    (has_interp: Bool): LexResult
+    (has_interp: Bool): StringLexResult
 = {
     let end = scan_literal_run(chars, pos);
     if end >= chars.len() {
@@ -538,7 +527,7 @@ let scan_string_body
     }
 }
 
-let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
+let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): StringLexResult =
     scan_string_body(ctx, pos, chars, pos + 1, "", [], false)
 
 // --- Identifiers and keywords ---
@@ -711,56 +700,6 @@ let token_start (chars: Array[String]) (pos: Int): TokenStart =
         else { OperatorStart }
     }
 
-let lex_one (ctx: LexContext) (chars: Array[String]) (pos: Int): LexResult =
-    match token_start(chars, pos) {
-        EndOfInput => LexResult { token: TokEof, next_pos: pos },
-        NumberStart => lex_number(ctx, chars, pos),
-        StringStart => lex_string(ctx, chars, pos),
-        BuiltinStart => {
-            let end = scan_builtin_end(ctx, chars, pos);
-            LexResult { token: TokBuiltin(slice_chars(chars, pos + 1, end)), next_pos: end }
-        },
-        IdentStart => {
-            let end = scan_ident_chars(chars, pos);
-            LexResult { token: keyword_or_ident(slice_chars(chars, pos, end)), next_pos: end }
-        },
-        OperatorStart => {
-            let token = lex_operator(ctx, chars, pos);
-            LexResult { token: token, next_pos: pos + operator_width(token) }
-        },
-    }
-
-// `let mut`/`for` (a bounded loop, NOT the original's unbounded
-// self-recursion) — a real, deliberate workaround, not just a style
-// preference: see DESIGN.md's "Array push scaling bug" section for the
-// full story. `acc` threaded through a recursive function's own
-// PARAMETER (the original shape) can NEVER be marked reuse-eligible by
-// `plum-ir::fbip`'s `known_heap` analysis (a parameter is never
-// provably uniquely owned without a type checker at that stage) — every
-// `.push()` fell back to a fresh allocation + full copy AND leaked the
-// previous cell outright (never decremented), making `tokenize` alone
-// enough to OOM-kill a process on a real, only-few-KB source file. A
-// `let mut` LOCAL, reassigned via `for`'s own body, DOES get tracked
-// (`EmptyArray`'s own `is_syntactically_heap` case), so this shape
-// reaches the genuinely fixed, real-amortized-growth `Array.push()`
-// path. An attempted compiler-level fix for the parameter case (seeding
-// `known_heap` with parameters PROVEN array-shaped by their own body's
-// use) was tried and REVERTED the same session after it caused a real
-// crash elsewhere (a parameter can be array-shaped and still be an
-// unsafe-to-reuse alias — syntactic shape alone isn't enough proof) —
-// see `plum-ir::fbip::optimize_program`'s own doc comment for the full
-// story, so this file stays on the `let mut`+`for` workaround for now,
-// not the more natural recursive shape every OTHER `_acc`-suffixed
-// helper here uses. `chars.len() + 1` is a safe upper bound on
-// iteration count — `lex_one` always advances `pos` by at least one
-// character per token (the same invariant the original recursion
-// relied on implicitly to terminate at all), so there are never more
-// tokens than characters, plus one more iteration to actually observe
-// `TokEof` and stop; `done` makes every iteration past the real
-// stopping point a cheap no-op rather than continuing to scan
-// (harmless — `skip_ws_and_comments`/`lex_one` at `pos >= chars.len()`
-// would keep re-observing `TokEof` forever otherwise, appending it
-// repeatedly).
 pub let tokenize (source: String): Array[Token] = tokenize_at(source, "<source>")
 
 pub let tokenize_at (source: String) (path: String): Array[Token] =
@@ -780,7 +719,7 @@ pub let tokenize_at (source: String) (path: String): Array[Token] =
 // ever needs a byte offset.
 //
 // `ends` is what makes the token stream LOSSLESS, and it costs one
-// field: `lex_one` already computes where a token stops. With both
+// field. The scanner already computes where a token stops. With both
 // ends recorded, everything the lexer throws away -- comments, blank
 // lines, indentation -- is exactly the GAP between one token's end and
 // the next one's start, and can be read straight back out of the
@@ -881,12 +820,42 @@ let tokenize_chars
     let mut starts = [];
     let mut ends = [];
     let mut done = false;
+    // Each token advances by at least one source unit. Allow a final
+    // iteration for EOF and keep the token and span arrays in local slots.
     for tok_step in 0..(size + 1) {
         if !done {
             let start = skip_ws_and_comments(chars, pos);
-            let r = lex_one(ctx, chars, start);
-            pos = r.next_pos;
-            acc = acc.push(r.token);
+            let token = match token_start(chars, start) {
+                EndOfInput => {
+                    pos = start;
+                    TokEof
+                },
+                NumberStart => {
+                    let int_end = scan_digit_run(chars, start);
+                    pos = scan_number_suffix(chars, int_end);
+                    if pos == int_end { TokInt(read_integer_literal(ctx, chars, start, pos)) }
+                    else { TokFloat(read_float_literal(ctx, chars, start, pos)) }
+                },
+                StringStart => {
+                    let result = lex_string(ctx, chars, start);
+                    pos = result.next_pos;
+                    result.token
+                },
+                BuiltinStart => {
+                    pos = scan_builtin_end(ctx, chars, start);
+                    TokBuiltin(slice_chars(chars, start + 1, pos))
+                },
+                IdentStart => {
+                    pos = scan_ident_chars(chars, start);
+                    keyword_or_ident(slice_chars(chars, start, pos))
+                },
+                OperatorStart => {
+                    let operator = lex_operator(ctx, chars, start);
+                    pos = start + operator_width(operator);
+                    operator
+                },
+            };
+            acc = acc.push(token);
             if record_spans {
                 // EOF is empty at the end of the final trivia gap.
                 starts = starts.push(source_offset + start);
