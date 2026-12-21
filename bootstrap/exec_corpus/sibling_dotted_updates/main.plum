@@ -1,0 +1,73 @@
+struct Address[T] {
+    name: T,
+    city: T,
+    note: T
+}
+
+struct Profile[T] { address: Address[T], rank: Int }
+
+struct User[T] { profile: Profile[T], score: Int }
+
+struct Point { x: Int }
+
+struct Inner[T] { count: Int, value: T }
+
+struct Outer[T] { inner: Inner[T], score: (T) -> Int }
+
+struct Counter { inner: Point, score: Int }
+
+let preserve_source_binding (): Unit = {
+    let base = Counter { inner: Point { x: 7 }, score: 9 };
+    let __partial_value0 = 41;
+    let updated = Counter {
+        inner.x: 1,
+        score: __partial_value0,
+        ..base
+    };
+    println(updated.score.to_string())
+}
+
+let spread_seeds_later_field (): Unit = {
+    let base = Outer { inner: Inner { count: 1, value: Point { x: 3 } }, score: |p| 0 };
+    let updated = Outer {
+        inner.count: 2,
+        score: |p| p.x,
+        ..base
+    };
+    println(updated.score(updated.inner.value).to_string())
+}
+
+let trace[T] (label: String) (value: T): T = {
+    println(label);
+    value
+}
+
+let main (): Unit = {
+    let base = User {
+        profile: Profile {
+            address: Address {
+                name: "old name",
+                city: "old city",
+                note: "keep me"
+            },
+            rank: 0
+        },
+        score: 0
+    };
+    let updated: User[String] = User {
+        profile.address.name: trace("name", "Ada"),
+        score: trace("score", 2),
+        profile.rank: trace("rank", 7),
+        profile.address.city: trace("city", "Paris"),
+        ..trace("base", base)
+    };
+    println(updated.profile.address.name);
+    println(updated.profile.address.city);
+    println(updated.profile.address.note);
+    println(updated.profile.rank.to_string());
+    println(updated.score.to_string());
+    println(base.profile.address.name);
+    println(base.profile.address.city);
+    spread_seeds_later_field();
+    preserve_source_binding()
+}

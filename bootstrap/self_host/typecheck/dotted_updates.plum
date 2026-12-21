@@ -1,110 +1,247 @@
 use parser;
 
-enum DottedUpdateResolution {
-    DottedUpdateResolved,
-    DottedUpdateBlocked,
-    DottedUpdateMissing(StructInfo, Array[ITy], Int),
+struct UpdateStep { name: String, ty: ITy }
+
+enum UpdatePathResolution {
+    UpdatePathResolved(Array[UpdateStep]),
+    UpdateFieldMissing(StructInfo, Array[ITy], Int),
+    UpdateFieldPrivate(StructInfo, String),
+    UpdateTypePrivate(StructInfo),
+    UpdateNotStruct(Int),
 }
 
-let resolve_dotted_update
+let update_path (field: parser.FieldInitNode): Array[parser.FieldPathSegment] =
+    [parser.FieldPathSegment { name: field.name, offset: field.offset }].concat(field.extra_path)
+
+let resolve_update_path
     (p2: Program2)
     (info: StructInfo)
     (args: Array[ITy])
     (path: Array[parser.FieldPathSegment])
-    (index: Int)
-    (replacement: Option[(Int, String)]): DottedUpdateResolution
+    (steps: Array[UpdateStep]): UpdatePathResolution
 = {
-    let name = match replacement {
-        Some((at, name)) if at == index => name,
-        _ => path[index].name,
-    };
+    let index = steps.len();
+    let name = path[index].name;
     match Array.find(info.fields, |field| field.name == name) {
-        None => DottedUpdateMissing(info, args, index),
+        None => UpdateFieldMissing(info, args, index),
         Some(field) => if !type_is_visible(p2.current, info.module, field.is_pub) {
-            DottedUpdateBlocked
-        } else if index + 1 == path.len() {
-            DottedUpdateResolved
+            UpdateFieldPrivate(info, name)
         } else {
-            match field.ty {
-                // Diagnostics use the declared identity. A fix must also
-                // survive the name lookup of the synthesized nested literal.
-                ITStruct(inner_name, inner_args) => match find_struct(p2.ctx, inner_name) {
-                    Some(inner) if type_is_visible(p2.current, inner.module, inner.is_pub)
-                        && !ctx_is_handle(p2.ctx, inner_name)
-                        && (
-                            Option.is_none(replacement)
-                                || best_type_name(p2.ctx, p2.current, inner_name)
-                                == Some(inner_name)
-                        ) => {
-                            let next_args = Array.map(
-                                inner_args,
-                                |arg| instantiate_template(info.generics, args, arg)
-                            );
-                            resolve_dotted_update(
-                                p2,
-                                inner,
-                                next_args,
-                                path,
-                                index + 1,
-                                replacement
-                            )
+            let ty = instantiate_template(info.generics, args, field.ty);
+            let next = steps.push(UpdateStep { name: name, ty: ty });
+            if next.len() == path.len() { UpdatePathResolved(next) }
+            else {
+                // Only a declared struct field can be traversed. A field
+                // declared as a type parameter is not a dotted update target.
+                match (field.ty, ty) {
+                    (ITStruct(_, _), ITStruct(inner_name, inner_args)) =>
+                        match find_struct(p2.ctx, inner_name) {
+                            Some(inner) if !ctx_is_handle(p2.ctx, inner_name) =>
+                                if type_is_visible(p2.current, inner.module, inner.is_pub) {
+                                    resolve_update_path(p2, inner, inner_args, path, next)
+                                } else { UpdateTypePrivate(inner) },
+                            _ => UpdateNotStruct(index),
                         },
-                    _ => DottedUpdateBlocked,
-                },
-                _ => DottedUpdateBlocked,
+                    _ => UpdateNotStruct(index),
+                }
             }
         },
     }
 }
 
-let check_dotted_update
-    (p2: Program2)
-    (info: StructInfo)
+let update_field_site
     (field: parser.FieldInitNode)
-    (fields: Array[parser.FieldInitNode])
-    (expected: Option[ITy]): Unit
+    (segment: parser.FieldPathSegment): FieldNameSite
 = {
-    let path = [parser.FieldPathSegment { name: field.name, offset: field.offset }]
-        .concat(field.extra_path);
-    let args = match expected {
-        Some(ITStruct(name, args)) if name == info.name => args,
-        _ => Array.map(info.generics, |name| ITParam(name)),
+    let edit = match field.value {
+        EIdent(name, offset) if Array.is_empty(field.extra_path)
+            && name == segment.name && offset == segment.offset => ExpandShorthand,
+        _ => RenameField,
     };
-    match resolve_dotted_update(p2, info, args, path, 0, None) {
-        DottedUpdateMissing(owner, receiver_args, index) => {
-            let segment = path[index];
-            let can_replace = |candidate: String| {
-                let root = if index == 0 { candidate } else { field.name };
-                // Each written path lowers to an assignment of its outer field.
-                let overlaps = Array.any(
-                    fields,
-                    |other| other.offset != field.offset && other.name == root
-                );
-                !overlaps
-                    && match resolve_dotted_update(
-                        p2,
-                        info,
-                        args,
-                        path,
-                        0,
-                        Some((index, candidate))
-                    ) {
-                        DottedUpdateResolved => true,
-                        _ => false,
-                    }
-            };
-            fail_unknown_field(
-                p2.current,
-                owner,
-                ITStruct(owner.name, receiver_args),
-                FieldNameSite {
-                    name: segment.name,
-                    offset: segment.offset,
-                    edit: RenameField
-                },
-                can_replace
-            );
-        },
-        _ => (),
+    FieldNameSite {
+        name: segment.name,
+        offset: segment.offset,
+        edit: edit
     }
+}
+
+let fail_unknown_update_field
+    (p2: Program2)
+    (root: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldInitNode])
+    (field_index: Int)
+    (owner: StructInfo)
+    (owner_args: Array[ITy])
+    (segment_index: Int): Unit
+= {
+    let field = fields[field_index];
+    let path = update_path(field);
+    let segment = path[segment_index];
+    let seen = index_field_writes(fields, field_index);
+    fail_unknown_field(
+        p2.current,
+        owner,
+        diagnostic_struct_type(owner, owner_args, subst_empty(())),
+        update_field_site(field, segment),
+        |candidate| {
+            let replacement = parser.FieldPathSegment { name: candidate, offset: segment.offset };
+            let fixed_path = Array.set(path, segment_index, replacement);
+            let fixed_field = parser.FieldInitNode {
+                name: fixed_path[0].name,
+                extra_path: Array.slice(fixed_path, 1, fixed_path.len()),
+                ..field
+            };
+            match record_field_path(fixed_field, field_index, fixed_field.name, 0, seen) {
+                Err(_) => false,
+                Ok(_) => match resolve_update_path(p2, root, args, fixed_path, []) {
+                    UpdatePathResolved(_) => true,
+                    _ => false,
+                },
+            }
+        }
+    )
+}
+
+let checked_update_path
+    (p2: Program2)
+    (root: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldInitNode])
+    (field_index: Int): Array[UpdateStep]
+= {
+    let path = update_path(fields[field_index]);
+    match resolve_update_path(p2, root, args, path, []) {
+        UpdatePathResolved(steps) => steps,
+        UpdateFieldMissing(owner, owner_args, segment_index) => {
+            fail_unknown_update_field(
+                p2,
+                root,
+                args,
+                fields,
+                field_index,
+                owner,
+                owner_args,
+                segment_index
+            );
+            []
+        },
+        UpdateFieldPrivate(owner, name) => {
+            check_field_visible(p2.ctx, p2.current, owner.name, name);
+            []
+        },
+        UpdateTypePrivate(info) => {
+            check_type_visible(p2.current, info.module, info.is_pub, "struct", info.name);
+            []
+        },
+        UpdateNotStruct(index) => {
+            let name = path[index].name;
+            fail_tc("'${name}.${path[index + 1].name}' needs '${name}' to be a struct");
+            []
+        },
+    }
+}
+
+struct TypedUpdate { steps: Array[UpdateStep], value: TExpr }
+
+let infer_dotted_struct_update
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (root: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldInitNode])
+    (base: parser.PExpr): InferResult
+= {
+    let mut updates: Array[TypedUpdate] = [];
+    let mut subst = acc;
+    let mut fresh_state = state;
+    let mut spread: Option[TExpr] = None;
+    let lit_ty = ITStruct(root.name, args);
+    for i in 0..fields.len() {
+        let steps = checked_update_path(
+            p2,
+            root,
+            Array.map(args, |ty| subst_apply(subst, ty)),
+            fields,
+            i
+        );
+        let leaf = steps[steps.len() - 1];
+        let value = infer_struct_field_value(p2, fresh_state, env, subst, fields[i].value, leaf.ty);
+        subst = unify_struct_field_value(leaf.name, leaf.ty, value);
+        fresh_state = value.state;
+        updates = updates.push(TypedUpdate { steps: steps, value: value.texpr });
+        // The spread's type constrains later initializers once the first
+        // dotted field needs it. Its value is still evaluated last.
+        if Option.is_none(spread) && !Array.is_empty(fields[i].extra_path) {
+            let br = infer_expr(p2, fresh_state, env, subst, base);
+            subst = unify_struct_spread(lit_ty, br);
+            fresh_state = br.state;
+            spread = Some(br.texpr);
+        };
+    };
+    match spread {
+        None => ir_unsupported(subst, fresh_state, "missing dotted update"),
+        Some(base_value) => {
+            let ty = subst_apply(subst, lit_ty);
+            // Evaluate source values in order, then evaluate the spread once.
+            // The nested copies use only references to those saved values.
+            let values = Array.map(updates, |update| update.value).push(base_value);
+            let captured = capture_values(values, subst, fresh_state, 0, [], []);
+            let field_refs = Array.slice(captured.refs, 0, fields.len());
+            let writes = Array.map(
+                Array.zip(updates, field_refs),
+                |pair| TypedUpdate { steps: pair.first.steps, value: pair.second }
+            );
+            let base_ref = captured.refs[fields.len()];
+            let result = lower_dotted_updates(root.name, ty, base_ref, writes, 0, subst);
+            let starts = Array.map(fields, |field| field.offset).push(current_err_offset(()));
+            ir_leaf(ty, subst, captured.state, TBlockE(TBlock {
+                stmts: captured.stmts,
+                tail: Some(result),
+                starts: starts
+            }))
+        },
+    }
+}
+
+let lower_dotted_updates
+    (owner: String)
+    (ty: ITy)
+    (base: TExpr)
+    (writes: Array[TypedUpdate])
+    (depth: Int)
+    (subst: Subst): TExpr
+= {
+    let mut groups: Map[String, Array[TypedUpdate]] = Map.new(());
+    let mut names = [];
+    for write in writes {
+        let name = write.steps[depth].name;
+        match Map.get(groups, name) {
+            Some(group) => {
+                groups = Map.insert(groups, name, group.push(write));
+            },
+            None => {
+                groups = Map.insert(groups, name, [write]);
+                names = names.push(name);
+            },
+        };
+    };
+    let fields = Array.map(names, |name| {
+        let group = Option.unwrap_or(Map.get(groups, name), []);
+        let first = group[0];
+        let value = if first.steps.len() == depth + 1 { first.value }
+        else {
+            let child_ty = subst_apply(subst, first.steps[depth].ty);
+            let child_name = match child_ty {
+                ITStruct(name, _) => name,
+                _ => ""
+            };
+            let child = TExpr { ty: child_ty, node: TFieldGet(base, name) };
+            lower_dotted_updates(child_name, child_ty, child, group, depth + 1, subst)
+        };
+        TFieldInit { name: name, value: value }
+    });
+    TExpr { ty: ty, node: TStructLit(owner, fields, Some(base)) }
 }
