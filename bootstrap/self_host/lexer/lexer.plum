@@ -14,7 +14,7 @@
 // byte for byte, for every corpus fixture.
 //
 // **Validate via the NATIVE build, not `plum run`**: this file's
-// `render_token`/`lex_operator`/`keyword_or_ident` are each one wide
+// `render_token`/`lex_operator` are each one wide
 // `match`/`if`-chain (50+ arms for `render_token`) evaluated freshly
 // PER TOKEN — found empirically, not by inspection, while validating
 // against the corpus: `plum run` genuinely stack-overflows on some
@@ -159,10 +159,8 @@ let ascii_ident_start (byte: Int): Bool =
 
 let is_digit_char (c: String): Bool = ascii_digit(ascii_char_byte(c))
 
-let is_ident_continue_char (c: String): Bool = {
-    let byte = ascii_char_byte(c);
+let ascii_ident_continue (byte: Int): Bool =
     ascii_ident_start(byte) || ascii_digit(byte)
-}
 
 // --- Whitespace/comment skipping ---
 
@@ -534,31 +532,54 @@ let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): StringLexRes
 
 let scan_ident_chars (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
-    else if is_ident_continue_char(chars[pos]) { scan_ident_chars(chars, pos + 1) }
+    else if ascii_ident_continue(ascii_char_byte(chars[pos])) { scan_ident_chars(chars, pos + 1) }
     else { pos }
 
-let keyword_or_ident (text: String): Token = match text {
-    "let" => TokLet,
-    "mut" => TokMut,
-    "fn" => TokFn,
-    "struct" => TokStruct,
-    "enum" => TokEnum,
-    "match" => TokMatch,
-    "if" => TokIf,
-    "else" => TokElse,
-    "for" => TokFor,
-    "in" => TokIn,
-    "pub" => TokPub,
-    "use" => TokUse,
-    "mod" => TokMod,
-    "extern" => TokExtern,
-    "unsafe" => TokUnsafe,
-    "spawn" => TokSpawn,
-    "select" => TokSelect,
-    "true" => TokTrue,
-    "false" => TokFalse,
-    "_" => TokUnderscore,
-    _ => TokIdent(text),
+let max_keyword_length = 6
+
+let keyword_byte_base = 1000
+
+// Each group is one ASCII byte in decimal. Up to six nonzero bytes
+// encode the complete spelling without collisions or a length field.
+// TokEof is the private lookup's miss value.
+let keyword_token (code: Int): Token = match code {
+    108_101_116 => TokLet, // let
+    109_117_116 => TokMut, // mut
+    102_110 => TokFn, // fn
+    115_116_114_117_099_116 => TokStruct, // struct
+    101_110_117_109 => TokEnum, // enum
+    109_097_116_099_104 => TokMatch, // match
+    105_102 => TokIf, // if
+    101_108_115_101 => TokElse, // else
+    102_111_114 => TokFor, // for
+    105_110 => TokIn, // in
+    112_117_098 => TokPub, // pub
+    117_115_101 => TokUse, // use
+    109_111_100 => TokMod, // mod
+    101_120_116_101_114_110 => TokExtern, // extern
+    117_110_115_097_102_101 => TokUnsafe, // unsafe
+    115_112_097_119_110 => TokSpawn, // spawn
+    115_101_108_101_099_116 => TokSelect, // select
+    116_114_117_101 => TokTrue, // true
+    102_097_108_115_101 => TokFalse, // false
+    95 => TokUnderscore, // _
+    _ => TokEof,
+}
+
+let identifier_width_base = 8
+
+// Encode the spelling and its width in one Int. A zero result means
+// the first seven units are part of a name longer than any keyword.
+let scan_short_identifier
+    (chars: Array[String]) (start: Int) (pos: Int) (code: Int): Int
+= {
+    let byte = if pos < chars.len() { ascii_char_byte(chars[pos]) } else { -1 };
+    let width = pos - start;
+    if !ascii_ident_continue(byte) { code * identifier_width_base + width }
+    else if width == max_keyword_length { 0 }
+    else {
+        scan_short_identifier(chars, start, pos + 1, code * keyword_byte_base + byte)
+    }
 }
 
 // `@name` -- a COMPILE-TIME builtin, and the sigil is the point.
@@ -846,8 +867,17 @@ let tokenize_chars
                     TokBuiltin(slice_chars(chars, start + 1, pos))
                 },
                 IdentStart => {
-                    pos = scan_ident_chars(chars, start);
-                    keyword_or_ident(slice_chars(chars, start, pos))
+                    let short = scan_short_identifier(chars, start, start, 0);
+                    if short == 0 {
+                        pos = scan_ident_chars(chars, start + max_keyword_length + 1);
+                        TokIdent(slice_chars(chars, start, pos))
+                    } else {
+                        pos = start + short % identifier_width_base;
+                        match keyword_token(short / identifier_width_base) {
+                            TokEof => TokIdent(slice_chars(chars, start, pos)),
+                            keyword => keyword,
+                        }
+                    }
                 },
                 OperatorStart => {
                     let operator = lex_operator(ctx, chars, start);
@@ -1505,7 +1535,7 @@ pub let test_ascii_identifier_classification (): Unit = {
         let start = letters.contains(text) || text == "_";
         let digit = digits.contains(text);
         assert_eq(ascii_ident_start(ascii_char_byte(text)), start);
-        assert_eq(is_ident_continue_char(text), start || digit);
+        assert_eq(ascii_ident_continue(ascii_char_byte(text)), start || digit);
         assert_eq(is_digit_char(text), digit);
         assert_eq(is_capitalized(text), upper.contains(text));
     };
@@ -1726,6 +1756,39 @@ pub let test_ident_at_token_boundaries (): Unit = {
         ident_span_at(raw_prefix.concat("name other"), 8),
         Some(IdentSpan { name: "name", start: 6 })
     );
+}
+
+pub let test_keyword_scanners_agree (): Unit = {
+    let keywords = "let mut fn struct enum match if else for in pub use mod extern unsafe spawn select true false _";
+    assert_eq(tokenize(keywords), [
+        TokLet,
+        TokMut,
+        TokFn,
+        TokStruct,
+        TokEnum,
+        TokMatch,
+        TokIf,
+        TokElse,
+        TokFor,
+        TokIn,
+        TokPub,
+        TokUse,
+        TokMod,
+        TokExtern,
+        TokUnsafe,
+        TokSpawn,
+        TokSelect,
+        TokTrue,
+        TokFalse,
+        TokUnderscore,
+        TokEof
+    ]);
+    for word in keywords.split(" ") {
+        assert_eq(ident_at(word, 0), "");
+        let name = word.concat("1");
+        assert_eq(tokenize(name), [TokIdent(name), TokEof]);
+        assert_eq(ident_at(name, word.len()), name);
+    };
 }
 
 pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
