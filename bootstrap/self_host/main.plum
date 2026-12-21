@@ -6008,7 +6008,7 @@ let main (): Unit = {
         match source_read_path(argv[1]) {
             Err(e) => println("failed to read file: ".concat(e)),
             Ok(src) if argv[0] == "tokens" || argv[0] == "dump-tokens" =>
-                println(lexer.render_tokens(lexer.tokenize_at(src, argv[1]))),
+                println(lexer.render_tokens(lexer.tokenize_bytes_at(src, argv[1]))),
             Ok(src) => {
                 // Same source context the project path sets, so a parse
                 // error in a single file reports its location too.

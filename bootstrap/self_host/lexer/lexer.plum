@@ -273,16 +273,20 @@ let fail_integer_range (ctx: LexContext) (pos: Int) (text: String): Unit =
         "integer literal out of range: ${text} (maximum magnitude is 18446744073709551615)"
     )
 
+let integer_out_of_range (magnitude: String): Bool = {
+    let max_digits = max_integer_magnitude.len();
+    magnitude.len() > max_digits
+        || (magnitude.len() == max_digits && magnitude > max_integer_magnitude)
+}
+
 let read_integer_literal (ctx: LexContext) (chars: Array[String]) (pos: Int) (end: Int): String = {
     // Keep the normalized magnitude as text until type checking.
     let first = integer_magnitude_start(chars, pos, end);
     let magnitude = if first == end { "0" } else { number_text(chars, first, end) };
-    let max_digits = max_integer_magnitude.len();
-    if magnitude.len() > max_digits
-        || (magnitude.len() == max_digits && magnitude > max_integer_magnitude) {
-            let text = if first == pos { magnitude } else { number_text(chars, pos, end) };
-            fail_integer_range(ctx, pos, text);
-        };
+    if integer_out_of_range(magnitude) {
+        let text = if first == pos { magnitude } else { number_text(chars, pos, end) };
+        fail_integer_range(ctx, pos, text);
+    };
     magnitude
 }
 
@@ -457,16 +461,16 @@ let scan_interp_expr
         else { scan_interp_expr(ctx, open, chars, pos + 1, depth) }
     }
 
+let string_token (pieces: Array[InterpPiece]) (acc: String): Token =
+    if pieces.len() == 0 { TokStr(acc) }
+    else { TokInterpStr(pieces.push(PieceLiteral(acc))) }
+
 let finish_string
     (pieces: Array[InterpPiece])
     (acc: String)
-    (has_interp: Bool)
     (next_pos: Int): StringLexResult
 =
-    if has_interp {
-        StringLexResult { token: TokInterpStr(pieces.push(PieceLiteral(acc))), next_pos: next_pos }
-    }
-    else { StringLexResult { token: TokStr(acc), next_pos: next_pos } }
+    StringLexResult { token: string_token(pieces, acc), next_pos: next_pos }
 
 let scan_literal_run (chars: Array[String]) (pos: Int): Int =
     if pos >= chars.len() { pos }
@@ -493,17 +497,16 @@ let scan_string_body
     (chars: Array[String])
     (pos: Int)
     (acc: String)
-    (pieces: Array[InterpPiece])
-    (has_interp: Bool): StringLexResult
+    (pieces: Array[InterpPiece]): StringLexResult
 = {
     let end = scan_literal_run(chars, pos);
     if end >= chars.len() {
         fail_lex(ctx, open, "unterminated string literal");
-        finish_string(pieces, acc, has_interp, end)
+        finish_string(pieces, acc, end)
     } else {
         let literal = append_literal_run(acc, chars, pos, end);
         let marker = chars[end];
-        if marker == "\"" { finish_string(pieces, literal, has_interp, end + 1) }
+        if marker == "\"" { finish_string(pieces, literal, end + 1) }
         else if marker == "\\" {
             let escape = scan_escape(ctx, chars, end + 1, end);
             scan_string_body(
@@ -512,21 +515,20 @@ let scan_string_body
                 chars,
                 end + 1 + escape_width(escape),
                 append_escape(literal, escape),
-                pieces,
-                has_interp
+                pieces
             )
         } else {
             let from = end + 2;
             let close = scan_interp_expr(ctx, end, chars, from, 0);
             let next_pieces = pieces.push(PieceLiteral(literal))
                 .push(PieceExpr(slice_chars(chars, from, close), ctx.base + from));
-            scan_string_body(ctx, open, chars, close + 1, "", next_pieces, true)
+            scan_string_body(ctx, open, chars, close + 1, "", next_pieces)
         }
     }
 }
 
 let lex_string (ctx: LexContext) (chars: Array[String]) (pos: Int): StringLexResult =
-    scan_string_body(ctx, pos, chars, pos + 1, "", [], false)
+    scan_string_body(ctx, pos, chars, pos + 1, "", [])
 
 // --- Identifiers and keywords ---
 
