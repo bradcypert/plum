@@ -1,8 +1,13 @@
 // Width layout uses the lossless delimiter tree. A group either fits on the
 // current line or opens a four-space continuation; trivia never becomes code.
+struct WidthSource {
+    bytes: Bytes,
+    lines: Array[Int]
+}
+
 struct WidthLayout {
-    source: Source,
-    lexed: lexer.LexedSource,
+    source: WidthSource,
+    lexed: lexer.ByteLexedSource,
     closes: Map[Int, Int],
     headers: Map[Int, Int],
     flat: FlatLayout,
@@ -13,12 +18,68 @@ struct WidthLayout {
     indent: Ref[Int],
 }
 
+let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
+
+// A raw source unit containing LF and continuation bytes is not a newline.
+let collect_width_lines (bytes: Bytes) (at: Int) (lines: Array[Int]): Array[Int] =
+    if at >= bytes.len() { lines }
+    else {
+        let next = at + 1;
+        let newline = bytes_at_raw(bytes, at) == 10
+            && lexer.advance_source_units(bytes, at, 1) == next;
+        collect_width_lines(bytes, next, if newline { lines.push(next) } else { lines })
+    }
+
+let width_line_start (source: WidthSource) (byte: Int): Int =
+    source.lines[offset_index(source.lines, byte, 0, source.lines.len())]
+
+let width_line_over_limit (source: WidthSource) (byte: Int): Bool = {
+    let line = offset_index(source.lines, byte, 0, source.lines.len());
+    let start = source.lines[line];
+    let end = if line + 1 < source.lines.len() { source.lines[line + 1] - 1 }
+    else { source.bytes.len() };
+    end - start > 100 && lexer.source_units_in(source.bytes, start, end) > 100
+}
+
+let width_indent_columns (bytes: Bytes) (at: Int) (col: Int): Int =
+    if at >= bytes.len() { col }
+    else {
+        let byte = bytes_at_raw(bytes, at);
+        let next = at + 1;
+        if (byte == 32 || byte == 9) && lexer.advance_source_units(bytes, at, 1) == next {
+            width_indent_columns(bytes, next, if byte == 9 { col + 4 - col % 4 } else { col + 1 })
+        } else { col }
+    }
+
+let width_token_text (source: WidthSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
+    lexer.source_byte_text(source.bytes, lexed.byte_starts[i], lexed.byte_ends[i])
+
+let width_trivia (source: WidthSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
+    lexer.source_byte_text(
+        source.bytes,
+        if i == 0 { 0 } else { lexed.byte_ends[i - 1] },
+        lexed.byte_starts[i]
+    )
+
+let width_token_columns (source: WidthSource) (lexed: lexer.ByteLexedSource) (i: Int): Int = {
+    let start = lexed.byte_starts[i];
+    let end = lexed.byte_ends[i];
+    match lexed.tokens[i] {
+        TokStr(_) => lexer.source_units_in(source.bytes, start, end),
+        TokInterpStr(_) => lexer.source_units_in(source.bytes, start, end),
+        _ => end - start,
+    }
+}
+
 let format_width_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
-    let chars = lexer.source_chars(src);
-    let lexed = lexer.tokenize_chars_at(src, path, chars);
-    let source = source_of_chars(chars, lexed.starts);
+    let lexed = lexer.tokenize_byte_spans(src, path);
+    let bytes = src.as_bytes();
+    let source = WidthSource {
+        bytes: bytes,
+        lines: collect_width_lines(bytes, 0, [0])
+    };
     let empty: Map[Int, Int] = Map.new(());
-    let closes = matching_groups(lexed, 0, [], empty);
+    let closes = matching_groups(lexed.tokens, 0, [], empty);
     let headers: Map[Int, Int] = Map.new(());
     let flat = measure_flat_layout(source, lexed, closes);
     let x = WidthLayout {
@@ -47,8 +108,8 @@ struct FlatLayout {
 }
 
 let measure_flat_layout
-    (source: Source)
-    (lexed: lexer.LexedSource)
+    (source: WidthSource)
+    (lexed: lexer.ByteLexedSource)
     (closes: Map[Int, Int]): FlatLayout
 = {
     let columns = [0];
@@ -56,8 +117,8 @@ let measure_flat_layout
     let previous = "";
     let before_previous = "";
     for i in 0..lexed.tokens.len() {
-        let text = lexer.token_text_at(source.text, lexed, i);
-        let gap = lexer.trivia_before_at(source.text, lexed, i);
+        let text = width_token_text(source, lexed, i);
+        let gap = width_trivia(source, lexed, i);
         let comment = gap.contains("//");
         let gap_width = if !gap.contains("\n") || comment { String.char_len(gap) }
         else if text == "." || previous == "." { 0 }
@@ -70,11 +131,11 @@ let measure_flat_layout
             ).len()
         };
         let expanded_brace = lexed.tokens[i] == TokLBrace && match Map.get(closes, i) {
-            Some(close) => line_start_of(source, lexed.starts[i])
-                != line_start_of(source, lexed.starts[close]),
+            Some(close) => width_line_start(source, lexed.byte_starts[i])
+                != width_line_start(source, lexed.byte_starts[close]),
             None => false
         };
-        let token_width = lexed.ends[i] - lexed.starts[i];
+        let token_width = width_token_columns(source, lexed, i);
         columns = columns.push(columns[i] + gap_width + token_width);
         hard = hard.push(
             hard[i] + if comment || text.contains("\n")
@@ -92,7 +153,7 @@ let measure_flat_layout
         suffix = suffix.push(tail);
         let tok = lexed.tokens[i];
         tail = if (tok == TokRParen || tok == TokRBracket || tok == TokComma || tok == TokSemicolon)
-            && !lexer.trivia_before_at(source.text, lexed, i).contains("//") { tail + 1 }
+            && !width_trivia(source, lexed, i).contains("//") { tail + 1 }
         else { 0 };
     };
     FlatLayout {
@@ -104,15 +165,20 @@ let measure_flat_layout
 
 // Columns count flattened text through the end of each token. Start at
 // the first token's end, then add its width to exclude its leading gap.
-let flat_span_size (flat: FlatLayout) (lexed: lexer.LexedSource) (start: Int) (end: Int): Int =
-    flat.columns[end] - flat.columns[start + 1] + lexed.ends[start] - lexed.starts[start]
+let flat_span_size
+    (source: WidthSource)
+    (flat: FlatLayout)
+    (lexed: lexer.ByteLexedSource)
+    (start: Int)
+    (end: Int): Int
+= flat.columns[end] - flat.columns[start + 1] + width_token_columns(source, lexed, start)
 
 let flat_group (x: WidthLayout) (open: Int) (close: Int): Bool =
     !kept_token(x.kept, open) && x.flat.hard[close + 1] == x.flat.hard[open + 1]
         && !(
             x.lexed.tokens[open] == TokLBrace
-                && line_start_of(x.source, x.lexed.starts[open])
-                != line_start_of(x.source, x.lexed.starts[close])
+                && width_line_start(x.source, x.lexed.byte_starts[open])
+                != width_line_start(x.source, x.lexed.byte_starts[close])
         )
 
 let flat_group_size (x: WidthLayout) (open: Int) (close: Int): Int =
@@ -152,8 +218,8 @@ let hugging_payload (x: WidthLayout) (open: Int) (close: Int): Int = {
     else if flat_group(x, payload, close - 1)
         && x.indent.get() + 4 + flat_group_size(x, payload, close - 1) <= 100 { -1 }
     else if x.flat.hard[payload] != x.flat.hard[open + 1]
-        || lexer.trivia_before_at(x.source.text, x.lexed, payload).contains("//")
-        || lexer.trivia_before_at(x.source.text, x.lexed, close).contains("//") { -1 }
+        || width_trivia(x.source, x.lexed, payload).contains("//")
+        || width_trivia(x.source, x.lexed, close).contains("//") { -1 }
     else if x.column.get() + 1 + x.flat.columns[payload + 1] - x.flat.columns[open + 1]
         <= 100 { payload }
     else { -1 }
@@ -198,8 +264,8 @@ let hugging_prefix_end (x: WidthLayout) (start: Int) (at: Int) (payload: Int): I
 // Only inspect root-level tokens: local lets live inside delimiter groups.
 // This avoids reparsing the program merely to find signature boundaries.
 let signature_breaks
-    (source: Source)
-    (lexed: lexer.LexedSource)
+    (source: WidthSource)
+    (lexed: lexer.ByteLexedSource)
     (closes: Map[Int, Int])
     (flat: FlatLayout)
     (i: Int)
@@ -210,10 +276,11 @@ let signature_breaks
         let next = if lexed.tokens[i] != TokLet { acc }
         else {
             let start = if i > 0 && lexed.tokens[i - 1] == TokPub { i - 1 } else { i };
-            let eq = header_equals(lexed, closes, i, source.text.len());
+            let eq = header_equals(lexed, closes, i, source.bytes.len());
             if eq < 0 { acc }
-            else if flat_span_size(flat, lexed, start, eq + 1) - 1 > 100 {
+            else if flat_span_size(source, flat, lexed, start, eq + 1) - 1 > 100 {
                 let params = header_parameters(
+                    source,
                     lexed,
                     closes,
                     flat,
@@ -224,10 +291,9 @@ let signature_breaks
                 );
                 Map.insert(params, eq, 0)
             } else if eq + 1 < lexed.tokens.len() && lexed.tokens[eq + 1] != TokLBrace
-                && line_start_of(source, lexed.starts[eq])
-                == line_start_of(source, lexed.starts[eq + 1])
-                && line_end_no_nl(source, lexed.starts[eq])
-                - line_start_of(source, lexed.starts[eq]) > 100 {
+                && width_line_start(source, lexed.byte_starts[eq])
+                == width_line_start(source, lexed.byte_starts[eq + 1])
+                && width_line_over_limit(source, lexed.byte_starts[eq]) {
                     Map.insert(acc, eq + 1, 4)
                 } else { acc }
         };
@@ -244,8 +310,8 @@ let signature_breaks
         )
     }
 
-let header_equals (lexed: lexer.LexedSource) (closes: Map[Int, Int]) (i: Int) (end: Int): Int =
-    if i >= lexed.tokens.len() || lexed.starts[i] >= end { -1 }
+let header_equals (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int) (end: Int): Int =
+    if i >= lexed.tokens.len() || lexed.byte_starts[i] >= end { -1 }
     else if lexed.tokens[i] == TokEq { i }
     else {
         header_equals(
@@ -259,7 +325,7 @@ let header_equals (lexed: lexer.LexedSource) (closes: Map[Int, Int]) (i: Int) (e
         )
     }
 
-let signature_params_start (lexed: lexer.LexedSource) (closes: Map[Int, Int]) (i: Int): Int = {
+let signature_params_start (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int): Int = {
     let after_name = if lexed.tokens[i] == TokDot { i + 2 } else { i };
     if lexed.tokens[after_name] == TokLBracket {
         Map.get(closes, after_name).unwrap_or(after_name) + 1
@@ -267,7 +333,8 @@ let signature_params_start (lexed: lexer.LexedSource) (closes: Map[Int, Int]) (i
 }
 
 let header_parameters
-    (lexed: lexer.LexedSource)
+    (source: WidthSource)
+    (lexed: lexer.ByteLexedSource)
     (closes: Map[Int, Int])
     (flat: FlatLayout)
     (i: Int)
@@ -277,7 +344,7 @@ let header_parameters
 =
     if i >= eq { acc }
     else if lexed.tokens[i] == TokColon {
-        if last >= 0 && flat_span_size(flat, lexed, last, eq + 1) + 3 > 100 {
+        if last >= 0 && flat_span_size(source, flat, lexed, last, eq + 1) + 3 > 100 {
             Map.insert(acc, i, 4)
         } else {
             acc
@@ -287,6 +354,7 @@ let header_parameters
             TokIdent("require") => acc,
             TokIdent("ensure") => acc,
             TokIdent(_) => header_parameters(
+                source,
                 lexed,
                 closes,
                 flat,
@@ -297,6 +365,7 @@ let header_parameters
             ),
             _ => match Map.get(closes, i) {
                 Some(e) => header_parameters(
+                    source,
                     lexed,
                     closes,
                     flat,
@@ -305,7 +374,7 @@ let header_parameters
                     i,
                     Map.insert(acc, i, 4)
                 ),
-                None => header_parameters(lexed, closes, flat, i + 1, eq, last, acc),
+                None => header_parameters(source, lexed, closes, flat, i + 1, eq, last, acc),
             },
         }
     }
@@ -330,7 +399,7 @@ let width_emit (x: WidthLayout) (text: String): Unit = {
 // indentation, so it must not supply an anchor for following continuations.
 let width_token (x: WidthLayout) (i: Int): Unit = {
     let indent = x.indent.get();
-    width_emit(x, lexer.token_text_at(x.source.text, x.lexed, i));
+    width_emit(x, width_token_text(x.source, x.lexed, i));
     x.indent.set(indent)
 }
 
@@ -354,7 +423,7 @@ let width_gap
         // empty or a single space. A single-line gap uses its original text.
         if !gap.contains("\n") { gap }
         else {
-            let token_width = x.lexed.ends[i] - x.lexed.starts[i];
+            let token_width = width_token_columns(x.source, x.lexed, i);
             if x.flat.columns[i + 1] - x.flat.columns[i] == token_width { "" } else { " " }
         }
     }
@@ -366,7 +435,7 @@ let width_gap
 
 // A closure's parameter commas are not argument separators. A pipe following
 // an operand is bitwise OR; only a pipe in operand position opens a closure.
-let closure_end (lexed: lexer.LexedSource) (closes: Map[Int, Int]) (i: Int) (end: Int): Int =
+let closure_end (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int) (end: Int): Int =
     if i >= end { end }
     else if lexed.tokens[i] == TokPipe { i }
     else {
@@ -402,7 +471,7 @@ let method_dot (x: WidthLayout) (i: Int) (end: Int): Bool =
     i > 0 && i + 2 < end && x.lexed.tokens[i] == TokDot
         && (
             x.lexed.tokens[i - 1] == TokRParen || x.lexed.tokens[i - 1] == TokRBracket
-                || lexer.trivia_before_at(x.source.text, x.lexed, i).contains("\n")
+                || width_trivia(x.source, x.lexed, i).contains("\n")
         ) && match x.lexed.tokens[i + 1] {
             TokIdent(_) => x.lexed.tokens[i + 2] == TokLParen,
             _ => false,
@@ -422,8 +491,8 @@ let link_end (x: WidthLayout) (i: Int) (end: Int): Int =
     else if method_dot(x, i, end) || chain_operator(x.lexed.tokens[i]) || x.lexed.tokens[i]
         == TokSemicolon || x.lexed.tokens[i] == TokComma
         || x.lexed.tokens[i] == TokLBrace || x.lexed.tokens[i] == TokFatArrow { i }
-    else if i > 0 && line_start_of(x.source, x.lexed.starts[i])
-        != line_start_of(x.source, x.lexed.ends[i - 1]) { i }
+    else if i > 0 && width_line_start(x.source, x.lexed.byte_starts[i])
+        != width_line_start(x.source, x.lexed.byte_ends[i - 1]) { i }
     else {
         link_end(
             x,
@@ -455,13 +524,13 @@ let width_range
             let tok = x.lexed.tokens[i];
             let chain = method_dot(x, i, end)
                 || (chain_operator(tok) && !operand_position(x, i, start));
-            let gap = lexer.trivia_before_at(x.source.text, x.lexed, i);
+            let gap = width_trivia(x.source, x.lexed, i);
             if chain && chain_indent < 0 {
                 chain_indent = x.indent.get() + 4;
             };
             let link = if chain { link_end(x, i + 1, end) } else { i };
             let size = if link > i {
-                flat_span_size(x.flat, x.lexed, i, link)
+                flat_span_size(x.source, x.flat, x.lexed, i, link)
                     + x.flat.suffix[x.lexed.tokens.len() - link]
             } else { 0 };
             let multiline_link = link > i && x.flat.hard[link] != x.flat.hard[i + 1];
@@ -500,9 +569,9 @@ let width_range
                     let payload = if !fits { hugging_payload(x, i, close) } else { -1 };
                     let wrap = nonempty && !fits && payload < 0;
                     width_token(x, i);
-                    let old_anchor = indent_columns(
-                        x.source,
-                        line_start_of(x.source, x.lexed.starts[i]),
+                    let old_anchor = width_indent_columns(
+                        x.source.bytes,
+                        width_line_start(x.source, x.lexed.byte_starts[i]),
                         0
                     );
                     width_range(
@@ -519,7 +588,7 @@ let width_range
                     width_gap(
                         x,
                         close,
-                        lexer.trivia_before_at(x.source.text, x.lexed, close),
+                        width_trivia(x.source, x.lexed, close),
                         if wrap { anchor } else { -1 },
                         true,
                         expression_shift,
@@ -534,14 +603,14 @@ let width_range
                     };
                     for p in i..(Int.min(close + 1, end)) {
                         if p != i {
-                            let gap = lexer.trivia_before_at(x.source.text, x.lexed, p);
+                            let gap = width_trivia(x.source, x.lexed, p);
                             width_gap(x, p, gap, -1, false, shift, p < compact_until);
                         };
                         width_token(x, p);
                     };
                     at = Int.min(close + 1, end);
                     if at < end {
-                        let body_gap = lexer.trivia_before_at(x.source.text, x.lexed, at);
+                        let body_gap = width_trivia(x.source, x.lexed, at);
                         if at == compact_until || (body_gap.contains("\n") && at >= compact_until) {
                             next_indent = x.indent.get() + 4;
                             expression_shift = next_indent - trailing_indent(body_gap);
@@ -557,7 +626,7 @@ let width_range
                         expression_shift = shift;
                     };
                     if chain && at >= compact_until && at < end
-                        && lexer.trivia_before_at(x.source.text, x.lexed, at)
+                        && width_trivia(x.source, x.lexed, at)
                         .contains("\n") {
                             next_indent = chain_indent;
                         };

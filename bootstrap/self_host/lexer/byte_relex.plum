@@ -19,6 +19,16 @@ let byte_lookahead (bytes: Bytes) (size: Int) (pos: Int): Int =
 let byte_text (bytes: Bytes) (from: Int) (to: Int): String =
     str_of_bytes_raw(bytes.slice(from, to))
 
+// Reuse the same static ASCII cells as the character reader when a spelling
+// or gap is one byte. Larger and raw non-ASCII ranges keep their exact bytes.
+pub let source_byte_text (bytes: Bytes) (from: Int) (to: Int): String =
+    if to == from { "" }
+    else if to == from + 1 {
+        let byte = bytes_at_raw(bytes, from);
+        if byte < 128 { plum__lexer_append_scalar_raw("", byte) }
+        else { byte_text(bytes, from, to) }
+    } else { byte_text(bytes, from, to) }
+
 let count_source_units
     (bytes: Bytes)
     (end: Int)
@@ -37,10 +47,14 @@ let byte_offset_to_character (bytes: Bytes) (end: Int) (at: Int) (count: Int): I
     if at >= end { count }
     else { count_source_units(bytes, end, at + 1, count + 1) }
 
+// Both offsets must be source-unit boundaries in the original bytes.
+pub let source_units_in (bytes: Bytes) (start: Int) (end: Int): Int =
+    byte_offset_to_character(bytes, end, start, 0)
+
 // Byte positions belong to the scanned fragment. The context supplies
 // its source-unit base and the original source for diagnostics.
 let diagnostic_offset (bytes: Bytes) (pos: Int): Int =
-    byte_offset_to_character(bytes, pos, 0, 0)
+    source_units_in(bytes, 0, pos)
 
 let fail_byte (ctx: LexContext) (bytes: Bytes) (pos: Int) (msg: String): Unit =
     fail_lex(ctx, diagnostic_offset(bytes, pos), msg)

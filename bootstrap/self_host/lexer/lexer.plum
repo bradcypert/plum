@@ -770,15 +770,22 @@ pub let tokenize_fragment_at
     (source: String)
     (path: String)
     (base: Int): LexedSource
-= scan_byte_tokens(
-    fragment.as_bytes(),
-    LexContext {
-        source: source,
-        path: path,
-        base: base
-    },
-    true
-)
+= {
+    let scanned = scan_byte_tokens(
+        fragment.as_bytes(),
+        LexContext {
+            source: source,
+            path: path,
+            base: base
+        },
+        SourceUnits
+    );
+    LexedSource {
+        tokens: scanned.tokens,
+        starts: scanned.starts,
+        ends: scanned.ends
+    }
+}
 
 // A caller with random-access text can tokenize its existing character
 // units. The source is the String from which it obtained those units.

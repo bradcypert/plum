@@ -1,5 +1,20 @@
-// Token assembly reads bytes directly and records source-unit offsets
-// for callers that need spans.
+// Token assembly reads bytes directly. The parser keeps source-unit
+// positions, while spelling consumers can keep byte ranges instead.
+
+enum TokenSpanUnits { NoSpans, SourceUnits, ByteUnits }
+
+struct ScannedTokens {
+    tokens: Array[Token],
+    starts: Array[Int],
+    ends: Array[Int]
+}
+
+// Half-open byte ranges, including an empty EOF range after trailing trivia.
+pub struct ByteLexedSource {
+    pub tokens: Array[Token],
+    pub byte_starts: Array[Int],
+    pub byte_ends: Array[Int]
+}
 
 struct ByteStringResult {
     token: Token,
@@ -105,27 +120,46 @@ pub let tokenize_bytes_at (source: String) (path: String): Array[Token] =
             path: path,
             base: 0
         },
-        false
+        NoSpans
     )
         .tokens
 
-let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (record_spans: Bool): LexedSource = {
+pub let tokenize_byte_spans (source: String) (path: String): ByteLexedSource = {
+    let scanned = scan_byte_tokens(
+        source.as_bytes(),
+        LexContext {
+            source: source,
+            path: path,
+            base: 0
+        },
+        ByteUnits
+    );
+    ByteLexedSource {
+        tokens: scanned.tokens,
+        byte_starts: scanned.starts,
+        byte_ends: scanned.ends
+    }
+}
+
+let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (units: TokenSpanUnits): ScannedTokens = {
+    let record_spans = units != NoSpans;
+    let source_units = units == SourceUnits;
     let size = bytes.len();
     let mut pos = 0;
     let mut tokens = [];
     let mut starts = [];
     let mut ends = [];
-    // The last counted boundary is the previous token end when recording
-    // spans, or the latest interpolation expression when lexing tokens only.
+    // The anchor is the previous token end for source-unit spans. Otherwise
+    // only interpolations need source-unit positions and advance the anchor.
     let mut counted_byte = 0;
     let mut counted_offset = 0;
     let mut done = false;
     for step in 0..(size + 1) {
         if !done {
             let start = byte_skip_ws_and_comments(bytes, size, pos);
-            let start_offset = if record_spans {
+            let start_offset = if source_units {
                 byte_offset_to_character(bytes, start, counted_byte, counted_offset)
-            } else { 0 };
+            } else { start };
             let c = byte_lookahead(bytes, size, start);
             let token = if start == size {
                 pos = start;
@@ -137,7 +171,7 @@ let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (record_spans: Bool): Lexe
                 if pos == int_end { retain_byte_integer(ctx, bytes, size, start, pos) }
                 else { TokFloat(read_byte_float(ctx, bytes, start, pos)) }
             } else if c == 34 {
-                if record_spans {
+                if source_units {
                     counted_byte = start;
                     counted_offset = start_offset;
                 };
@@ -185,7 +219,7 @@ let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (record_spans: Bool): Lexe
                 operator
             };
             tokens = tokens.push(token);
-            if record_spans {
+            if source_units {
                 // Numbers, names and operators consist of single-byte
                 // source units. A string can include grouped bytes.
                 let end_offset = if c == 34 {
@@ -195,11 +229,14 @@ let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (record_spans: Bool): Lexe
                 ends = ends.push(end_offset);
                 counted_byte = pos;
                 counted_offset = end_offset;
+            } else if record_spans {
+                starts = starts.push(start);
+                ends = ends.push(pos);
             };
             done = start == size;
         };
     };
-    LexedSource {
+    ScannedTokens {
         tokens: tokens,
         starts: starts,
         ends: ends
@@ -232,4 +269,31 @@ pub let test_byte_tokens_match_operator_spellings (): Unit = {
     let expected = tokenize_chars_at(source, "operators.plum", source_chars(source));
     assert_eq(tokenize_spanned_at(source, "operators.plum"), expected);
     assert_eq(tokenize_bytes_at(source, "operators.plum"), expected.tokens);
+}
+
+pub let test_byte_token_spans_match_character_ranges (): Unit = {
+    let grouped = str_of_bytes_raw(Bytes.from_array([47, 47, 10, 128, 64, 13, 10]));
+    for source in [
+        "",
+        "// λ🐦\r\n",
+        grouped.concat("let s = \"λ ")
+            .concat("$").concat("{f(1)} 🐦\" // tail\r\n")
+    ] {
+        let chars = source_chars(source);
+        let expected = tokenize_chars_at(source, "byte-spans.plum", chars);
+        let actual = tokenize_byte_spans(source, "byte-spans.plum");
+        assert_eq(actual.tokens, expected.tokens);
+        let bytes = source.as_bytes();
+        let mut at = 0;
+        let mut offset = 0;
+        for i in 0..expected.tokens.len() {
+            let start = advance_source_units(bytes, at, expected.starts[i] - offset);
+            let end = advance_source_units(bytes, start, expected.ends[i] - expected.starts[i]);
+            assert_eq(actual.byte_starts[i], start);
+            assert_eq(actual.byte_ends[i], end);
+            at = end;
+            offset = expected.ends[i];
+        };
+        assert_eq(at, bytes.len());
+    };
 }
