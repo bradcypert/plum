@@ -1,2 +1,2 @@
-error: field x: Bool != Int
-main.plum:4:5
+error: field `x` expects `Int`, but this value is `Bool`
+main.plum:4:24

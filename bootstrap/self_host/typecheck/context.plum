@@ -21,7 +21,8 @@ use diagnostic;
 struct StructFieldTemplate {
     name: String,
     ty: ITy,
-    is_pub: Bool
+    is_pub: Bool,
+    annotation_span: Option[parser.ExprSpan]
 }
 
 // Names carry the module-qualified identity; visibility belongs to the declaration.
@@ -30,7 +31,8 @@ struct StructInfo {
     generics: Array[String],
     fields: Array[StructFieldTemplate],
     module: String,
-    is_pub: Bool
+    is_pub: Bool,
+    path: String
 }
 
 struct VariantInfo {
@@ -453,7 +455,8 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
                     generics: Array.map(decl.generics, |g| g.name),
                     fields: [],
                     module: items[i].module,
-                    is_pub: items[i].is_pub
+                    is_pub: items[i].is_pub,
+                    path: items[i].path
                 }),
                 ..ctx
             }),
@@ -471,7 +474,8 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
                     generics: [],
                     fields: [],
                     module: items[i].module,
-                    is_pub: items[i].is_pub
+                    is_pub: items[i].is_pub,
+                    path: items[i].path
                 }),
                 handles: ctx.handles.push(handle_info(decl, items[i].module, items[i].is_pub)),
                 ..ctx
@@ -506,7 +510,7 @@ let resolve_decls_acc
                 items,
                 i + 1,
                 names,
-                add_struct(names, out, decl, items[i].module, items[i].is_pub)
+                add_struct(names, out, decl, items[i])
             ),
             IKEnum(decl) => resolve_decls_acc(
                 items,
@@ -518,7 +522,7 @@ let resolve_decls_acc
                 items,
                 i + 1,
                 names,
-                add_handle(out, decl, items[i].module, items[i].is_pub)
+                add_handle(out, decl, items[i])
             ),
             _ => resolve_decls_acc(items, i + 1, names, out),
         }
@@ -532,8 +536,7 @@ let add_struct
     (names: TyContext)
     (out: TyContext)
     (decl: parser.StructDeclNode)
-    (module_name: String)
-    (is_pub: Bool): TyContext
+    (item: parser.ItemNode): TyContext
 = {
     // A struct's OWN declared generic names are already fully known
     // from its own declaration — resolving its fields' annotations
@@ -543,16 +546,18 @@ let add_struct
     let generic_names = Array.map(decl.generics, |g| g.name);
     let fields = Array.map(decl.fields, |f| StructFieldTemplate {
         name: f.name,
-        ty: resolve_ann_seen(names, module_name, generic_names, f.ty),
-        is_pub: f.is_pub
+        ty: resolve_ann_seen(names, item.module, generic_names, f.ty),
+        is_pub: f.is_pub,
+        annotation_span: f.annotation_span
     });
     TyContext {
         structs: out.structs.push(StructInfo {
-            name: parser.qualify_type(module_name, decl.name),
+            name: parser.qualify_type(item.module, decl.name),
             generics: generic_names,
             fields: fields,
-            module: module_name,
-            is_pub: is_pub
+            module: item.module,
+            is_pub: item.is_pub,
+            path: item.path
         }),
         ..out
     }
@@ -588,18 +593,18 @@ let add_enum
 let add_handle
     (out: TyContext)
     (decl: parser.HandleDeclNode)
-    (module_name: String)
-    (is_pub: Bool): TyContext
+    (item: parser.ItemNode): TyContext
 =
     TyContext {
         structs: out.structs.push(StructInfo {
-            name: parser.qualify_type(module_name, decl.name),
+            name: parser.qualify_type(item.module, decl.name),
             generics: [],
             fields: [],
-            module: module_name,
-            is_pub: is_pub
+            module: item.module,
+            is_pub: item.is_pub,
+            path: item.path
         }),
-        handles: out.handles.push(handle_info(decl, module_name, is_pub)),
+        handles: out.handles.push(handle_info(decl, item.module, item.is_pub)),
         ..out
     }
 
