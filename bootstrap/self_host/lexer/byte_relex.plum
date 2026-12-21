@@ -399,6 +399,12 @@ let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): 
         else { byte_operator_end(ctx, bytes, size, pos, c) }
     }
 
+let byte_keyword_code (bytes: Bytes) (pos: Int) (end: Int) (code: Int): Int =
+    if pos == end { code }
+    else {
+        byte_keyword_code(bytes, pos + 1, end, code * keyword_byte_base + bytes_at_raw(bytes, pos))
+    }
+
 let byte_ident_span_at
     (ctx: LexContext)
     (bytes: Bytes)
@@ -414,13 +420,15 @@ let byte_ident_span_at
         let end = byte_lex_token_end(ctx, bytes, size, start);
         let span = if cursor >= start && cursor < end
             && ascii_ident_start(byte_lookahead(bytes, size, start)) {
-                match keyword_or_ident(byte_text(bytes, start, end)) {
-                    // Identifier units are ASCII, so this byte distance is
-                    // also the difference between the two source offsets.
-                    TokIdent(name) => Some(
-                        IdentSpan { name: name, start: offset - (cursor - start) }
-                    ),
-                    _ => None,
+                let keyword = end - start <= max_keyword_length
+                    && keyword_token(byte_keyword_code(bytes, start, end, 0)) != TokEof;
+                // Identifier units are ASCII. Byte distance equals source unit distance.
+                if keyword { None }
+                else {
+                    Some(IdentSpan {
+                        name: byte_text(bytes, start, end),
+                        start: offset - (cursor - start)
+                    })
                 }
             } else { found };
         byte_ident_span_at(ctx, bytes, size, offset, cursor, end, span)
