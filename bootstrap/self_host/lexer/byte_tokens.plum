@@ -1,0 +1,182 @@
+// Token-only lexing owns the retained spellings and decoded literals.
+// Boundary scans and token assembly read the same source bytes directly.
+
+struct ByteStringResult {
+    token: Token,
+    next: Int,
+    expr_byte: Int,
+    expr_offset: Int
+}
+
+// Only short identifiers can be keywords. Pack their spelling during
+// the scan. Return zero after finding a seventh complete ASCII unit.
+let scan_short_byte_identifier (bytes: Bytes) (size: Int) (start: Int) (pos: Int) (code: Int): Int = {
+    let width = pos - start;
+    if pos >= size { code * identifier_width_base + width }
+    else {
+        let c = bytes_at_raw(bytes, pos);
+        if is_continuation(c) {
+            // The previous byte begins a grouped unit, so exclude it.
+            (code / keyword_byte_base) * identifier_width_base + width - 1
+        } else if !ascii_ident_continue(c) { code * identifier_width_base + width }
+        else if width < max_keyword_length {
+            scan_short_byte_identifier(bytes, size, start, pos + 1, code * keyword_byte_base + c)
+        } else if pos + 1 < size && is_continuation(bytes_at_raw(bytes, pos + 1)) {
+            code * identifier_width_base + width
+        } else { 0 }
+    }
+}
+
+let retain_byte_integer (ctx: LexContext) (bytes: Bytes) (size: Int) (start: Int) (end: Int): Token = {
+    let first = byte_integer_magnitude_start(bytes, size, start, end);
+    let magnitude = if first == end { "0" }
+    else if end == first + 1 { plum__lexer_append_scalar_raw("", bytes_at_raw(bytes, first)) }
+    else { byte_number_text(bytes, first, end) };
+    if integer_out_of_range(magnitude) {
+        let text = if first == start { magnitude } else { byte_number_text(bytes, start, end) };
+        fail_byte_integer_range(ctx, start, text);
+    };
+    TokInt(magnitude)
+}
+
+let finish_byte_string
+    (pieces: Array[InterpPiece])
+    (literal: String)
+    (next: Int)
+    (expr_byte: Int)
+    (expr_offset: Int): ByteStringResult
+= ByteStringResult {
+    token: string_token(pieces, literal),
+    next: next,
+    expr_byte: expr_byte,
+    expr_offset: expr_offset
+}
+
+let byte_scan_string
+    (ctx: LexContext)
+    (bytes: Bytes)
+    (size: Int)
+    (open: Int)
+    (pos: Int)
+    (acc: String)
+    (pieces: Array[InterpPiece])
+    (expr_byte: Int)
+    (expr_offset: Int): ByteStringResult
+= {
+    let end = byte_scan_literal_run(bytes, size, pos);
+    if end >= size {
+        fail_byte(ctx, open, "unterminated string literal");
+        finish_byte_string(pieces, acc, end, expr_byte, expr_offset)
+    } else {
+        let literal = if pos == end { acc } else { append_byte_range(acc, bytes, pos, end) };
+        let marker = byte_lookahead(bytes, size, end);
+        if marker == 34 { finish_byte_string(pieces, literal, end + 1, expr_byte, expr_offset) }
+        else if marker == 92 {
+            let escape = byte_scan_escape(ctx, bytes, size, end + 1, end);
+            byte_scan_string(
+                ctx,
+                bytes,
+                size,
+                open,
+                end + 1 + escape_width(escape),
+                append_escape(literal, escape),
+                pieces,
+                expr_byte,
+                expr_offset
+            )
+        } else {
+            let from = end + 2;
+            let close = byte_scan_interp_expr(ctx, end, bytes, size, from, 0);
+            // Keep the original source-unit offset in the token. Each
+            // expression resumes counting at the previous expression.
+            let offset = byte_offset_to_character(bytes, from, expr_byte, expr_offset);
+            let next_pieces = pieces.push(PieceLiteral(literal))
+                .push(PieceExpr(byte_text(bytes, from, close), offset));
+            byte_scan_string(ctx, bytes, size, open, close + 1, "", next_pieces, from, offset)
+        }
+    }
+}
+
+pub let tokenize_bytes_at (source: String) (path: String): Array[Token] = {
+    let bytes = source.as_bytes();
+    let size = bytes.len();
+    let ctx = LexContext {
+        source: source,
+        path: path,
+        base: 0
+    };
+    let mut pos = 0;
+    let mut tokens = [];
+    let mut expr_byte = 0;
+    let mut expr_offset = 0;
+    let mut done = false;
+    for step in 0..(size + 1) {
+        if !done {
+            let start = byte_skip_ws_and_comments(bytes, size, pos);
+            let c = byte_lookahead(bytes, size, start);
+            let token = if start == size { TokEof }
+            else if ascii_digit(c) {
+                let int_end = byte_scan_digit_run(bytes, size, start + 1, start + 1);
+                pos = byte_scan_number_suffix(bytes, size, int_end);
+                if pos == int_end { retain_byte_integer(ctx, bytes, size, start, pos) }
+                else { TokFloat(read_byte_float(ctx, bytes, start, pos)) }
+            } else if c == 34 {
+                let result = byte_scan_string(
+                    ctx,
+                    bytes,
+                    size,
+                    start,
+                    start + 1,
+                    "",
+                    [],
+                    expr_byte,
+                    expr_offset
+                );
+                pos = result.next;
+                expr_byte = result.expr_byte;
+                expr_offset = result.expr_offset;
+                result.token
+            } else if c == 64 {
+                pos = byte_scan_builtin_end(ctx, bytes, size, start);
+                let name = if pos == start + 2 {
+                    plum__lexer_append_scalar_raw("", bytes_at_raw(bytes, start + 1))
+                } else { byte_text(bytes, start + 1, pos) };
+                TokBuiltin(name)
+            } else if ascii_ident_start(c) {
+                let short = scan_short_byte_identifier(bytes, size, start, start + 1, c);
+                if short == 0 {
+                    let rest = start + max_keyword_length + 1;
+                    pos = byte_scan_ident_chars(bytes, size, rest, rest);
+                    TokIdent(byte_text(bytes, start, pos))
+                } else {
+                    pos = start + short % identifier_width_base;
+                    match keyword_token(short / identifier_width_base) {
+                        TokEof => {
+                            let name = if pos == start + 1 { plum__lexer_append_scalar_raw("", c) }
+                            else { byte_text(bytes, start, pos) };
+                            TokIdent(name)
+                        },
+                        keyword => keyword,
+                    }
+                }
+            } else {
+                let operator = byte_operator(ctx, bytes, size, start, c);
+                pos = start + operator_width(operator);
+                operator
+            };
+            tokens = tokens.push(token);
+            done = start == size;
+        };
+    };
+    tokens
+}
+
+pub let test_byte_tokens_match_source_unit_offsets (): Unit = {
+    let raw = str_of_bytes_raw(Bytes.from_array([65, 128, 129, 0]));
+    let source = "// é鳥🐦\r\nlet name = \"".concat(raw)
+        .concat(" long\\x00 ")
+        .concat("$").concat("{f([\"nested }\"])}\"\rlet next = \"🐦 ")
+        .concat("$").concat("{abc}λ").concat("$").concat("{xyz}\" @f 000_42 1.e2 7.5e-2");
+    assert_eq(tokenize_bytes_at(source, "tokens.plum"), tokenize_at(source, "tokens.plum"));
+    assert_eq(tokenize_bytes_at("// 🐦\r\n", "empty.plum"), [TokEof]);
+}
