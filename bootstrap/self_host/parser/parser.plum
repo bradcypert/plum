@@ -2633,19 +2633,18 @@ let desugar_interp_str_acc (parts: Array[lexer.InterpPiece]) (i: Int) (acc: Opti
 // after parsing. Nested interpolations therefore keep absolute file offsets.
 let reparse_interp_expr_at (src: String) (start: Int): PExpr = {
     let saved = CTX.get();
-    let has_source = saved.source != "";
-    let spanned = if has_source { lexer.tokenize_fragment_at(src, saved.source, saved.path, start) }
-    else { lexer.tokenize_spanned(src) };
-    if has_source {
+    let tokens = if saved.source != "" {
+        let spanned = lexer.tokenize_fragment_with_file_spans(src, saved.source, saved.path, start);
         CTX.set(SourceContext {
             path: saved.path,
             source: saved.source,
-            starts: Array.map(spanned.starts, |i| start + i),
-            ends: Array.map(spanned.ends, |i| start + i),
+            starts: spanned.starts,
+            ends: spanned.ends,
             doc_cursor: saved.doc_cursor
         });
-    } else { () };
-    let value = match spanned.tokens[0] {
+        spanned.tokens
+    } else { lexer.tokenize(src) };
+    let value = match tokens[0] {
         TokIf => {
             fail_at(0, "a block can't appear inside \${...}; bind it to a variable first");
             EInt("0", -1)
@@ -2653,7 +2652,7 @@ let reparse_interp_expr_at (src: String) (start: Int): PExpr = {
         // An interpolation is one complete expression, just like a manifest.
         // Check EOF before restoring CTX so trailing tokens point into the
         // original file, including when the interpolation is nested.
-        _ => parse_whole_expr(spanned.tokens),
+        _ => parse_whole_expr(tokens),
     };
     CTX.set(saved);
     value
