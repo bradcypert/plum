@@ -60,6 +60,9 @@ overlap. Disjoint sibling paths may share a prefix.
 field path and both types in `data.path`, `data.expected`, and
 `data.actual`. When the declaration is navigable, the diagnostic also
 links to its type annotation.
+`MISSING_STRUCT_FIELDS` underlines the closing brace of a struct literal
+without a spread. It lists the omitted field names in declaration order
+in `data.missingFields` and links to each available declaration.
 `CONFLICTING_FIELD_UPDATE` identifies repeated or overlapping field paths
 in a struct literal or update. The range covers the later path, and
 `related` points to the earlier one. The paths are reported as strings in

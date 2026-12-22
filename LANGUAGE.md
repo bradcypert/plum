@@ -330,6 +330,8 @@ annotation (as `area` does above).
 
 ## Struct updates
 
+A struct literal without a spread must initialize every declared field.
+
 There's no field mutation (`p.x = 5` isn't valid); structs are updated
 functionally, by spreading the rest of an old value's fields into a new
 one, with the spread always last:

@@ -184,7 +184,7 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
         },
         ETuple(xs) => expand_exprs(x, xs),
         EArray(xs) => expand_exprs(x, xs),
-        EStructLit(_, fields, spread) => {
+        EStructLit(_, fields, spread, _) => {
             let before = x.generation.get();
             for field in fields {
                 expand_expr(x, field.value, false);

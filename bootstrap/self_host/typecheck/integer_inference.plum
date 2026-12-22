@@ -34,7 +34,7 @@ let infer_expected_value
 = {
     let expected = subst_apply(acc, expected0);
     let contextual_struct = match (e, expected) {
-        (EStructLit(_, _, _), ITStruct(_, args)) => !Array.is_empty(args),
+        (EStructLit(_, _, _, _), ITStruct(_, args)) => !Array.is_empty(args),
         _ => false,
     };
     if !contextual_struct && !has_fixed_ty(expected) { infer_expr(p2, state, env, acc, e) }
@@ -186,7 +186,7 @@ let infer_expected_value
                 };
                 r
             },
-            EStructLit(path, fields, spread) => infer_struct_lit_expected(
+            EStructLit(path, fields, spread, close) => infer_struct_lit_expected(
                 p2,
                 state,
                 env,
@@ -194,6 +194,7 @@ let infer_expected_value
                 path,
                 fields,
                 spread,
+                close,
                 Some(expected)
             ),
             _ => infer_expr(p2, state, env, acc, e),

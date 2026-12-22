@@ -1869,14 +1869,15 @@ let infer_expr_inner
             close
         ),
         EFor(pattern, iter, body) => infer_for(p2, state, env, acc, pattern, iter, body),
-        EStructLit(path, fields, spread) => infer_struct_lit(
+        EStructLit(path, fields, spread, close) => infer_struct_lit(
             p2,
             state,
             env,
             acc,
             path,
             fields,
-            spread
+            spread,
+            close
         ),
         // Explicit type arguments are supported by dedicated direct calls
         // such as channel[T]() and RawPtr.from_address[T](address). The
@@ -6428,9 +6429,10 @@ let infer_struct_lit
     (acc: Subst)
     (path: Array[String])
     (fields0: Array[parser.FieldInitNode])
-    (spread: Option[parser.PExpr]): InferResult
+    (spread: Option[parser.PExpr])
+    (close: Int): InferResult
 =
-    infer_struct_lit_expected(p2, state, env, acc, path, fields0, spread, None)
+    infer_struct_lit_expected(p2, state, env, acc, path, fields0, spread, close, None)
 
 let infer_struct_lit_expected
     (p2: Program2)
@@ -6440,6 +6442,7 @@ let infer_struct_lit_expected
     (path: Array[String])
     (fields0: Array[parser.FieldInitNode])
     (spread: Option[parser.PExpr])
+    (close: Int)
     (expected: Option[ITy]): InferResult
 = {
     let name = if path.len() == 1 { path[0] } else { rewrite_type_path(parser.join_dot(path)) };
@@ -6463,12 +6466,13 @@ let infer_struct_lit_expected
     match best_struct(p2.ctx, p2.current, name) {
         Some(info) => {
             check_field_update_conflicts(fields0);
+            let dotted = Array.any(fields0, |field| !Array.is_empty(field.extra_path));
             let fr = fresh_list(state, info.generics.len());
             let lit_ty = ITStruct(info.name, fr.tys);
             let contextual = seed_expected_result(acc, lit_ty, expected);
             let seeded = seed_struct_spread(env, contextual, lit_ty, fr.tys, spread);
             match spread {
-                Some(base) if Array.any(fields0, |field| !Array.is_empty(field.extra_path)) =>
+                Some(base) if dotted =>
                     infer_dotted_struct_update(
                         p2,
                         fr.state,
@@ -6479,6 +6483,10 @@ let infer_struct_lit_expected
                         fields0,
                         base
                     ),
+                None if dotted => {
+                    fail_tc("a dotted struct update requires a `..` spread");
+                    ir_unsupported(seeded, fr.state, "missing update spread")
+                },
                 _ => infer_flat_struct_lit(
                     p2,
                     fr.state,
@@ -6487,7 +6495,8 @@ let infer_struct_lit_expected
                     info,
                     fr.tys,
                     fields0,
-                    spread
+                    spread,
+                    close
                 ),
             }
         },
@@ -6506,18 +6515,25 @@ let infer_flat_struct_lit
     (info: StructInfo)
     (args: Array[ITy])
     (fields: Array[parser.FieldInitNode])
-    (spread: Option[parser.PExpr]): InferResult
+    (spread: Option[parser.PExpr])
+    (close: Int): InferResult
 = {
     let r = infer_struct_fields(p2, state, env, acc, info, args, fields, 0, []);
     let lit_ty = ITStruct(info.name, args);
     let inits = cg_zip_field_inits(fields, r.texprs, 0, []);
     match spread {
-        None => ir_leaf(
-            subst_apply(r.subst, lit_ty),
-            r.subst,
-            r.state,
-            TStructLit(info.name, inits, None)
-        ),
+        None => {
+            // The writes have already been checked for unknown and duplicate fields.
+            if fields.len() < info.fields.len() {
+                check_missing_struct_fields(info, fields, close);
+            };
+            ir_leaf(
+                subst_apply(r.subst, lit_ty),
+                r.subst,
+                r.state,
+                TStructLit(info.name, inits, None)
+            )
+        },
         Some(base) => {
             let br = infer_expr(p2, r.state, env, r.subst, base);
             let s2 = unify_struct_spread(p2, info, lit_ty, acc, br, fields, r.texprs);

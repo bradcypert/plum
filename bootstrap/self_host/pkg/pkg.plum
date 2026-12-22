@@ -206,7 +206,7 @@ let check_value (path: String) (src: String) (e: parser.PExpr): Unit = match e {
     EStr(_) => (),
     EBool(_) => (),
     EArray(elems) => check_all(path, src, elems, 0),
-    EStructLit(_, fields, spread) => match spread {
+    EStructLit(_, fields, spread, _) => match spread {
         // `Dep { ..base }` reads a value out of scope, and there is no
         // scope here.
         Some(_) => not_data(path, "a spread (`..`)"),
@@ -316,7 +316,7 @@ let not_data (path: String) (what: String): Unit =
 // ------------------------------------------------------------ the shape
 
 let to_manifest (path: String) (src: String) (e: parser.PExpr): Manifest = match e {
-    EStructLit(lit_path, fields, _) => {
+    EStructLit(lit_path, fields, _, _) => {
         if last_segment(lit_path) != "Package" {
             fail(
                 path,
@@ -486,7 +486,7 @@ let dep_list
     else {
         let dep = dep_of(path, elems[i]);
         let offset = match elems[i] {
-            EStructLit(_, fields, _) => name_offset(fields, 0),
+            EStructLit(_, fields, _, _) => name_offset(fields, 0),
             _ => 0 - 1,
         };
         let next = unique_name(path, src, seen, dep.name, offset, "name", "dependency name");
@@ -499,7 +499,7 @@ let name_offset (fields: Array[parser.FieldInitNode]) (i: Int): Int =
     else { name_offset(fields, i + 1) }
 
 let dep_of (path: String) (e: parser.PExpr): Dep = match e {
-    EStructLit(lit_path, fields, _) => {
+    EStructLit(lit_path, fields, _, _) => {
         if last_segment(lit_path) != "Dep" {
             fail(
                 path,

@@ -121,7 +121,8 @@ pub enum PExpr {
     EClosure(Array[ParamNode], PExpr, ExprSpan),
     EUnsafe(PBlock),
     ESpawn(PBlock),
-    EStructLit(Array[String], Array[FieldInitNode], Option[PExpr]),
+    // Closing brace offset, for missing-field diagnostics.
+    EStructLit(Array[String], Array[FieldInitNode], Option[PExpr], Int),
     ESelect(Array[SelectArmNode], Int),
 }
 
@@ -264,6 +265,7 @@ pub struct LetDefNode {
 pub struct StructFieldNode {
     pub is_pub: Bool,
     pub name: String,
+    pub name_offset: Int,
     pub ty: Ty,
     pub annotation_span: Option[ExprSpan]
 }
@@ -1338,7 +1340,7 @@ let parse_struct_fields_acc
     (pos: Int)
     (acc: Array[StructFieldNode]): StructFieldsResult
 = {
-    let r = parse_struct_field(tokens, pos);
+    let r = parse_struct_field(tokens, pos, acc);
     let new_acc = acc.push(r.value);
     let b = bump_if(tokens, r.next_pos, TokComma);
     if !b.matched || check(tokens, b.next_pos, TokRBrace) {
@@ -1349,15 +1351,23 @@ let parse_struct_fields_acc
 
 struct StructFieldResult { value: StructFieldNode, next_pos: Int }
 
-let parse_struct_field (tokens: Array[lexer.Token]) (pos: Int): StructFieldResult = {
+let parse_struct_field
+    (tokens: Array[lexer.Token])
+    (pos: Int)
+    (previous: Array[StructFieldNode]): StructFieldResult
+= {
     let pub_b = bump_if(tokens, pos, TokPub);
     let name_tok = expect_ident(tokens, pub_b.next_pos);
+    if Array.any(previous, |field| field.name == name_tok.name) {
+        fail_at(pub_b.next_pos, "duplicate struct field declaration `${name_tok.name}`");
+    };
     let colon_pos = expect(tokens, name_tok.next_pos, TokColon, "':'");
     let ty_r = parse_type(tokens, colon_pos);
     StructFieldResult {
         value: StructFieldNode {
             is_pub: pub_b.matched,
             name: name_tok.name,
+            name_offset: offset_at(pub_b.next_pos),
             ty: ty_r.value,
             annotation_span: source_span(colon_pos, ty_r.next_pos)
         },
@@ -2726,20 +2736,24 @@ let parse_expr_path_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[Stri
 let parse_struct_literal (tokens: Array[lexer.Token]) (pos: Int) (path: Array[String]): ExprResult = {
     let open = pos + 1;
     let dotdot_b = bump_if(tokens, open, TokDotDot);
-    if dotdot_b.matched {
+    let r = if dotdot_b.matched {
         let spread_r = parse_expr(tokens, dotdot_b.next_pos);
-        ExprResult {
-            value: EStructLit(path, [], Some(spread_r.value)),
-            next_pos: expect(tokens, spread_r.next_pos, TokRBrace, "'}'")
+        FieldInitsResult {
+            fields: [],
+            spread: Some(spread_r.value),
+            next_pos: spread_r.next_pos
         }
     } else if check(tokens, open, TokRBrace) {
-        ExprResult { value: EStructLit(path, [], None), next_pos: open + 1 }
-    } else {
-        let r = parse_field_inits_acc(tokens, open, [], None);
-        ExprResult {
-            value: EStructLit(path, r.fields, r.spread),
-            next_pos: expect(tokens, r.next_pos, TokRBrace, "'}'")
+        FieldInitsResult {
+            fields: [],
+            spread: None,
+            next_pos: open
         }
+    } else { parse_field_inits_acc(tokens, open, [], None) };
+    let next = expect(tokens, r.next_pos, TokRBrace, "'}'");
+    ExprResult {
+        value: EStructLit(path, r.fields, r.spread, offset_at(r.next_pos)),
+        next_pos: next
     }
 }
 
@@ -3401,7 +3415,7 @@ let render_expr (e: PExpr): String = match e {
     ),
     EUnsafe(block) => "(unsafe ${render_block(block)})",
     ESpawn(block) => "(spawn ${render_block(block)})",
-    EStructLit(path, fields, spread) => {
+    EStructLit(path, fields, spread, _) => {
         let field_strs = Array.map(fields, |f| render_field_init(f));
         let base = Array.concat(["struct-lit", join_dot(path)], field_strs);
         let parts = match spread {
