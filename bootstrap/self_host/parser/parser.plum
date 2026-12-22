@@ -823,7 +823,7 @@ let parse_item (tokens: Array[lexer.Token]) (pos: Int): ItemResult = {
             }
         },
         TokStruct => {
-            let r = parse_struct_decl(tokens, start);
+            let r = parse_struct_decl(tokens, start, false);
             ItemResult {
                 value: ItemNode {
                     is_pub: pub_bump.matched,
@@ -1303,7 +1303,7 @@ let parse_handle_decl (tokens: Array[lexer.Token]) (pos: Int): HandleDeclResult 
     }
 }
 
-let parse_struct_decl (tokens: Array[lexer.Token]) (pos: Int): StructDeclResult = {
+let parse_struct_decl (tokens: Array[lexer.Token]) (pos: Int) (native: Bool): StructDeclResult = {
     let p1 = expect(tokens, pos, TokStruct, "'struct'");
     let name_tok = expect_ident(tokens, p1);
     let generics_r = if check(tokens, name_tok.next_pos, TokLBracket) {
@@ -1321,7 +1321,7 @@ let parse_struct_decl (tokens: Array[lexer.Token]) (pos: Int): StructDeclResult 
         }
     }
     else {
-        let fields_r = parse_struct_fields_acc(tokens, p2, []);
+        let fields_r = parse_struct_fields_acc(tokens, p2, [], native);
         StructDeclResult {
             value: StructDeclNode {
                 name: name_tok.name,
@@ -1338,29 +1338,28 @@ struct StructFieldsResult { value: Array[StructFieldNode], next_pos: Int }
 let parse_struct_fields_acc
     (tokens: Array[lexer.Token])
     (pos: Int)
-    (acc: Array[StructFieldNode]): StructFieldsResult
+    (acc: Array[StructFieldNode])
+    (native: Bool): StructFieldsResult
 = {
-    let r = parse_struct_field(tokens, pos, acc);
+    let r = parse_struct_field(tokens, pos);
+    // Native records keep their duplicate checks in native layout validation.
+    if !native && Array.any(acc, |field| field.name == r.value.name) {
+        let name_pos = bump_if(tokens, pos, TokPub).next_pos;
+        fail_at(name_pos, "duplicate struct field declaration `${r.value.name}`");
+    };
     let new_acc = acc.push(r.value);
     let b = bump_if(tokens, r.next_pos, TokComma);
     if !b.matched || check(tokens, b.next_pos, TokRBrace) {
         StructFieldsResult { value: new_acc, next_pos: b.next_pos }
     }
-    else { parse_struct_fields_acc(tokens, b.next_pos, new_acc) }
+    else { parse_struct_fields_acc(tokens, b.next_pos, new_acc, native) }
 }
 
 struct StructFieldResult { value: StructFieldNode, next_pos: Int }
 
-let parse_struct_field
-    (tokens: Array[lexer.Token])
-    (pos: Int)
-    (previous: Array[StructFieldNode]): StructFieldResult
-= {
+let parse_struct_field (tokens: Array[lexer.Token]) (pos: Int): StructFieldResult = {
     let pub_b = bump_if(tokens, pos, TokPub);
     let name_tok = expect_ident(tokens, pub_b.next_pos);
-    if Array.any(previous, |field| field.name == name_tok.name) {
-        fail_at(pub_b.next_pos, "duplicate struct field declaration `${name_tok.name}`");
-    };
     let colon_pos = expect(tokens, name_tok.next_pos, TokColon, "':'");
     let ty_r = parse_type(tokens, colon_pos);
     StructFieldResult {
@@ -1467,7 +1466,7 @@ struct ExternKindResult { kind: ItemKindNode, next_pos: Int }
 let parse_extern_kind (tokens: Array[lexer.Token]) (abi: StrTok): ExternKindResult =
     if check(tokens, abi.next_pos, TokStruct) {
         if abi.text != "C" { fail_at(abi.next_pos - 1, "native records require the C ABI") };
-        let r = parse_struct_decl(tokens, abi.next_pos);
+        let r = parse_struct_decl(tokens, abi.next_pos, true);
         ExternKindResult { kind: IKNativeStruct(r.value), next_pos: r.next_pos }
     } else if check(tokens, abi.next_pos, TokLet) {
         if abi.text != "C" { fail_at(abi.next_pos - 1, "function exports require the C ABI") };
