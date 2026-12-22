@@ -20,6 +20,7 @@ use diagnostic;
 // 2026-08-27, which is why `pub` on a field did nothing.
 struct StructFieldTemplate {
     name: String,
+    name_offset: Int,
     ty: ITy,
     is_pub: Bool,
     annotation_span: Option[parser.ExprSpan]
@@ -546,6 +547,7 @@ let add_struct
     let generic_names = Array.map(decl.generics, |g| g.name);
     let fields = Array.map(decl.fields, |f| StructFieldTemplate {
         name: f.name,
+        name_offset: f.name_offset,
         ty: resolve_ann_seen(names, item.module, generic_names, f.ty),
         is_pub: f.is_pub,
         annotation_span: f.annotation_span

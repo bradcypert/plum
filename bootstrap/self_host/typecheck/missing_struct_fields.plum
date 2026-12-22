@@ -1,0 +1,55 @@
+use diagnostic;
+use parser;
+
+let check_missing_struct_fields
+    (info: StructInfo)
+    (fields: Array[parser.FieldInitNode])
+    (close: Int): Unit
+= {
+    let missing = Array.filter(
+        info.fields,
+        |declared|
+            !Array.any(fields, |written| written.name == declared.name)
+    );
+    if !Array.is_empty(missing) {
+        let name = parser.bare_type_name(info.name);
+        let label = if missing.len() == 1 { "field" } else { "fields" };
+        let names = Array.join(Array.map(missing, |field| "`${field.name}`"), ", ");
+        fail_type_diagnostic(diagnostic.Diagnostic {
+            code: "MISSING_STRUCT_FIELDS",
+            message: "struct `${name}` is missing ${label}: ${names}",
+            location: type_error_location(close, Some(close + 1)),
+            data: JsonObject([
+                JsonEntry {
+                    key: "missingFields",
+                    value: JsonArray(Array.map(missing, |field| JsonString(field.name)))
+                }
+            ]),
+            fix: None,
+            related: missing_field_notes(info.path, missing)
+        });
+    };
+}
+
+let missing_field_notes
+    (path: String)
+    (fields: Array[StructFieldTemplate]): Array[diagnostic.RelatedLocation]
+= {
+    let mut notes = [];
+    if diagnostic.navigable_source_path(path) {
+        for field in fields {
+            let start = field.name_offset;
+            if start >= 0 {
+                notes = notes.push(diagnostic.RelatedLocation {
+                    location: diagnostic.Location {
+                        path: path,
+                        start: start,
+                        end: Some(start + String.char_len(field.name))
+                    },
+                    message: "Field `${field.name}` declared here"
+                });
+            };
+        };
+    };
+    notes
+}

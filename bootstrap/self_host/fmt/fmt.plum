@@ -105,7 +105,7 @@ let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit]
         EIndex(b, i) => expr_edits(chars, i, expr_edits(chars, b, acc)),
         ETuple(xs) => list_edits(chars, xs, 0, acc),
         EArray(xs) => list_edits(chars, xs, 0, acc),
-        EStructLit(_, fields, spread) => {
+        EStructLit(_, fields, spread, _) => {
             let a = field_edits(chars, fields, 0, acc);
             match spread {
                 Some(x) => expr_edits(chars, x, a),

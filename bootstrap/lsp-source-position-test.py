@@ -194,6 +194,7 @@ def check(compiler):
     check_identifier_diagnostics(compiler)
     check_field_update_conflicts(compiler)
     check_field_type_diagnostics(compiler)
+    check_missing_struct_fields(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -446,6 +447,115 @@ def check_field_type_diagnostics(compiler):
             client.request("textDocument/formatting")
             [invalid_spread] = client.notifications[-1]["params"]["diagnostics"]
             assert invalid_spread["message"].startswith("struct-literal '..' base:"), invalid_spread
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_missing_struct_fields(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-missing-struct-fields-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        library = root / "dependency" / "model"
+        project.mkdir()
+        library.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", library / "main.plum"
+        model = "pub struct Profile[T] { pub name: String, age: T }\r\n"
+        (project / "plum.pkg").write_text(
+            'Package { name: "app", deps: [Dep { name: "model", path: "../dependency" }] }'
+        )
+        (library.parent / "plum.pkg").write_text('Package { name: "model" }')
+        declaration.write_bytes(model.encode())
+        clean = ("struct Empty {}\n"
+                 "struct Profile { name: String, age: Int }\n"
+                 "struct User { profile: Profile, enabled: Bool }\n"
+                 'let empty (): Empty = Empty {}\n'
+                 'let full (age: Int): Profile = Profile { age, name: "Ada" }\n'
+                 'let copy (base: Profile): Profile = Profile { ..base }\n'
+                 'let update (base: Profile): Profile = Profile { name: "Ada", ..base }\n'
+                 'let nested (base: User): User = User { profile.name: "Ada", ..base }\n')
+        path.write_bytes(clean.encode())
+        cases = (
+            ('struct Profile { zone: Int, name: String, age: Int, active: Bool }\r\n'
+             'let demo (name: String): Profile = { let emoji = "😀"; Profile { active: true, name, } }\r\n',
+             "Profile { active: true, name, }", ["zone", "age"], path),
+            ('struct Profile { zone: Int, age: Int }\nlet demo (): Profile = Profile {}\n',
+             "Profile {}", ["zone", "age"], path),
+            ('use model as m;\nlet demo (): m.Profile[U8] = m.Profile { name: "Ada" }\n',
+             'm.Profile { name: "Ada" }', ["age"], declaration),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for source, literal, missing, target in cases:
+                close = source.index(literal) + len(literal) - 1
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert editor["code"] == "MISSING_STRUCT_FIELDS", editor
+                assert editor["data"] == {"missingFields": missing}, editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, close),
+                    "end": diagnostic_position(source, close + 1),
+                }, editor
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [worker] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for key in ("code", "message", "data"):
+                    assert worker[key] == editor[key], worker
+                assert (worker["location"]["start"], worker["location"]["end"]) == (close, close + 1), worker
+                defining_source = source if target == path else model
+                editor_notes = []
+                assert len(worker["related"]) == len(missing), worker
+                for field, note in zip(missing, worker["related"]):
+                    start = defining_source.index(f"{field}:")
+                    end = start + len(field)
+                    message = f"Field `{field}` declared here"
+                    location = note["location"]
+                    actual_path = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                    assert actual_path.endswith(b"/" + target.relative_to(root).as_posix().encode()), note
+                    assert note["message"] == message, note
+                    assert (location["start"], location["end"]) == (start, end), note
+                    editor_notes.append({
+                        "message": message,
+                        "location": {"uri": uri(target), "range": {
+                            "start": diagnostic_position(defining_source, start),
+                            "end": diagnostic_position(defining_source, end),
+                        }},
+                    })
+                assert editor["relatedInformation"] == editor_notes, editor
+
+            source = ("struct Point { x: Int, y: Int }\n"
+                      "struct Shape { point: Point, sides: Int }\n"
+                      "let demo (point: Point): Shape = Shape { point.x: point, point.y: point }\n")
+            client.notify("didChange", path, source)
+            client.request("textDocument/formatting")
+            [invalid_update] = client.notifications[-1]["params"]["diagnostics"]
+            assert invalid_update["message"] == "a dotted struct update requires a `..` spread", invalid_update
+
+            source = "struct Profile { age: Int, age: Int }\nlet demo (): Profile = Profile { age: 42 }\n"
+            client.notify("didChange", path, source)
+            client.request("textDocument/formatting")
+            [duplicate_field] = client.notifications[-1]["params"]["diagnostics"]
+            assert duplicate_field["message"] == "duplicate struct field declaration `age`", duplicate_field
 
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")

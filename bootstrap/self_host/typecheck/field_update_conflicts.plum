@@ -9,9 +9,21 @@ struct WrittenFieldPath {
 // The map records the first write at or below each path prefix.
 // Exact writes conflict with either kind of entry; descendant writes
 // conflict only with an earlier exact write to the same prefix.
-let check_field_update_conflicts (fields: Array[parser.FieldInitNode]): Unit = {
+let check_field_update_conflicts (fields: Array[parser.FieldInitNode]) (dotted: Bool): Unit = {
     if fields.len() >= 2 {
-        index_field_writes(fields, -1);
+        // Small flat literals only need a bounded scan of their field names.
+        // Keep the index for nested paths and large literals.
+        if dotted || fields.len() > 8 {
+            index_field_writes(fields, -1);
+        } else {
+            for later in 1..fields.len() {
+                for earlier in 0..later {
+                    if fields[earlier].name == fields[later].name {
+                        fail_conflicting_field_update(fields[earlier], fields[later]);
+                    };
+                };
+            };
+        };
     }
 }
 
