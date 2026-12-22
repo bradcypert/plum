@@ -19,6 +19,14 @@ struct Expansion {
 let format_layout (path: String) (src: String): String = format_layout_kept(path, src, [])
 
 let format_layout_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
+    let expanded = restore_kept(path, src, expand_layout(path, src, kept), kept);
+    let indented = restore_kept(path, src, format_once(path, expanded), kept);
+    restore_kept(path, src, format_width_kept(path, indented, kept), kept)
+}
+
+// Finish with the parser and its structural working set before indentation
+// or width layout starts allocating its own token stream.
+let expand_layout (path: String) (src: String) (kept: Array[KeptRange]): String = {
     let original = lexer.tokenize_spanned_at(src, path);
     let normalized = restore_kept(path, src, normalize_gaps(src, original), kept);
     // Restoring protected gaps can also recover the original byte positions.
@@ -33,35 +41,38 @@ let format_layout_kept (path: String) (src: String) (kept: Array[KeptRange]): St
     let x = Expansion {
         source: source,
         lexed: lexed,
-        closes: matching_groups(lexed, 0, [], closes),
+        closes: matching_groups(lexed.tokens, 0, [], closes),
         breaks: ref(breaks),
         generation: ref(0),
         newline: if normalized.contains("\r\n") { "\r\n" } else { "\n" }
     };
     expand_items(x, items, 0);
     let anchors: Map[Int, Int] = Map.new(());
-    let expanded = restore_kept(path, src, render_expansion(x, 0, anchors, 0, ""), kept);
-    let indented = restore_kept(path, src, format_once(path, expanded), kept);
-    restore_kept(path, src, format_width_kept(path, indented, kept), kept)
+    render_expansion(x, 0, anchors, 0, "")
 }
 
-// Source offsets are codepoints. Index braces, parentheses and brackets once
-// so nested records and types do not require repeated whole-file scans.
+// Index braces, parentheses and brackets once so nested records and types
+// do not require repeated whole-file scans.
 let matching_groups
-    (lexed: lexer.LexedSource)
+    (tokens: Array[lexer.Token])
     (i: Int)
     (stack: Array[Int])
     (acc: Map[Int, Int]): Map[Int, Int]
 =
-    if i >= lexed.tokens.len() { acc }
+    if i >= tokens.len() { acc }
     else {
-        let tok = lexed.tokens[i];
+        let tok = tokens[i];
         if tok == TokLBrace || tok == TokLParen || tok == TokLBracket {
-            matching_groups(lexed, i + 1, stack.push(i), acc)
+            matching_groups(tokens, i + 1, stack.push(i), acc)
         } else if (tok == TokRBrace || tok == TokRParen || tok == TokRBracket) && !stack.is_empty() {
             let open = stack[stack.len() - 1];
-            matching_groups(lexed, i + 1, stack.slice(0, stack.len() - 1), Map.insert(acc, open, i))
-        } else { matching_groups(lexed, i + 1, stack, acc) }
+            matching_groups(
+                tokens,
+                i + 1,
+                stack.slice(0, stack.len() - 1),
+                Map.insert(acc, open, i)
+            )
+        } else { matching_groups(tokens, i + 1, stack, acc) }
     }
 
 let token_index (x: Expansion) (offset: Int): Int =

@@ -116,6 +116,15 @@ with tempfile.TemporaryDirectory(prefix="plum-width-") as temp:
     # indivisible, even when they alone exceed the soft line width.
     check('let literal (): String = "' + 'λ🙂, // ; ' * 20 + '"\n')
 
+    # A signature line can exceed 100 bytes and still fit in source columns.
+    # Interpolation and CRLF must keep their original bytes on either side
+    # of that column boundary.
+    for count in (53, 54):
+        call = 'wrap("' + 'λ' * count + ' ${1}", "tail")\r\n'
+        prefix = 'let unicode (): String ='
+        expected = prefix + (' ' if count == 53 else '\r\n    ') + call
+        check(prefix + ' ' + call, expected)
+
     # Incidental breaks inside short groups have the same canonical answer.
     for compact, broken in [
         ('consume(first, second)', 'consume(\nfirst,\nsecond\n)'),
