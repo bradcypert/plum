@@ -6465,8 +6465,8 @@ let infer_struct_lit_expected
     } else { () };
     match best_struct(p2.ctx, p2.current, name) {
         Some(info) => {
-            check_field_update_conflicts(fields0);
             let dotted = Array.any(fields0, |field| !Array.is_empty(field.extra_path));
+            check_field_update_conflicts(fields0, dotted);
             let fr = fresh_list(state, info.generics.len());
             let lit_ty = ITStruct(info.name, fr.tys);
             let contextual = seed_expected_result(acc, lit_ty, expected);
