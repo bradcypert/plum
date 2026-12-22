@@ -1,0 +1,95 @@
+use diagnostic;
+use parser;
+
+let unify_struct_field_value
+    (field: parser.FieldInitNode)
+    (owner: StructInfo)
+    (name: String)
+    (field_ty: ITy)
+    (value: InferResult): Subst
+= {
+    let actual = subst_apply(value.subst, value.ty);
+    let expected = subst_apply(value.subst, field_ty);
+    match unify(actual, expected) {
+        Ok(s) => subst_compose(s, value.subst),
+        Err(_) => {
+            fail_field_type(field, owner, name, expected, actual);
+            value.subst
+        },
+    }
+}
+
+// A computed spread may be typed after the writes. If it has the right
+// owner, compare the existing typed values against its instantiated fields.
+let check_spread_field_types
+    (p2: Program2)
+    (owner: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldInitNode])
+    (values: Array[TExpr])
+    (subst: Subst): Unit
+=
+    for i in 0..values.len() {
+        let field = fields[i];
+        match resolve_update_path(p2, owner, args, update_path(field), []) {
+            UpdatePathResolved(steps) => {
+                let leaf = steps[steps.len() - 1];
+                let actual = subst_apply(subst, values[i].ty);
+                let expected = subst_apply(subst, leaf.ty);
+                match unify(actual, expected) {
+                    Ok(_) => (),
+                    Err(_) => fail_field_type(field, leaf.owner, leaf.name, expected, actual),
+                }
+            },
+            _ => (),
+        };
+    }
+
+let fail_field_type
+    (field: parser.FieldInitNode)
+    (owner: StructInfo)
+    (name: String)
+    (expected_ty: ITy)
+    (actual_ty: ITy): Unit
+= {
+    let path = parser.field_init_path(field);
+    let expected = diagnostic_type_name(render_ty(expected_ty));
+    let actual = diagnostic_type_name(render_ty(actual_ty));
+    let location = if field.value_start >= 0 && field.value_end > field.value_start {
+        type_error_location(field.value_start, Some(field.value_end))
+    } else {
+        type_error_location(current_err_offset(()), None)
+    };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "FIELD_TYPE_MISMATCH",
+        message: "field `${path}` expects `${expected}`, but this value is `${actual}`",
+        location: location,
+        data: JsonObject([
+            JsonEntry { key: "path", value: JsonString(path) },
+            JsonEntry { key: "expected", value: JsonString(expected) },
+            JsonEntry { key: "actual", value: JsonString(actual) },
+        ]),
+        fix: None,
+        related: field_declaration_note(owner, name),
+    })
+}
+
+let field_declaration_note (owner: StructInfo) (name: String): Array[diagnostic.RelatedLocation] =
+    if diagnostic.navigable_source_path(owner.path) {
+        match Array.find(owner.fields, |field| field.name == name) {
+            Some(field) => match field.annotation_span {
+                Some(span) => [
+                    diagnostic.RelatedLocation {
+                        location: diagnostic.Location {
+                            path: owner.path,
+                            start: span.start,
+                            end: Some(span.end)
+                        },
+                        message: "Field type declared here"
+                    }
+                ],
+                None => [],
+            },
+            None => [],
+        }
+    } else { [] }

@@ -1,2 +1,2 @@
-error: field name: Int != String
-main.plum:13:1
+error: field `name` expects `String`, but this value is `Int`
+main.plum:17:29

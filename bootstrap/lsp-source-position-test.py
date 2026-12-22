@@ -193,6 +193,7 @@ def check(compiler):
     check_call_arity_diagnostics(compiler)
     check_identifier_diagnostics(compiler)
     check_field_update_conflicts(compiler)
+    check_field_type_diagnostics(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -319,6 +320,146 @@ def check_argument_diagnostics(compiler):
                 client.proc.wait()
 
 
+def check_field_type_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-field-types-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        library = root / "dependency" / "model"
+        project.mkdir()
+        library.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", library / "main.plum"
+        model = "pub struct Box[T] { pub value: T }\r\n"
+        clean = ("struct Box[T] { value: T }\n"
+                 "struct Context { box: Box[Int] }\n"
+                 "let extract (base: Context): Int = base.box.value\n"
+                 "let use_pair[T] (pair: (U8, T, (T) -> Int)): Unit = ()\n"
+                 "let main (): Unit = { let update = |base| Box { value: extract(base), ..base.box }; "
+                 "let result = update(Context { box: Box { value: 1 } }); "
+                 "use_pair((1, result, |p| p.value)) }\n")
+        (project / "plum.pkg").write_text(
+            'Package { name: "app", deps: [Dep { name: "model", path: "../dependency" }] }'
+        )
+        (library.parent / "plum.pkg").write_text('Package { name: "model" }')
+        declaration.write_bytes(model.encode())
+        path.write_text(clean)
+
+        cases = (
+            ('struct Profile { name: String }\r\n'
+             'let demo (): Profile = { let emoji = "😀"; Profile { name: (41 + 1) } }\r\n',
+             "(41 + 1)", "name", "String", "Int", "String", path),
+            ('struct Profile { name: String }\n'
+             'let demo (base: Profile): Profile = { let name = 42; Profile { name, ..base } }\n',
+             "name", "name", "String", "Int", "String", path),
+            ('use model as m;\nstruct User { profile: m.Box[String] }\n'
+             'let demo (base: User): User = User { profile.value: { let n = 41; n + 1 }, ..base }\n',
+             "{ let n = 41; n + 1 }", "profile.value", "String", "Int", "T", declaration),
+            ('struct Packet { payload: Array[U8] }\n'
+             'let demo (): Packet = Packet { payload: ["bad"] }\n',
+             '["bad"]', "payload", "Array[U8]", "Array[String]", "Array[U8]", path),
+            ('struct Packet { payload: Array[Array[U8]] }\n'
+             'let demo (): Packet = Packet { payload: [[], ["bad"]] }\n',
+             '[[], ["bad"]]', "payload", "Array[Array[U8]]", "Array[Array[String]]", "Array[Array[U8]]", path),
+            ('struct Packet { version: U8 }\nlet version (): String = "bad"\n'
+             'let demo (base: Packet): Packet = Packet { version: version(), ..base }\n',
+             "version()", "version", "U8", "String", "U8", path),
+            ('struct Packet { encode: (U8) -> U8 }\n'
+             'let demo (): Packet = Packet { encode: |n| n.to_string() }\n',
+             "|n| n.to_string()", "encode", "(U8) -> U8", "(U8) -> String", "(U8) -> U8", path),
+            ('struct Packet { version: U8 }\n'
+             'let demo (n: Int): Packet = Packet { version: 1 + n }\n',
+             "1 + n", "version", "U8", "Int", "U8", path),
+            ('struct Packet { version: I8 }\n'
+             'let demo (n: Int): Packet = Packet { version: -n }\n',
+             "-n", "version", "I8", "Int", "I8", path),
+            ('struct Packet { version: U8 }\n'
+             'let demo (): Packet = Packet { version: (|n| n.to_string())(1) }\n',
+             "(|n| n.to_string())(1)", "version", "U8", "String", "U8", path),
+            ('use model as m;\nlet demo (): m.Box[String] = m.Box { value: 42 }\n',
+             "42", "value", "String", "Int", "T", declaration),
+            ('use model as m;\n'
+             'let demo (base: m.Box[String]): Unit = { let bad = m.Box { value: 42, ..base }; () }\n',
+             "42", "value", "String", "Int", "T", declaration),
+            ('use model as m;\nstruct User[T] { profile: m.Box[T] }\n'
+             'let demo (base: User[String]): Unit = { let bad = User { profile . value: 42, ..base }; () }\n',
+             "42", "profile.value", "String", "Int", "T", declaration),
+            ('use model as m;\nstruct User[T] { profile: m.Box[T] }\n'
+             'let base (): User[String] = User { profile: m.Box { value: "Ada" } }\n'
+             'let demo (): Unit = { let bad = User { profile.value: 42, ..base() }; () }\n',
+             "42", "profile.value", "String", "Int", "T", declaration),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for source, value, field, expected, actual, annotation, target in cases:
+                start = source.rindex(value)
+                end = start + len(value)
+                defining_source = source if target == path else model
+                annotation_start = (source.index(annotation) if target == path
+                                    else model.rindex(annotation))
+                annotation_end = annotation_start + len(annotation)
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert editor["code"] == "FIELD_TYPE_MISMATCH", editor
+                assert editor["data"] == {"path": field, "expected": expected, "actual": actual}, editor
+                assert editor["range"] == {"start": diagnostic_position(source, start),
+                                           "end": diagnostic_position(source, end)}, editor
+                assert editor["relatedInformation"] == [{
+                    "message": "Field type declared here",
+                    "location": {"uri": uri(target), "range": {
+                        "start": diagnostic_position(defining_source, annotation_start),
+                        "end": diagnostic_position(defining_source, annotation_end),
+                    }},
+                }], editor
+                assert path.read_text() == clean
+
+                path.write_bytes(source.encode())
+                [worker] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_text(clean)
+                for key in ("code", "message", "data"):
+                    assert worker[key] == editor[key], worker
+                assert (worker["location"]["start"], worker["location"]["end"]) == (start, end), worker
+                [note] = worker["related"]
+                assert note["message"] == "Field type declared here", note
+                location = note["location"]
+                actual_path = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                assert actual_path.endswith(b"/" + target.relative_to(root).as_posix().encode()), note
+                assert (location["start"], location["end"]) == (annotation_start, annotation_end), note
+
+            source = ('struct Packet { version: U8 }\nlet version (number: U8): U8 = number\n'
+                      'let demo (): Packet = Packet { version: version("bad") }\n')
+            client.notify("didChange", path, source)
+            client.request("textDocument/formatting")
+            [inner] = client.notifications[-1]["params"]["diagnostics"]
+            assert inner["code"] == "ARGUMENT_TYPE_MISMATCH", inner
+
+            source = ('use model as m;\nlet base (): m.Box[String] = m.Box { value: "Ada" }\n'
+                      'let demo (): m.Box[Int] = m.Box { value: 42, ..base() }\n')
+            client.notify("didChange", path, source)
+            client.request("textDocument/formatting")
+            [invalid_spread] = client.notifications[-1]["params"]["diagnostics"]
+            assert invalid_spread["message"].startswith("struct-literal '..' base:"), invalid_spread
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
 def check_identifier_diagnostics(compiler):
     with tempfile.TemporaryDirectory(prefix="plum-identifier-diagnostics-") as directory:
         root = Path(directory)
@@ -422,7 +563,7 @@ def check_identifier_diagnostics(compiler):
              "vaule: 1", "vaule", "Box[U8]", ["value"], ""),
             ('struct Box[T] { value: T }\n'
              'let demo (base: Box[Int]): Unit = { let box = Box { vaule: 1, ..base }; () }\n',
-             "vaule: 1", "vaule", "Box[T]", ["value"], ""),
+             "vaule: 1", "vaule", "Box[Int]", ["value"], ""),
             (user + 'let demo (base: User): User = User { nmae: "Ada", name: "Al", ..base }\n',
              'nmae: "Ada"', "nmae", "User", [], ""),
             (user + 'let demo (value: User): String = match value { User { nmae: x } => x, }\n',

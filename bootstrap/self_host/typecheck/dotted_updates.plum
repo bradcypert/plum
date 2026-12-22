@@ -1,6 +1,10 @@
 use parser;
 
-struct UpdateStep { name: String, ty: ITy }
+struct UpdateStep {
+    name: String,
+    ty: ITy,
+    owner: StructInfo
+}
 
 enum UpdatePathResolution {
     UpdatePathResolved(Array[UpdateStep]),
@@ -28,7 +32,11 @@ let resolve_update_path
             UpdateFieldPrivate(info, name)
         } else {
             let ty = instantiate_template(info.generics, args, field.ty);
-            let next = steps.push(UpdateStep { name: name, ty: ty });
+            let next = steps.push(UpdateStep {
+                name: name,
+                ty: ty,
+                owner: info
+            });
             if next.len() == path.len() { UpdatePathResolved(next) }
             else {
                 // Only a declared struct field can be traversed. A field
@@ -168,15 +176,24 @@ let infer_dotted_struct_update
             i
         );
         let leaf = steps[steps.len() - 1];
-        let value = infer_struct_field_value(p2, fresh_state, env, subst, fields[i].value, leaf.ty);
-        subst = unify_struct_field_value(leaf.name, leaf.ty, value);
+        let field = fields[i];
+        let value = infer_deferred_value(p2, fresh_state, env, subst, field.value, leaf.ty);
+        subst = unify_struct_field_value(field, leaf.owner, leaf.name, leaf.ty, value);
         fresh_state = value.state;
         updates = updates.push(TypedUpdate { steps: steps, value: value.texpr });
         // The spread's type constrains later initializers once the first
         // dotted field needs it. Its value is still evaluated last.
         if Option.is_none(spread) && !Array.is_empty(fields[i].extra_path) {
             let br = infer_expr(p2, fresh_state, env, subst, base);
-            subst = unify_struct_spread(lit_ty, br);
+            subst = unify_struct_spread(
+                p2,
+                root,
+                lit_ty,
+                acc,
+                br,
+                fields,
+                Array.map(updates, |update| update.value)
+            );
             fresh_state = br.state;
             spread = Some(br.texpr);
         };

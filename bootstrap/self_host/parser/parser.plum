@@ -83,7 +83,9 @@ pub struct FieldInitNode {
     pub name: String,
     pub extra_path: Array[FieldPathSegment],
     pub value: PExpr,
-    pub offset: Int
+    pub offset: Int,
+    pub value_start: Int,
+    pub value_end: Int
 }
 
 pub enum PExpr {
@@ -262,7 +264,8 @@ pub struct LetDefNode {
 pub struct StructFieldNode {
     pub is_pub: Bool,
     pub name: String,
-    pub ty: Ty
+    pub ty: Ty,
+    pub annotation_span: Option[ExprSpan]
 }
 
 pub struct StructDeclNode {
@@ -1355,7 +1358,8 @@ let parse_struct_field (tokens: Array[lexer.Token]) (pos: Int): StructFieldResul
         value: StructFieldNode {
             is_pub: pub_b.matched,
             name: name_tok.name,
-            ty: ty_r.value
+            ty: ty_r.value,
+            annotation_span: source_span(colon_pos, ty_r.next_pos)
         },
         next_pos: ty_r.next_pos
     }
@@ -2794,7 +2798,9 @@ let parse_field_init (tokens: Array[lexer.Token]) (pos: Int): FieldInitResult = 
                 offset: offset_at(pos),
                 name: name_tok.name,
                 extra_path: extra_r.value,
-                value: value_r.value
+                value: value_r.value,
+                value_start: offset_at(colon_b.next_pos),
+                value_end: end_offset_at(value_r.next_pos - 1)
             },
             next_pos: value_r.next_pos
         }
@@ -2804,7 +2810,9 @@ let parse_field_init (tokens: Array[lexer.Token]) (pos: Int): FieldInitResult = 
                 offset: offset_at(pos),
                 name: name_tok.name,
                 extra_path: [],
-                value: EIdent(name_tok.name, offset_at(pos))
+                value: EIdent(name_tok.name, offset_at(pos)),
+                value_start: offset_at(pos),
+                value_end: end_offset_at(name_tok.next_pos - 1)
             },
             next_pos: extra_r.next_pos
         }
@@ -2815,7 +2823,9 @@ let parse_field_init (tokens: Array[lexer.Token]) (pos: Int): FieldInitResult = 
                 offset: offset_at(pos),
                 name: name_tok.name,
                 extra_path: extra_r.value,
-                value: EInt("0", -1)
+                value: EInt("0", -1),
+                value_start: -1,
+                value_end: -1
             },
             next_pos: extra_r.next_pos
         }
