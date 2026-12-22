@@ -12,10 +12,9 @@ use lexer;
 // character.
 //
 // So it is the REAL lexer, and the reason that is even possible is that
-// `lexer.tokenize_spanned` is LOSSLESS: it records where every token
-// starts and ends, and `bootstrap/lossless-check` asserts that every gap
-// between two tokens contains nothing but trivia. Walk the tokens in
-// order, emit the gap then the token, and you have the file back. This
+// `lexer.tokenize_byte_spans` is LOSSLESS: it records where every token
+// starts and ends. Walk the tokens in order, emit the gap then the token,
+// and you have the file back. `bootstrap/highlight-check` verifies this. This
 // module emits the gap then the token WRAPPED IN A SPAN, and has the
 // file back with markup.
 //
@@ -114,9 +113,8 @@ pub let hl_html (source: String): String =
 // out highlighting large files. hl_append_gap moves the accumulator into
 // its own mutable binding before pushing comment and whitespace pieces.
 let hl_pieces (source: String): Array[HlPiece] = {
-    let lexed = lexer.tokenize_spanned(source);
+    let lexed = lexer.tokenize_byte_spans(source, "<source>");
     let bytes = source.as_bytes();
-    let mut offset = 0;
     let mut at = 0;
     let mut acc = [];
     // True while the walk is inside a declaration HEAD -- between
@@ -127,13 +125,9 @@ let hl_pieces (source: String): Array[HlPiece] = {
     // two tokens further on. Every heading in the generated reference
     // has that shape, so it is worth getting right.
     let mut in_def = false;
-    // Token spans count source characters. Walk them in order with
-    // a byte cursor so the renderer can slice directly from the source.
     for i in 0..lexed.tokens.len() {
-        let start = lexed.starts[i];
-        let end = lexed.ends[i];
-        let first = lexer.advance_source_units(bytes, at, start - offset);
-        let after = lexer.advance_source_units(bytes, first, end - start);
+        let first = lexed.byte_starts[i];
+        let after = lexed.byte_ends[i];
         if at < first {
             acc = hl_append_gap(bytes, at, first, acc);
         };
@@ -153,7 +147,7 @@ let hl_pieces (source: String): Array[HlPiece] = {
                 acc = acc.push(HlPiece { cls: cls, text: name });
             },
             tok => {
-                let text = str_of_bytes_raw(bytes.slice(first, after));
+                let text = lexer.source_byte_text(bytes, first, after);
                 match tok {
                     TokInterpStr(_) => {
                         for piece in hl_interp_pieces(text, 0, []) {
@@ -167,7 +161,6 @@ let hl_pieces (source: String): Array[HlPiece] = {
                 in_def = hl_still_in_def(in_def, tok);
             },
         };
-        offset = end;
         at = after;
     };
     acc
@@ -236,8 +229,6 @@ let hl_interp_pieces (text: String) (from: Int) (acc: Array[HlPiece]): Array[HlP
 
 let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
 
-let str_of_bytes_raw (bytes: Bytes): String = ""
-
 // A delimiter matches only when its last byte ends a source unit.
 let hl_gap_boundary (bytes: Bytes) (at: Int) (size: Int): Bool =
     if at >= size { true }
@@ -245,18 +236,6 @@ let hl_gap_boundary (bytes: Bytes) (at: Int) (size: Int): Bool =
         let byte = bytes_at_raw(bytes, at);
         byte < 128 || byte >= 192
     }
-
-// Reuse static strings for single-byte whitespace between tokens.
-let hl_whitespace (bytes: Bytes) (from: Int) (end: Int): String =
-    if from + 1 == end {
-        match bytes_at_raw(bytes, from) {
-            9 => "\t",
-            10 => "\n",
-            13 => "\r",
-            32 => " ",
-            _ => str_of_bytes_raw(bytes.slice(from, end)),
-        }
-    } else { str_of_bytes_raw(bytes.slice(from, end)) }
 
 // Emit whitespace as-is for <pre> and give each comment its own class.
 let hl_append_gap (bytes: Bytes) (from: Int) (end: Int) (acc: Array[HlPiece]): Array[HlPiece] = {
@@ -267,24 +246,24 @@ let hl_append_gap (bytes: Bytes) (from: Int) (end: Int) (acc: Array[HlPiece]): A
         let byte = bytes_at_raw(bytes, at);
         if in_comment {
             if byte == 10 && hl_gap_boundary(bytes, at + 1, end) {
-                let text = str_of_bytes_raw(bytes.slice(start, at));
+                let text = lexer.source_byte_text(bytes, start, at);
                 pieces = pieces.push(HlPiece { cls: hl_comment_class(text), text: text });
                 start = at;
                 in_comment = false;
             };
         } else if byte == 47 && at + 1 < end && bytes_at_raw(bytes, at + 1) == 47
             && hl_gap_boundary(bytes, at + 2, end) {
-                let text = hl_whitespace(bytes, start, at);
+                let text = lexer.source_byte_text(bytes, start, at);
                 pieces = pieces.push(HlPiece { cls: "", text: text });
                 start = at;
                 in_comment = true;
             };
     };
     if in_comment {
-        let text = str_of_bytes_raw(bytes.slice(start, end));
+        let text = lexer.source_byte_text(bytes, start, end);
         pieces = pieces.push(HlPiece { cls: hl_comment_class(text), text: text });
     } else {
-        pieces = pieces.push(HlPiece { cls: "", text: hl_whitespace(bytes, start, end) });
+        pieces = pieces.push(HlPiece { cls: "", text: lexer.source_byte_text(bytes, start, end) });
     };
     pieces
 }

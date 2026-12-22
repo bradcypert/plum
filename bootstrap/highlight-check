@@ -10,7 +10,7 @@ people copy and paste, and a highlighter that drops a character
 produces a snippet that looks right and does not compile.
 
 It holds because `plum highlight` is the REAL lexer rather than a regex
-approximation, and `lexer.tokenize_spanned` is lossless: token spans
+approximation, and `lexer.tokenize_byte_spans` is lossless: token ranges
 plus the gaps between them are the whole file. This harness is what
 keeps that true, and it is the reason a highlighter for Plum could be
 written at all without maintaining a second, worse lexer.
@@ -55,25 +55,37 @@ EXPECTED_LEX_ERRORS = {
 }
 
 
-def check_comment_spans(plum: str) -> bool:
-    source = '/// résumé <&\r\n// note 🐈\r\nlet name = "é ${1}" // tail >'
-    expected = (
-        '<span class="d">/// résumé &lt;&amp;\r</span>\n'
-        '<span class="c">// note 🐈\r</span>\n'
-        '<span class="k">let</span> <span class="f">name</span> <span class="o">=</span> '
-        '<span class="s">"é ${</span><span class="n">1</span><span class="s">}"</span> '
-        '<span class="c">// tail &gt;</span>'
-    )
+def check_exact_spans(plum: str) -> bool:
+    cases = {
+        'comments and line endings': (
+            '/// résumé <&\r\n// note 🐈\r\nlet name = "é ${1}" // tail >',
+            '<span class="d">/// résumé &lt;&amp;\r</span>\n'
+            '<span class="c">// note 🐈\r</span>\n'
+            '<span class="k">let</span> <span class="f">name</span> <span class="o">=</span> '
+            '<span class="s">"é ${</span><span class="n">1</span><span class="s">}"</span> '
+            '<span class="c">// tail &gt;</span>',
+        ),
+        'adjacent punctuation and interpolation': (
+            'let item = ((1))\r\nlet text = "🐦 ${f(1)}${2}&"// tail >',
+            '<span class="k">let</span> <span class="f">item</span> <span class="o">=</span> '
+            '<span class="o">((</span><span class="n">1</span><span class="o">))</span>\r\n'
+            '<span class="k">let</span> <span class="f">text</span> <span class="o">=</span> '
+            '<span class="s">"🐦 ${</span>f<span class="o">(</span>'
+            '<span class="n">1</span><span class="o">)</span><span class="s">}${</span>'
+            '<span class="n">2</span><span class="s">}&amp;"</span><span class="c">// tail &gt;</span>',
+        ),
+    }
     with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / "comment_spans.plum"
-        src.write_bytes(source.encode("utf-8"))
-        done = subprocess.run([plum, "highlight", src], capture_output=True)
-    if done.returncode == 0 and done.stdout == expected.encode("utf-8"):
-        return True
-    print("FAIL comment spans: expected exact HTML for CRLF and EOF comments")
-    print(f"    out: {done.stdout!r}")
-    print(f"    err: {done.stderr!r}")
-    return False
+        src = Path(tmp) / "exact_spans.plum"
+        for name, (source, expected) in cases.items():
+            src.write_bytes(source.encode("utf-8"))
+            done = subprocess.run([plum, "highlight", src], capture_output=True)
+            if done.returncode != 0 or done.stdout != expected.encode("utf-8"):
+                print(f"FAIL {name}: expected exact HTML")
+                print(f"    out: {done.stdout!r}")
+                print(f"    err: {done.stderr!r}")
+                return False
+    return True
 
 
 def main() -> int:
@@ -128,10 +140,10 @@ def main() -> int:
     if failed:
         print(f"highlight-check: FAILED ({failed} of {len(files)})")
         return 1
-    if not check_comment_spans(plum):
+    if not check_exact_spans(plum):
         return 1
 
-    print(f"highlight-check: {len(files)} file(s) round-trip identical, comment spans match")
+    print(f"highlight-check: {len(files)} file(s) round-trip identical, exact spans match")
     return 0
 
 
