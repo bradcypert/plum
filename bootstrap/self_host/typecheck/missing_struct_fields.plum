@@ -36,19 +36,12 @@ let missing_field_notes
     (fields: Array[StructFieldTemplate]): Array[diagnostic.RelatedLocation]
 = {
     let mut notes = [];
-    if diagnostic.navigable_source_path(path) {
-        for field in fields {
-            let start = field.name_offset;
-            if start >= 0 {
-                notes = notes.push(diagnostic.RelatedLocation {
-                    location: diagnostic.Location {
-                        path: path,
-                        start: start,
-                        end: Some(start + String.char_len(field.name))
-                    },
-                    message: "Field `${field.name}` declared here"
-                });
-            };
+    for field in fields {
+        match field_name_declaration_note(path, field) {
+            Some(note) => {
+                notes = notes.push(note);
+            },
+            None => (),
         };
     };
     notes

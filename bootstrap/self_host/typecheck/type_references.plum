@@ -25,7 +25,7 @@ let note_pattern_type_references
                 },
                 _ => cursor,
             },
-            PVariant(parts, children) => match typed {
+            PVariant(parts, children, _) => match typed {
                 TPVariant(identity, _, checked) => {
                     let prefix = Array.slice(parts, 0, parts.len() - 1);
                     let next = note_pattern_type_site(path, parts, prefix, identity, cursor);

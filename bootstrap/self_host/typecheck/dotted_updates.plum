@@ -10,7 +10,7 @@ struct UpdateStep {
 enum UpdatePathResolution {
     UpdatePathResolved(Array[UpdateStep]),
     UpdateFieldMissing(StructInfo, Array[ITy], Int),
-    UpdateFieldPrivate(StructInfo, String),
+    UpdateFieldPrivate(StructInfo, Array[ITy], StructFieldTemplate, Int),
     UpdateTypePrivate(StructInfo),
     UpdateNotStruct(StructInfo, ITy, Int),
 }
@@ -30,7 +30,7 @@ let resolve_update_path
     match Array.find(info.fields, |field| field.name == name) {
         None => UpdateFieldMissing(info, args, index),
         Some(field) => if !type_is_visible(p2.current, info.module, field.is_pub) {
-            UpdateFieldPrivate(info, name)
+            UpdateFieldPrivate(info, args, field, index)
         } else {
             let ty = instantiate_template(info.generics, args, field.ty);
             let next = steps.push(UpdateStep {
@@ -136,8 +136,18 @@ let checked_update_path
             );
             []
         },
-        UpdateFieldPrivate(owner, name) => {
-            check_field_visible(p2.ctx, p2.current, owner.name, name);
+        UpdateFieldPrivate(owner, owner_args, declared, index) => {
+            let segment = path[index];
+            fail_private_field(
+                p2.current,
+                owner,
+                diagnostic_struct_type(owner, owner_args, subst_empty(())),
+                declared,
+                identifier_error_location(segment.name, segment.offset),
+                if Array.is_empty(field.extra_path) { None } else {
+                    Some(parser.field_init_path(field))
+                }
+            );
             []
         },
         UpdateTypePrivate(info) => {

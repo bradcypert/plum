@@ -195,6 +195,7 @@ def check(compiler):
     check_field_update_conflicts(compiler)
     check_field_type_diagnostics(compiler)
     check_invalid_field_update_paths(compiler)
+    check_private_field_diagnostics(compiler)
     check_missing_struct_fields(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
@@ -536,6 +537,123 @@ def check_invalid_field_update_paths(compiler):
                 actual_path = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
                 assert actual_path.endswith(b"/" + target.relative_to(root).as_posix().encode()), note
                 assert (location["start"], location["end"]) == (annotation_start, annotation_end), note
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_private_field_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-private-fields-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        library = root / "dependency" / "model"
+        project.mkdir()
+        library.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", library / "main.plum"
+        model = (
+            "pub struct Profile[T] { pub name: T, secret: Int, compute: (Int) -> Int }\r\n"
+            "pub struct User[T] { pub profile: Profile[T], private_profile: Profile[T] }\r\n"
+            "pub struct Box[T] { hidden: T }\r\n"
+            "let own (base: Profile[String]): Int = {\n"
+            '    let built: Profile[String] = Profile { name: "Ada", secret: 1, compute: |n| n };\n'
+            "    let edited = Profile { secret: 2, ..built };\n"
+            "    let user: User[String] = User { profile: edited, private_profile: base };\n"
+            "    let nested = User { profile.secret: 3, ..user };\n"
+            "    match nested.profile { Profile { secret } => secret + base.secret }\n"
+            "}\n"
+            "let own_positional (base: Profile[String]): Int = match base { Profile(_, n, _) => n }\n"
+        )
+        (project / "plum.pkg").write_text(
+            'Package { name: "app", deps: [Dep { name: "model", path: "../dependency" }] }'
+        )
+        (library.parent / "plum.pkg").write_text('Package { name: "model" }')
+        declaration.write_bytes(model.encode())
+        clean = "use model as m;\nlet demo (base: m.Profile[String]): String = base.name\n"
+        path.write_bytes(clean.encode())
+        profile, user = "model.Profile[String]", "model.User[String]"
+        cases = (
+            ('let demo (base: m.Profile[String]): Int = { let emoji = "😀"; base.secret }\r\n',
+             "secret", "secret", profile, None),
+            ('let demo (): m.Profile[String] = m.Profile { name: "Ada", secret: 42, compute: |n| n }\n',
+             "secret", "secret", profile, None),
+            ('let demo () = m.Box { hidden: "Ada" }\n',
+             "hidden", "hidden", "model.Box[String]", None),
+            ('let demo (base: m.Profile[String]): m.Profile[String] =\n'
+             '    { let secret = 42; m.Profile { secret, ..base } }\n',
+             "secret", "secret", profile, None),
+            ('let demo (base: m.User[String]): m.User[String] = m.User { profile . secret: 42, ..base }\n',
+             "secret", "secret", profile, "profile.secret"),
+            ('let demo (base: m.User[String]): m.User[String] = m.User { private_profile.secret: 42, ..base }\n',
+             "private_profile", "private_profile", user, "private_profile.secret"),
+            ('let demo (base: m.User[String]): m.User[String] =\n'
+             '    m.User { private_profile: base.profile, profile.name: "Ada", ..base }\n',
+             "private_profile", "private_profile", user, None),
+            ('let demo (base: m.Profile[String]): Int = match base { m.Profile { secret: n } => n }\n',
+             "secret", "secret", profile, None),
+            ('let demo (base: m.Profile[String]): Int = match base { Profile(_, n, _) => n }\n',
+             "secret", "Profile", profile, None),
+            ('let demo (base: m.Profile[String]): Int = base.compute(42)\n',
+             "compute", "compute", profile, None),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for body, field, spelling, receiver, dotted_path in cases:
+                source = "use model as m;\r\n" + body
+                start = source.rindex(spelling)
+                end = start + len(spelling)
+                decl_start = model.index(f"{field}:")
+                decl_end = decl_start + len(field)
+                data = {"field": field, "receiverType": receiver, "declaringModule": "model"}
+                if dotted_path is not None:
+                    data["path"] = dotted_path
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert editor["code"] == "PRIVATE_FIELD", editor
+                assert editor["data"] == data, editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end),
+                }, editor
+                message = f"Field `{field}` declared here"
+                assert editor["relatedInformation"] == [{
+                    "message": message,
+                    "location": {"uri": uri(declaration), "range": {
+                        "start": diagnostic_position(model, decl_start),
+                        "end": diagnostic_position(model, decl_end),
+                    }},
+                }], editor
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [worker] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for key in ("code", "message", "data"):
+                    assert worker[key] == editor[key], worker
+                assert (worker["location"]["start"], worker["location"]["end"]) == (start, end), worker
+                [note] = worker["related"]
+                location = note["location"]
+                actual_path = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                assert actual_path.endswith(b"/" + declaration.relative_to(root).as_posix().encode()), note
+                assert note["message"] == message, note
+                assert (location["start"], location["end"]) == (decl_start, decl_end), note
 
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
