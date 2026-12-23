@@ -23,16 +23,6 @@ let width_line_over_limit (source: ByteLineSource) (byte: Int): Bool = {
     end - start > 100 && lexer.source_units_in(source.bytes, start, end) > 100
 }
 
-let width_indent_columns (bytes: Bytes) (at: Int) (col: Int): Int =
-    if at >= bytes.len() { col }
-    else {
-        let byte = bytes_at_raw(bytes, at);
-        let next = at + 1;
-        if (byte == 32 || byte == 9) && lexer.advance_source_units(bytes, at, 1) == next {
-            width_indent_columns(bytes, next, if byte == 9 { col + 4 - col % 4 } else { col + 1 })
-        } else { col }
-    }
-
 let width_token_text (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
     lexer.source_byte_text(source.bytes, lexed.byte_starts[i], lexed.byte_ends[i])
 
@@ -547,7 +537,7 @@ let width_range
                     let payload = if !fits { hugging_payload(x, i, close) } else { -1 };
                     let wrap = nonempty && !fits && payload < 0;
                     width_token(x, i);
-                    let old_anchor = width_indent_columns(
+                    let old_anchor = byte_indent_columns(
                         x.source.bytes,
                         width_line_start(x.source, x.lexed.byte_starts[i]),
                         0

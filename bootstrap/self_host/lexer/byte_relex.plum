@@ -37,6 +37,10 @@ let byte_lookahead (bytes: Bytes) (size: Int) (pos: Int): Int =
         } else { byte }
     }
 
+// Read a standalone ASCII source unit at a nonnegative byte offset.
+pub let source_ascii_at (bytes: Bytes) (at: Int): Int =
+    byte_lookahead(bytes, bytes.len(), at)
+
 let byte_text (bytes: Bytes) (from: Int) (to: Int): String =
     str_of_bytes_raw(bytes.slice(from, to))
 
