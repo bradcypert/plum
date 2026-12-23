@@ -6,6 +6,27 @@ let is_continuation (byte: Int): Bool = byte >= 128 && byte < 192
 let byte_unit_end (bytes: Bytes) (size: Int) (pos: Int): Int =
     unit_end(bytes, size, pos + 1)
 
+// Like the formatter's character reader, only a standalone LF starts a
+// line. The offsets count source units so they can be used with parser spans.
+pub let source_lf_line_starts (bytes: Bytes): Array[Int] =
+    collect_source_lf_line_starts(bytes, bytes.len(), 0, 0, [0])
+
+let collect_source_lf_line_starts
+    (bytes: Bytes)
+    (size: Int)
+    (at: Int)
+    (offset: Int)
+    (starts: Array[Int]): Array[Int]
+=
+    if at >= size { starts }
+    else {
+        let next = byte_unit_end(bytes, size, at);
+        let end = offset + 1;
+        let lines = if next == at + 1 && bytes_at_raw(bytes, at) == 10 { starts.push(end) }
+        else { starts };
+        collect_source_lf_line_starts(bytes, size, next, end, lines)
+    }
+
 let byte_lookahead (bytes: Bytes) (size: Int) (pos: Int): Int =
     if pos >= size { -1 }
     else {
@@ -590,6 +611,14 @@ let byte_gap_end
             byte_gap_end(bytes, size, end, next + 1, true)
         } else { -1 }
     }
+
+pub let test_source_lf_line_starts_count_units (): Unit = {
+    assert_eq(source_lf_line_starts("".as_bytes()), [0]);
+    assert_eq(source_lf_line_starts("\r".as_bytes()), [0]);
+    assert_eq(source_lf_line_starts("🐦\r\nλ\n".as_bytes()), [0, 3, 5]);
+    let raw = Bytes.from_array([65, 10, 128, 66, 13, 10, 67, 10, 10, 128, 68]);
+    assert_eq(source_lf_line_starts(raw), [0, 5, 7]);
+}
 
 pub let test_byte_relex_matches_token_boundaries (): Unit = {
     let raw = str_of_bytes_raw(Bytes.from_array([34, 65, 128, 129, 34, 32, 61, 61, 32, 49]));

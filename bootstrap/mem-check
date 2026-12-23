@@ -56,6 +56,12 @@
 # ceiling has exhausted its workload-growth margin. Use 152 MiB for Linux
 # debug emission, retaining the release/check and requested-byte ceilings.
 #
+# PR #735 repeatedly measured 65,688–65,768 KiB for checking on Linux
+# x86_64. An earlier main run also exceeded 64 MiB. On identical source,
+# the formatter change leaves median check allocation traffic unchanged.
+# The added compiler source raises requested bytes by 0.11% with either binary.
+# Allow 66 MiB on Linux x86_64, still below the historical 83 MiB regression.
+#
 # The Windows job does not run this at all -- it is a separate job with
 # its own steps. The `resource` guard below is defensive rather than
 # load-bearing, for anyone who adds it there later.
@@ -144,12 +150,11 @@ check() {   # <threshold-KB> <allocated-byte-ceiling-or-0> <label> <args...>
 
 echo "mem-check: peak RSS of the compiler alone (no clang in these)"
 
-# See the table at the top for what each platform actually measures and
-# why they differ. `uname` rather than a build-time constant, because
-# the same checkout is run on all three.
-case "$(uname -s)" in
-    Darwin) debug_emit_ceiling=196608; release_emit_ceiling=196608; check_ceiling=81920 ;;
-    *)      debug_emit_ceiling=155648; release_emit_ceiling=131072; check_ceiling=65536 ;;
+# See the measurements above for why the platform ceilings differ.
+case "$(uname -s):$(uname -m)" in
+    Darwin:*)     debug_emit_ceiling=196608; release_emit_ceiling=196608; check_ceiling=81920 ;;
+    Linux:x86_64) debug_emit_ceiling=155648; release_emit_ceiling=131072; check_ceiling=67584 ;;
+    *)            debug_emit_ceiling=155648; release_emit_ceiling=131072; check_ceiling=65536 ;;
 esac
 
 # 120 MB on Linux with compact TLS embedding; 744 MB measured on the
