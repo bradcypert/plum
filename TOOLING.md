@@ -60,6 +60,11 @@ overlap. Disjoint sibling paths may share a prefix.
 field path and both types in `data.path`, `data.expected`, and
 `data.actual`. When the declaration is navigable, the diagnostic also
 links to its type annotation.
+`INVALID_FIELD_UPDATE_PATH` underlines the intermediate field that
+prevents a dotted update from continuing. It includes the full field
+path, the failing segment, and its declared type in `data.path`,
+`data.segment`, and `data.declaredType`, with a link to the type
+annotation when available.
 `MISSING_STRUCT_FIELDS` underlines the closing brace of a struct literal
 without a spread. It lists the omitted field names in declaration order
 in `data.missingFields` and links to each available declaration.

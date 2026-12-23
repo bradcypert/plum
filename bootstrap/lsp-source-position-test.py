@@ -194,6 +194,7 @@ def check(compiler):
     check_identifier_diagnostics(compiler)
     check_field_update_conflicts(compiler)
     check_field_type_diagnostics(compiler)
+    check_invalid_field_update_paths(compiler)
     check_missing_struct_fields(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
@@ -447,6 +448,94 @@ def check_field_type_diagnostics(compiler):
             client.request("textDocument/formatting")
             [invalid_spread] = client.notifications[-1]["params"]["diagnostics"]
             assert invalid_spread["message"].startswith("struct-literal '..' base:"), invalid_spread
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_invalid_field_update_paths(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-invalid-field-update-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        library = root / "dependency" / "model"
+        project.mkdir()
+        library.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", library / "main.plum"
+        model = "pub struct Box[T] { pub value: T }\r\n"
+        (project / "plum.pkg").write_text(
+            'Package { name: "app", deps: [Dep { name: "model", path: "../dependency" }] }'
+        )
+        (library.parent / "plum.pkg").write_text('Package { name: "model" }')
+        declaration.write_bytes(model.encode())
+        types = "struct Name { name: String }\r\nstruct Profile { name: Name }\r\n"
+        clean = types + 'let demo (base: Profile): Profile = Profile { name.name: "Ada", ..base }\r\n'
+        path.write_bytes(clean.encode())
+        cases = (
+            (types + 'let demo (base: Profile): Profile = { let emoji = "😀"; '
+             'Profile { name . name . first: "Ada", ..base } }\r\n',
+             "name . first", "name.name.first", "name", "String", path, "has declared type `String`"),
+            ('use model as m;\nstruct Profile { name: String }\n'
+             'let demo (base: m.Box[Profile]): m.Box[Profile] = m.Box { value.name: "Ada", ..base }\n',
+             "value.name", "value.name", "value", "T", declaration, "is declared as type parameter `T`"),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for source, failing, field_path, segment, declared_type, target, explanation in cases:
+                start = source.index(failing)
+                end = start + len(segment)
+                defining_source = source if target == path else model
+                annotation_start = defining_source.rindex(declared_type)
+                annotation_end = annotation_start + len(declared_type)
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert editor["code"] == "INVALID_FIELD_UPDATE_PATH", editor
+                assert explanation in editor["message"], editor
+                assert editor["data"] == {
+                    "path": field_path, "segment": segment, "declaredType": declared_type,
+                }, editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end),
+                }, editor
+                assert editor["relatedInformation"] == [{
+                    "message": "Field type declared here",
+                    "location": {"uri": uri(target), "range": {
+                        "start": diagnostic_position(defining_source, annotation_start),
+                        "end": diagnostic_position(defining_source, annotation_end),
+                    }},
+                }], editor
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [worker] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for key in ("code", "message", "data"):
+                    assert worker[key] == editor[key], worker
+                assert (worker["location"]["start"], worker["location"]["end"]) == (start, end), worker
+                [note] = worker["related"]
+                assert note["message"] == "Field type declared here", note
+                location = note["location"]
+                actual_path = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                assert actual_path.endswith(b"/" + target.relative_to(root).as_posix().encode()), note
+                assert (location["start"], location["end"]) == (annotation_start, annotation_end), note
 
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
