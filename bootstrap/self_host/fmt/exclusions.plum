@@ -10,8 +10,8 @@ let format_exclusions (path: String) (src: String): String =
     if !src.contains("fmt:") { format_layout(path, src) }
     else {
         let lexed = lexer.tokenize_spanned_at(src, path);
-        let source = source_of(src, lexed.starts);
-        let directives = source_directives(source, lexed, 0, []);
+        let source = byte_line_source(src.as_bytes());
+        let directives = source_directives(source, lexed, 0, 0, []);
         if directives.is_empty() { format_layout(path, src) }
         else {
             let ends: Map[Int, Int] = Map.new(());
@@ -40,57 +40,74 @@ let format_exclusions (path: String) (src: String): String =
 // Only lexer-owned trivia is inspected. A directive occupies its own line;
 // documentation comments, trailing comments and string contents are ordinary
 // text. Leading/trailing horizontal whitespace around the comment is allowed.
+// The byte cursor starts at the previous token's end in source order.
 let source_directives
-    (source: Source)
+    (source: ByteLineSource)
     (lexed: lexer.LexedSource)
     (i: Int)
+    (byte_at: Int)
     (acc: Array[FmtDirective]): Array[FmtDirective]
 =
     if i >= lexed.tokens.len() { acc }
     else {
-        source_directives(
-            source,
-            lexed,
-            i + 1,
-            gap_directives(
-                source,
-                if i == 0 { 0 } else { lexed.ends[i - 1] },
-                lexed.starts[i],
-                i,
-                acc
-            )
-        )
+        let previous_end = if i == 0 { 0 } else { lexed.ends[i - 1] };
+        let start = lexer.advance_source_units(
+            source.bytes,
+            byte_at,
+            lexed.starts[i] - previous_end
+        );
+        let end = lexer.advance_source_units(source.bytes, start, lexed.ends[i] - lexed.starts[i]);
+        let next = gap_directives(source, byte_at, start, i, acc);
+        source_directives(source, lexed, i + 1, end, next)
     }
 
 let gap_directives
-    (source: Source)
+    (source: ByteLineSource)
     (at: Int)
     (end: Int)
     (token: Int)
     (acc: Array[FmtDirective]): Array[FmtDirective]
 =
     if at >= end { acc }
-    else if at + 1 < end && source.text[at] == "/" && source.text[at + 1] == "/" {
-        let finish = line_end_no_nl(source, at);
-        let own_line = slice(source, line_start_of(source, at), at).trim() == "";
-        let kind = if !own_line { 0 } else {
-            match slice(source, at + 2, finish).trim() {
-                "fmt: off" => 1,
-                "fmt: on" => 2,
-                "fmt: skip" => 3,
-                _ => 0
-            }
-        };
-        gap_directives(
-            source,
-            finish,
-            end,
-            token,
-            if kind == 0 { acc } else {
-                acc.push(FmtDirective { kind: kind, token: token })
-            }
-        )
-    } else { gap_directives(source, at + 1, end, token, acc) }
+    else if at + 1 < end && bytes_at_raw(source.bytes, at) == 47
+        && bytes_at_raw(source.bytes, at + 1) == 47
+        && lexer.advance_source_units(source.bytes, at, 2) == at + 2 {
+            let line = byte_line_index(source, at);
+            let finish = byte_line_end(source, line);
+            let own_line = lexer.source_byte_text(source.bytes, source.lines[line], at).trim()
+                == "";
+            let kind = if !own_line { 0 } else {
+                match lexer.source_byte_text(source.bytes, at + 2, finish).trim() {
+                    "fmt: off" => 1,
+                    "fmt: on" => 2,
+                    "fmt: skip" => 3,
+                    _ => 0
+                }
+            };
+            gap_directives(
+                source,
+                finish,
+                end,
+                token,
+                if kind == 0 { acc } else {
+                    acc.push(FmtDirective { kind: kind, token: token })
+                }
+            )
+        } else { gap_directives(source, at + 1, end, token, acc) }
+
+pub let test_directive_scan_preserves_raw_line_boundaries (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
+    let src = "let a=1 // fmt: on\r\n// ordinary${grouped_lf}// fmt: off\n// fmt: skip\nlet b=2";
+    let bare_cr = "// fmt: off\rlet a=1\n// fmt: skip\nlet b=2";
+    for text in [src, bare_cr] {
+        let lexed = lexer.tokenize_spanned_at(text, "<test>");
+        let directives = source_directives(byte_line_source(text.as_bytes()), lexed, 0, 0, []);
+        assert_eq(directives.len(), 1);
+        assert_eq(directives[0].kind, 3);
+        assert_eq(directives[0].token, 4);
+    }
+}
 
 let has_skip (directives: Array[FmtDirective]) (i: Int) (depth: Int): Bool =
     if i >= directives.len() { false }

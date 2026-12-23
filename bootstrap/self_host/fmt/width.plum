@@ -1,12 +1,7 @@
 // Width layout uses the lossless delimiter tree. A group either fits on the
 // current line or opens a four-space continuation; trivia never becomes code.
-struct WidthSource {
-    bytes: Bytes,
-    lines: Array[Int]
-}
-
 struct WidthLayout {
-    source: WidthSource,
+    source: ByteLineSource,
     lexed: lexer.ByteLexedSource,
     closes: Map[Int, Int],
     headers: Map[Int, Int],
@@ -18,26 +13,13 @@ struct WidthLayout {
     indent: Ref[Int],
 }
 
-let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
+let width_line_start (source: ByteLineSource) (byte: Int): Int =
+    source.lines[byte_line_index(source, byte)]
 
-// A raw source unit containing LF and continuation bytes is not a newline.
-let collect_width_lines (bytes: Bytes) (at: Int) (lines: Array[Int]): Array[Int] =
-    if at >= bytes.len() { lines }
-    else {
-        let next = at + 1;
-        let newline = bytes_at_raw(bytes, at) == 10
-            && lexer.advance_source_units(bytes, at, 1) == next;
-        collect_width_lines(bytes, next, if newline { lines.push(next) } else { lines })
-    }
-
-let width_line_start (source: WidthSource) (byte: Int): Int =
-    source.lines[offset_index(source.lines, byte, 0, source.lines.len())]
-
-let width_line_over_limit (source: WidthSource) (byte: Int): Bool = {
-    let line = offset_index(source.lines, byte, 0, source.lines.len());
+let width_line_over_limit (source: ByteLineSource) (byte: Int): Bool = {
+    let line = byte_line_index(source, byte);
     let start = source.lines[line];
-    let end = if line + 1 < source.lines.len() { source.lines[line + 1] - 1 }
-    else { source.bytes.len() };
+    let end = byte_line_end(source, line);
     end - start > 100 && lexer.source_units_in(source.bytes, start, end) > 100
 }
 
@@ -51,17 +33,17 @@ let width_indent_columns (bytes: Bytes) (at: Int) (col: Int): Int =
         } else { col }
     }
 
-let width_token_text (source: WidthSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
+let width_token_text (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
     lexer.source_byte_text(source.bytes, lexed.byte_starts[i], lexed.byte_ends[i])
 
-let width_trivia (source: WidthSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
+let width_trivia (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
     lexer.source_byte_text(
         source.bytes,
         if i == 0 { 0 } else { lexed.byte_ends[i - 1] },
         lexed.byte_starts[i]
     )
 
-let width_token_columns (source: WidthSource) (lexed: lexer.ByteLexedSource) (i: Int): Int = {
+let width_token_columns (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Int = {
     let start = lexed.byte_starts[i];
     let end = lexed.byte_ends[i];
     match lexed.tokens[i] {
@@ -73,11 +55,7 @@ let width_token_columns (source: WidthSource) (lexed: lexer.ByteLexedSource) (i:
 
 let format_width_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
     let lexed = lexer.tokenize_byte_spans(src, path);
-    let bytes = src.as_bytes();
-    let source = WidthSource {
-        bytes: bytes,
-        lines: collect_width_lines(bytes, 0, [0])
-    };
+    let source = byte_line_source(src.as_bytes());
     let empty: Map[Int, Int] = Map.new(());
     let closes = matching_groups(lexed.tokens, 0, [], empty);
     let headers: Map[Int, Int] = Map.new(());
@@ -108,7 +86,7 @@ struct FlatLayout {
 }
 
 let measure_flat_layout
-    (source: WidthSource)
+    (source: ByteLineSource)
     (lexed: lexer.ByteLexedSource)
     (closes: Map[Int, Int]): FlatLayout
 = {
@@ -166,7 +144,7 @@ let measure_flat_layout
 // Columns count flattened text through the end of each token. Start at
 // the first token's end, then add its width to exclude its leading gap.
 let flat_span_size
-    (source: WidthSource)
+    (source: ByteLineSource)
     (flat: FlatLayout)
     (lexed: lexer.ByteLexedSource)
     (start: Int)
@@ -264,7 +242,7 @@ let hugging_prefix_end (x: WidthLayout) (start: Int) (at: Int) (payload: Int): I
 // Only inspect root-level tokens: local lets live inside delimiter groups.
 // This avoids reparsing the program merely to find signature boundaries.
 let signature_breaks
-    (source: WidthSource)
+    (source: ByteLineSource)
     (lexed: lexer.ByteLexedSource)
     (closes: Map[Int, Int])
     (flat: FlatLayout)
@@ -333,7 +311,7 @@ let signature_params_start (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]
 }
 
 let header_parameters
-    (source: WidthSource)
+    (source: ByteLineSource)
     (lexed: lexer.ByteLexedSource)
     (closes: Map[Int, Int])
     (flat: FlatLayout)

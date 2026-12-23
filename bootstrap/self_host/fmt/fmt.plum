@@ -33,6 +33,33 @@ let collect_lines (text: Array[String]) (at: Int) (acc: Array[Int]): Array[Int] 
     if at >= text.len() { acc }
     else { collect_lines(text, at + 1, if text[at] == "\n" { acc.push(at + 1) } else { acc }) }
 
+struct ByteLineSource {
+    bytes: Bytes,
+    lines: Array[Int]
+}
+
+let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0
+
+let byte_line_source (bytes: Bytes): ByteLineSource =
+    ByteLineSource { bytes: bytes, lines: collect_byte_lines(bytes, 0, [0]) }
+
+// A raw source unit containing LF and continuation bytes is not a newline.
+let collect_byte_lines (bytes: Bytes) (at: Int) (lines: Array[Int]): Array[Int] =
+    if at >= bytes.len() { lines }
+    else {
+        let next = at + 1;
+        let newline = bytes_at_raw(bytes, at) == 10
+            && lexer.advance_source_units(bytes, at, 1) == next;
+        collect_byte_lines(bytes, next, if newline { lines.push(next) } else { lines })
+    }
+
+let byte_line_index (source: ByteLineSource) (at: Int): Int =
+    offset_index(source.lines, at, 0, source.lines.len())
+
+let byte_line_end (source: ByteLineSource) (line: Int): Int =
+    if line + 1 < source.lines.len() { source.lines[line + 1] - 1 }
+    else { source.bytes.len() }
+
 // A negative anchor is an absolute indent. Otherwise `indent` is a delta
 // from an EARLIER line's assigned indent. Structural rules precede
 // continuation rules; a refused rule leaves the next candidate available.
