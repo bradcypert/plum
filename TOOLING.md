@@ -56,6 +56,10 @@ binding, for example by expanding `{ nmae }` to `{ name: nmae }`.
 For dotted updates, the range covers the unknown path segment. A replacement
 must resolve the full path and avoid a duplicate path or a parent–child
 overlap. Disjoint sibling paths may share a prefix.
+`PRIVATE_FIELD` underlines the inaccessible field and links to its
+declaration when the source is navigable. It includes `data.field`,
+`data.receiverType`, and `data.declaringModule`, plus the full `data.path`
+for dotted updates. Positional patterns point at the constructor name.
 `FIELD_TYPE_MISMATCH` covers a field initializer's value and includes the
 field path and both types in `data.path`, `data.expected`, and
 `data.actual`. When the declaration is navigable, the diagnostic also

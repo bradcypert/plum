@@ -3264,7 +3264,7 @@ let infer_field_read
             ir_unsupported(r.subst, r.state, "field access on RawPtr")
         },
         ITStruct(struct_name, args) => match find_struct(p2.ctx, struct_name) {
-            Some(info) => match infer_struct_field(p2, r, info, args, name) {
+            Some(info) => match infer_struct_field(p2, r, info, args, name, offset) {
                 Some(field) => field,
                 None => {
                     fail_unknown_field(
@@ -3307,13 +3307,14 @@ let infer_struct_field
     (receiver: InferResult)
     (info: StructInfo)
     (type_args: Array[ITy])
-    (name: String): Option[InferResult]
+    (name: String)
+    (offset: Int): Option[InferResult]
 =
     match find_field_template(info.fields, name) {
-        Some(field_ty) => {
-            check_field_visible(p2.ctx, p2.current, info.name, name);
+        Some(field) => {
+            check_field_visible(p2.current, info, type_args, receiver.subst, field, offset);
             Some(ir_leaf(
-                instantiate_template(info.generics, type_args, field_ty),
+                instantiate_template(info.generics, type_args, field.ty),
                 receiver.subst,
                 receiver.state,
                 TFieldGet(receiver.texpr, name)
@@ -3322,22 +3323,38 @@ let infer_struct_field
         None => None,
     }
 
-let check_all_fields_visible (p2: Program2) (info: StructInfo) (i: Int): Unit =
-    if i >= info.fields.len() { () }
-    else {
-        check_field_visible(p2.ctx, p2.current, info.name, info.fields[i].name);
-        check_all_fields_visible(p2, info, i + 1)
+let check_positional_fields_visible
+    (viewer: String)
+    (info: StructInfo)
+    (args: Array[ITy])
+    (subst: Subst)
+    (tag: String)
+    (offset: Int): Unit
+=
+    match Array.find(info.fields, |field| !type_is_visible(viewer, info.module, field.is_pub)) {
+        Some(field) => fail_private_field(
+            viewer,
+            info,
+            diagnostic_struct_type(info, args, subst),
+            field,
+            identifier_error_location(tag, offset),
+            None
+        ),
+        None => (),
     }
 
-let find_field_template (fields: Array[StructFieldTemplate]) (name: String): Option[ITy] =
+let find_field_template
+    (fields: Array[StructFieldTemplate])
+    (name: String): Option[StructFieldTemplate]
+=
     find_field_template_acc(fields, name, 0)
 
 let find_field_template_acc
     (fields: Array[StructFieldTemplate])
     (name: String)
-    (i: Int): Option[ITy]
+    (i: Int): Option[StructFieldTemplate]
 =
-    if i >= fields.len() { None } else if fields[i].name == name { Some(fields[i].ty) } else {
+    if i >= fields.len() { None } else if fields[i].name == name { Some(fields[i]) } else {
         find_field_template_acc(fields, name, i + 1)
     }
 
@@ -3692,6 +3709,7 @@ let infer_call_shapes
                         acc,
                         parser.CallArgument { value: base, span: args.receiver },
                         method_name,
+                        member_offset,
                         args,
                         expected
                     )
@@ -3773,6 +3791,7 @@ let infer_call_shapes
                                     acc,
                                     args.values[0],
                                     method_name,
+                                    member_offset,
                                     parser.Arguments {
                                         values: Array.slice(args.values, 1, args.values.len()),
                                         ..args
@@ -3880,6 +3899,7 @@ let infer_call_shapes
                                                             span: args.receiver
                                                         },
                                                         method_name,
+                                                        member_offset,
                                                         args,
                                                         expected
                                                     )
@@ -3922,6 +3942,7 @@ let infer_call_shapes
                                 acc,
                                 parser.CallArgument { value: base, span: args.receiver },
                                 method_name,
+                                member_offset,
                                 args,
                                 expected
                             ),
@@ -3935,6 +3956,7 @@ let infer_call_shapes
                     acc,
                     parser.CallArgument { value: base, span: args.receiver },
                     method_name,
+                    member_offset,
                     args,
                     expected
                 ),
@@ -5525,6 +5547,7 @@ let infer_method_call_expected
     (acc: Subst)
     (receiver: parser.CallArgument)
     (method_name: String)
+    (member_offset: Int)
     (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
 =
@@ -5896,7 +5919,14 @@ let infer_method_call_expected
             match base_ty {
                 ITRawPtr(k) => infer_raw_pointer_method(p2, env, br, k, method_name, args),
                 ITStruct(struct_name, gen_args) => match find_struct(p2.ctx, struct_name) {
-                    Some(info) => match infer_struct_field(p2, br, info, gen_args, method_name) {
+                    Some(info) => match infer_struct_field(
+                        p2,
+                        br,
+                        info,
+                        gen_args,
+                        method_name,
+                        member_offset
+                    ) {
                         Some(field) => infer_closure_call(
                             p2,
                             field.state,
@@ -6661,7 +6691,7 @@ let infer_struct_fields
         let field = fields[i];
         let template = find_field_template(info.fields, field.name);
         let field_ty = match template {
-            Some(t) => instantiate_template(info.generics, gen_args, t),
+            Some(declared) => instantiate_template(info.generics, gen_args, declared.ty),
             None => {
                 if field.offset >= 0 && Array.is_empty(field.extra_path) {
                     fail_unknown_field(
@@ -6679,9 +6709,20 @@ let infer_struct_fields
             },
         };
         let r = infer_deferred_value(p2, state, env, acc, field.value, field_ty);
-        check_field_visible(p2.ctx, p2.current, info.name, field.name);
-        if Option.is_none(template) {
-            fail_tc("struct ${info.name} has no field named ${field.name}");
+        match template {
+            Some(declared) if !type_is_visible(p2.current, info.module, declared.is_pub) => {
+                let diagnostic_subst = seed_expected_result(r.subst, r.ty, Some(field_ty));
+                fail_private_field(
+                    p2.current,
+                    info,
+                    diagnostic_struct_type(info, gen_args, diagnostic_subst),
+                    declared,
+                    identifier_error_location(field.name, field.offset),
+                    None
+                )
+            },
+            Some(_) => (),
+            None => fail_tc("struct ${info.name} has no field named ${field.name}"),
         };
         let s2 = unify_struct_field_value(field, info, field.name, field_ty, r);
         infer_struct_fields(
@@ -7277,13 +7318,14 @@ let bind_pattern_ty
             pattern: TPBool(v)
         },
         PTuple(elems) => bind_tuple_pattern(p2, state, acc, env, elems, scrutinee_ty),
-        PVariant(path, arg_pats) => bind_variant_pattern(
+        PVariant(path, arg_pats, offset) => bind_variant_pattern(
             p2,
             state,
             acc,
             env,
             path,
             arg_pats,
+            offset,
             scrutinee_ty
         ),
         PStruct(path, field_pats, rest) => bind_struct_pattern(
@@ -7315,7 +7357,7 @@ let or_alternative_category (pattern: parser.PPattern): OrPatternCategory =
         PFloat(_) => OrLiteral,
         PStr(_) => OrLiteral,
         PBool(_) => OrLiteral,
-        PVariant(_, _) => OrTagShaped,
+        PVariant(_, _, _) => OrTagShaped,
         _ => OrStructural,
     }
 
@@ -7341,13 +7383,15 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PVariant(["None"], []), PVariant(["Some"], [PIdent("x", 0)])]) {
+        match or_pattern_category(
+            [PVariant(["None"], [], -1), PVariant(["Some"], [PIdent("x", 0)], -1)]
+        ) {
             OrTagShaped => true,
             _ => false
         }
     );
     assert(
-        match or_pattern_category([PVariant(["Pair"], [PWildcard, PWildcard])]) {
+        match or_pattern_category([PVariant(["Pair"], [PWildcard, PWildcard], -1)]) {
             OrTagShaped => true,
             _ => false
         }
@@ -7371,7 +7415,7 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PVariant(["None"], []), POr([PVariant(["None"], [])])]) {
+        match or_pattern_category([PVariant(["None"], [], -1), POr([PVariant(["None"], [], -1)])]) {
             OrStructural => true,
             _ => false
         }
@@ -7649,6 +7693,7 @@ let bind_variant_pattern
     (env: TyEnv)
     (path: Array[String])
     (arg_pats: Array[parser.PPattern])
+    (offset: Int)
     (scrutinee_ty: ITy): BindResult
 = {
     let tag = path[path.len() - 1];
@@ -7716,7 +7761,7 @@ let bind_variant_pattern
                     // them, so every one has to be visible -- otherwise
                     // positional form would be a way around the check
                     // that the named form enforces.
-                    check_all_fields_visible(p2, info, 0);
+                    check_positional_fields_visible(p2.current, info, fr.tys, s1, tag, offset);
                     let tys = Array.map(
                         info.fields,
                         |f| instantiate_template(info.generics, fr.tys, f.ty)
@@ -7853,9 +7898,11 @@ let bind_struct_field_pats
     }
     else {
         let field = field_pats[i];
-        check_field_visible(p2.ctx, p2.current, info.name, field.name);
         let field_ty = match find_field_template(info.fields, field.name) {
-            Some(t) => instantiate_template(info.generics, gen_args, t),
+            Some(declared) => {
+                check_field_visible(p2.current, info, gen_args, acc, declared, field.offset);
+                instantiate_template(info.generics, gen_args, declared.ty)
+            },
             None => {
                 let edit = match field.pattern {
                     PIdent(name, offset) if name == field.name && offset == field.offset =>

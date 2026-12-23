@@ -612,57 +612,7 @@ let add_handle
 
 // --- Lookups ---
 
-// Visibility for the places a type is named WITHOUT an annotation: a
-// struct literal, a struct pattern, a variant constructor. Those
-// resolve through `find_struct`/`find_variant` rather than through
-// `resolve_ann`, so they need their own call rather than inheriting
-// the annotation path's check.
-// A FIELD is private unless declared `pub`, independently of its
-// struct: `pub struct Circle { pub radius: Float, cached: Float }` is
-// a visible type with one visible field.
-//
-// The consequence worth stating out loud: a struct with any private
-// field cannot be CONSTRUCTED from outside its module, because a
-// literal has to name every field. That is deliberate -- it is what
-// makes a constructor function the only way in, which is the whole
-// point of hiding the field -- but it means such a struct needs one.
-pub let check_field_visible
-    (ctx: TyContext)
-    (viewer: String)
-    (struct_name: String)
-    (field: String): Unit
-=
-    // Callers pass either an identity (qualified, straight out of an
-    // `ITStruct`) or a name as written in source (bare). Try the
-    // identity first: `best_struct` would fail to match a qualified
-    // name and silently skip the check, which is how this went quiet
-    // the first time.
-    match match find_struct(ctx, struct_name) {
-        Some(info) => Some(info),
-        None => best_struct(ctx, viewer, struct_name),
-    } {
-        None => (),
-        Some(info) => if viewer == ANY_MODULE() || viewer == info.module { () }
-        else {
-            match find_field_pub(info.fields, field, 0) {
-                None => (),
-                Some(is_pub) => if is_pub { () } else {
-                    fail_ctx(
-                        "field ${struct_name}.${field}"
-                            .concat(" is private to ").concat(module_label(info.module))
-                            .concat(". Add `pub` to it to use it from ")
-                            .concat(module_label(viewer))
-                    )
-                },
-            }
-        },
-    }
-
-let find_field_pub (fields: Array[StructFieldTemplate]) (name: String) (i: Int): Option[Bool] =
-    if i >= fields.len() { None }
-    else if fields[i].name == name { Some(fields[i].is_pub) }
-    else { find_field_pub(fields, name, i + 1) }
-
+// Literals and patterns resolve the named type separately from annotations.
 pub let check_struct_named (ctx: TyContext) (viewer: String) (name: String): Unit =
     match best_struct(ctx, viewer, name) {
         Some(info) => check_type_visible(viewer, info.module, info.is_pub, "struct", name),

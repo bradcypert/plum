@@ -52,6 +52,76 @@ let diagnostic_struct_type (info: StructInfo) (args: Array[ITy]) (subst: Subst):
             }
     ))
 
+// A public struct can have private fields. Construction, destructuring,
+// and field accesses all use the declaring module's field visibility.
+let check_field_visible
+    (viewer: String)
+    (info: StructInfo)
+    (args: Array[ITy])
+    (subst: Subst)
+    (field: StructFieldTemplate)
+    (offset: Int): Unit
+=
+    if !type_is_visible(viewer, info.module, field.is_pub) {
+        fail_private_field(
+            viewer,
+            info,
+            diagnostic_struct_type(info, args, subst),
+            field,
+            identifier_error_location(field.name, offset),
+            None
+        );
+    }
+
+let fail_private_field
+    (viewer: String)
+    (info: StructInfo)
+    (receiver_type: ITy)
+    (field: StructFieldTemplate)
+    (location: Option[diagnostic.Location])
+    (path: Option[String]): Unit
+= {
+    let receiver = diagnostic_type_name(render_ty(receiver_type));
+    let data = [
+        JsonEntry { key: "field", value: JsonString(field.name) },
+        JsonEntry { key: "receiverType", value: JsonString(receiver) },
+        JsonEntry { key: "declaringModule", value: JsonString(info.module) },
+    ];
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "PRIVATE_FIELD",
+        message: "field ${info.name}.${field.name}"
+            .concat(" is private to ").concat(module_label(info.module))
+            .concat(". Add `pub` to it to use it from ").concat(module_label(viewer)),
+        location: location,
+        data: JsonObject(
+            match path {
+                Some(written) => data.push(JsonEntry { key: "path", value: JsonString(written) }),
+                None => data,
+            }
+        ),
+        fix: None,
+        related: match field_name_declaration_note(info.path, field) {
+            Some(note) => [note],
+            None => [],
+        },
+    })
+}
+
+let field_name_declaration_note
+    (path: String)
+    (field: StructFieldTemplate): Option[diagnostic.RelatedLocation]
+=
+    if field.name_offset >= 0 && diagnostic.navigable_source_path(path) {
+        Some(diagnostic.RelatedLocation {
+            location: diagnostic.Location {
+                path: path,
+                start: field.name_offset,
+                end: Some(field.name_offset + String.char_len(field.name))
+            },
+            message: "Field `${field.name}` declared here"
+        })
+    } else { None }
+
 let fail_unknown_field
     (viewer: String)
     (info: StructInfo)

@@ -891,11 +891,10 @@ Worth knowing before you "fix" them:
   `check_visible` in `typecheck/infer.plum`. Types:
   `check_type_visible` in `typecheck/context.plum`, from annotations
   (`resolve_named`), construction (literal, variant) and destructuring
-  (both pattern forms). Fields: `check_field_visible`, from reads,
-  literals, named patterns, POSITIONAL patterns and nested update.
-  Miss one and the hole is silent, so add a `typecheck_corpus/` fixture
-  for any new path. The positional pattern is the easy one to forget —
-  it names no field and reaches every one.
+  (both pattern forms). Field reads, writes, and both pattern forms
+  use `type_is_visible` and `fail_private_field` to enforce field privacy.
+  Keep coverage for every path. A positional pattern reaches every
+  field and points at the constructor when one is private.
 - **Marking a `pub struct`'s fields is not automatic.** `Map`, `Set`
   and `MapEntry` keep private fields on purpose; every other prelude
   and compiler struct had its fields opened when this landed. If you

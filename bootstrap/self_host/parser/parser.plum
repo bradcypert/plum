@@ -236,7 +236,8 @@ pub enum PPattern {
     // -1 for a pattern the parser synthesized.
     PIdent(String, Int),
     PTuple(Array[PPattern]),
-    PVariant(Array[String], Array[PPattern]),
+    // The constructor's offset also locates positional struct patterns.
+    PVariant(Array[String], Array[PPattern], Int),
     PStruct(Array[String], Array[FieldPatternNode], Bool),
     POr(Array[PPattern]),
 }
@@ -1750,18 +1751,21 @@ let parse_path_shaped_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult
         TokLParen => {
             let open = path_r.next_pos + 1;
             if check(tokens, open, TokRParen) {
-                PatResult { value: PVariant(path_r.value, []), next_pos: open + 1 }
+                PatResult { value: PVariant(path_r.value, [], offset_at(pos)), next_pos: open + 1 }
             }
             else {
                 let args_r = parse_tuple_param_elems_acc(tokens, open, []);
                 PatResult {
-                    value: PVariant(path_r.value, args_r.value),
+                    value: PVariant(path_r.value, args_r.value, offset_at(pos)),
                     next_pos: expect(tokens, args_r.next_pos, TokRParen, "')'")
                 }
             }
         },
         TokLBrace => parse_struct_pattern(tokens, path_r.next_pos, path_r.value),
-        _ => PatResult { value: PVariant(path_r.value, []), next_pos: path_r.next_pos },
+        _ => PatResult {
+            value: PVariant(path_r.value, [], offset_at(pos)),
+            next_pos: path_r.next_pos
+        },
     }
 }
 
@@ -3494,7 +3498,7 @@ pub let render_pattern (p: PPattern): String = match p {
     PWildcard => "_",
     PIdent(name, _) => name,
     PTuple(elems) => sexpr(Array.concat(["tuple"], Array.map(elems, |x| render_pattern(x)))),
-    PVariant(path, args) => sexpr(
+    PVariant(path, args, _) => sexpr(
         Array.concat(["variant", join_dot(path)], Array.map(args, |x| render_pattern(x)))
     ),
     PStruct(path, fields, has_rest) => {
