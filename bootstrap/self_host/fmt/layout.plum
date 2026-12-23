@@ -8,7 +8,8 @@ struct LineBreak {
 }
 
 struct Expansion {
-    source: Source,
+    bytes: Bytes,
+    lines: Array[Int],
     lexed: lexer.LexedSource,
     closes: Map[Int, Int],
     breaks: Ref[Map[Int, LineBreak]],
@@ -35,11 +36,12 @@ let expand_layout (path: String) (src: String) (kept: Array[KeptRange]): String 
     };
     parser.set_source_context(path, normalized, lexed.starts, lexed.ends);
     let items = parser.parse_program(lexed.tokens).items;
-    let source = source_of(normalized, lexed.starts);
+    let bytes = normalized.as_bytes();
     let closes: Map[Int, Int] = Map.new(());
     let breaks: Map[Int, LineBreak] = Map.new(());
     let x = Expansion {
-        source: source,
+        bytes: bytes,
+        lines: lexer.source_lf_line_starts(bytes),
         lexed: lexed,
         closes: matching_groups(lexed.tokens, 0, [], closes),
         breaks: ref(breaks),
@@ -48,7 +50,7 @@ let expand_layout (path: String) (src: String) (kept: Array[KeptRange]): String 
     };
     expand_items(x, items, 0);
     let anchors: Map[Int, Int] = Map.new(());
-    render_expansion(x, 0, anchors, 0, "")
+    render_expansion(x, 0, 0, anchors, 0, "")
 }
 
 // Index braces, parentheses and brackets once so nested records and types
@@ -270,7 +272,7 @@ let expand_boundaries (x: Expansion) (open: Int) (starts: Array[Int]) (close: In
 // field must not change the decision on the next format-on-save. Full line
 // width handling belongs to a future expression layout pass.
 let needs_room (x: Expansion) (open: Int) (close: Int): Bool =
-    line_start_of(x.source, open) != line_start_of(x.source, close)
+    offset_index(x.lines, open, 0, x.lines.len()) != offset_index(x.lines, close, 0, x.lines.len())
         || close + 1 - open > 100
 
 // Declaration commas separate fields/variants; nested type argument lists
@@ -304,9 +306,11 @@ let expand_record (x: Expansion) (open: Int) (compact: Int): Unit =
 
 // Resolve relative indentation while emitting tokens. Every anchor precedes
 // its dependents, including records nested inside fields or callback bodies.
+// The byte cursor stays at the previous token's end in the original source.
 let render_expansion
     (x: Expansion)
     (i: Int)
+    (byte_at: Int)
     (anchors: Map[Int, Int])
     (indent: Int)
     (acc: String): String
@@ -314,7 +318,10 @@ let render_expansion
     if i >= x.lexed.tokens.len() { acc }
     else {
         let offset = x.lexed.starts[i];
-        let gap = lexer.trivia_before_at(x.source.text, x.lexed, i);
+        let previous_end = if i == 0 { 0 } else { x.lexed.ends[i - 1] };
+        let start_byte = lexer.advance_source_units(x.bytes, byte_at, offset - previous_end);
+        let end_byte = lexer.advance_source_units(x.bytes, start_byte, x.lexed.ends[i] - offset);
+        let gap = lexer.source_byte_text(x.bytes, byte_at, start_byte);
         let planned = Map.get(x.breaks.get(), offset);
         let col = match planned {
             None => if gap.contains("\n") { trailing_indent(gap) } else { indent },
@@ -326,10 +333,11 @@ let render_expansion
             None => gap,
             Some(b) => expanded_gap(gap, col, b.blank, b.closing, x.newline)
         };
-        let tok = lexer.token_text_at(x.source.text, x.lexed, i);
+        let tok = lexer.source_byte_text(x.bytes, start_byte, end_byte);
         render_expansion(
             x,
             i + 1,
+            end_byte,
             Map.insert(anchors, offset, col),
             col,
             acc.concat(trivia).concat(tok)
