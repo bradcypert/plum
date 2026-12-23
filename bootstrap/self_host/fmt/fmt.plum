@@ -11,28 +11,6 @@ use Os;
 // `bootstrap/fmt-check` checks fixed points, token preservation and idempotence
 // across repository sources and deliberately cramped formatting fixtures.
 
-// Source positions are codepoint offsets, matching lexer/parser spans. Keep
-// one offset per line, rather than a table entry per character. All offset
-// lookups use binary search; dense lines never rescan their growing prefix.
-struct Source {
-    text: Array[String],
-    lines: Array[Int],
-    token_starts: Array[Int]
-}
-
-let source_of (src: String) (token_starts: Array[Int]): Source = {
-    let text = chars_of(src);
-    Source {
-        text: text,
-        lines: collect_lines(text, 0, [0]),
-        token_starts: token_starts
-    }
-}
-
-let collect_lines (text: Array[String]) (at: Int) (acc: Array[Int]): Array[Int] =
-    if at >= text.len() { acc }
-    else { collect_lines(text, at + 1, if text[at] == "\n" { acc.push(at + 1) } else { acc }) }
-
 struct ByteLineSource {
     bytes: Bytes,
     lines: Array[Int]
@@ -60,6 +38,50 @@ let byte_line_end (source: ByteLineSource) (line: Int): Int =
     if line + 1 < source.lines.len() { source.lines[line + 1] - 1 }
     else { source.bytes.len() }
 
+// Both indexes use the same line numbers. Parser offsets count source
+// units; indentation and rendering read bytes from the matching line.
+struct IndentSource {
+    text: ByteLineSource,
+    unit_lines: Array[Int],
+    unit_len: Int,
+    token_starts: Array[Int],
+    brace_starts: Array[Int]
+}
+
+let indent_source (src: String) (lexed: lexer.LexedSource): IndentSource = {
+    let text = byte_line_source(src.as_bytes());
+    IndentSource {
+        text: text,
+        unit_lines: collect_unit_lines(text, 1, 0, [0]),
+        unit_len: lexed.starts[lexed.starts.len() - 1],
+        token_starts: lexed.starts,
+        brace_starts: collect_brace_starts(lexed, 0, [])
+    }
+}
+
+let collect_unit_lines
+    (text: ByteLineSource)
+    (line: Int)
+    (start: Int)
+    (lines: Array[Int]): Array[Int]
+=
+    if line >= text.lines.len() { lines }
+    else {
+        let next = start
+            + lexer.source_units_in(text.bytes, text.lines[line - 1], text.lines[line]);
+        collect_unit_lines(text, line + 1, next, lines.push(next))
+    }
+
+let collect_brace_starts (lexed: lexer.LexedSource) (i: Int) (starts: Array[Int]): Array[Int] =
+    if i >= lexed.tokens.len() { starts }
+    else {
+        let next = match lexed.tokens[i] {
+            TokLBrace => starts.push(lexed.starts[i]),
+            _ => starts
+        };
+        collect_brace_starts(lexed, i + 1, next)
+    }
+
 // A negative anchor is an absolute indent. Otherwise `indent` is a delta
 // from an EARLIER line's assigned indent. Structural rules precede
 // continuation rules; a refused rule leaves the next candidate available.
@@ -71,7 +93,7 @@ let byte_line_end (source: ByteLineSource) (line: Int): Int =
 // the body they belong to. That is a regression this had before the
 // flag existed, and five files in the repo caught it.
 struct Edit {
-    line_start: Int,
+    line: Int,
     anchor: Int,
     indent: Int,
     owns_comments: Bool,
@@ -80,62 +102,62 @@ struct Edit {
 
 // Collect structural indentation dependencies, outer constructs first.
 // An item owns column zero; block bodies depend on their brace line.
-let item_edits (chars: Source) (it: parser.ItemNode) (acc: Array[Edit]): Array[Edit] =
+let item_edits (source: IndentSource) (it: parser.ItemNode) (acc: Array[Edit]): Array[Edit] =
     if it.start < 0 { acc }
     else {
-        let a = if first_on_line(chars, it.start) { acc.push(edit_at(chars, it.start, 0)) } else {
+        let a = if first_on_line(source, it.start) { acc.push(edit_at(source, it.start, 0)) } else {
             acc
         };
         match it.kind {
-            IKLet(def) => expr_edits(chars, def.body, a),
+            IKLet(def) => expr_edits(source, def.body, a),
             _ => a,
         }
     }
 
-let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit] =
+let expr_edits (source: IndentSource) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit] =
     match e {
-        EBlock(b) => block_edits(chars, b, acc),
+        EBlock(b) => block_edits(source, b, acc),
         EIf(c, t, els) => {
-            let a1 = expr_edits(chars, c, acc);
-            let a2 = block_edits(chars, t, a1);
+            let a1 = expr_edits(source, c, acc);
+            let a2 = block_edits(source, t, a1);
             match els {
-                Some(x) => expr_edits(chars, x, a2),
+                Some(x) => expr_edits(source, x, a2),
                 None => a2
             }
         },
         EMatch(sc, arms, close, _) => arm_edits(
-            chars,
+            source,
             arms,
             0,
-            arm_line_edits(chars, arm_starts(arms, 0, []), close, expr_edits(chars, sc, acc))
+            arm_line_edits(source, arm_starts(arms, 0, []), close, expr_edits(source, sc, acc))
         ),
         ESelect(arms, close) => select_edits(
-            chars,
+            source,
             arms,
             0,
-            arm_line_edits(chars, select_arm_starts(arms, 0, []), close, acc)
+            arm_line_edits(source, select_arm_starts(arms, 0, []), close, acc)
         ),
-        EFor(_, iter, body) => block_edits(chars, body, expr_edits(chars, iter, acc)),
-        EUnsafe(b) => block_edits(chars, b, acc),
-        ESpawn(b) => block_edits(chars, b, acc),
-        EClosure(_, body, _) => expr_edits(chars, body, acc),
-        EUnary(_, a) => expr_edits(chars, a, acc),
-        EBinary(_, l, r) => expr_edits(chars, r, expr_edits(chars, l, acc)),
-        EPipe(l, r, _) => expr_edits(chars, r, expr_edits(chars, l.value, acc)),
-        EField(b, _, _) => expr_edits(chars, b, acc),
+        EFor(_, iter, body) => block_edits(source, body, expr_edits(source, iter, acc)),
+        EUnsafe(b) => block_edits(source, b, acc),
+        ESpawn(b) => block_edits(source, b, acc),
+        EClosure(_, body, _) => expr_edits(source, body, acc),
+        EUnary(_, a) => expr_edits(source, a, acc),
+        EBinary(_, l, r) => expr_edits(source, r, expr_edits(source, l, acc)),
+        EPipe(l, r, _) => expr_edits(source, r, expr_edits(source, l.value, acc)),
+        EField(b, _, _) => expr_edits(source, b, acc),
         ECall(callee, args, _, _) => Array.fold(
             args,
-            expr_edits(chars, callee, acc),
-            |edits, arg| expr_edits(chars, arg.value, edits)
+            expr_edits(source, callee, acc),
+            |edits, arg| expr_edits(source, arg.value, edits)
         ),
-        EGenericInst(b, _) => expr_edits(chars, b, acc),
-        EIndex(b, i) => expr_edits(chars, i, expr_edits(chars, b, acc)),
-        ETuple(xs) => list_edits(chars, xs, 0, acc),
-        EArray(xs) => list_edits(chars, xs, 0, acc),
+        EGenericInst(b, _) => expr_edits(source, b, acc),
+        EIndex(b, i) => expr_edits(source, i, expr_edits(source, b, acc)),
+        ETuple(xs) => list_edits(source, xs, 0, acc),
+        EArray(xs) => list_edits(source, xs, 0, acc),
         EStructLit(_, fields, spread, _) => {
-            let a = field_edits(chars, fields, 0, acc);
+            let a = field_edits(source, fields, 0, acc);
             match spread {
-                Some(x) => expr_edits(chars, x, a),
+                Some(x) => expr_edits(source, x, a),
                 None => a
             }
         },
@@ -149,45 +171,51 @@ let expr_edits (chars: Source) (e: parser.PExpr) (acc: Array[Edit]): Array[Edit]
 // Bodies depend on the opening brace's LINE, rather than AST depth:
 // a brace may live on a continuation line. Resolve that line first so
 // nested bodies follow its assigned indentation in this same traversal.
-let block_edits (chars: Source) (b: parser.PBlock) (acc: Array[Edit]): Array[Edit] = {
-    let a = match block_anchor(chars, b.starts) {
+let block_edits (source: IndentSource) (b: parser.PBlock) (acc: Array[Edit]): Array[Edit] = {
+    let a = match block_anchor(source, b.starts) {
         None => acc,
         Some(anchor) => close_brace_edit(
-            chars,
+            source,
             b.close,
             anchor,
-            stmt_line_edits(chars, b.starts, 0, anchor, acc)
+            stmt_line_edits(source, b.starts, 0, anchor, acc)
         ),
     };
-    let a2 = stmt_body_edits(chars, b.stmts, 0, a);
+    let a2 = stmt_body_edits(source, b.stmts, 0, a);
     match b.tail {
-        Some(t) => expr_edits(chars, t, a2),
+        Some(t) => expr_edits(source, t, a2),
         None => a2
     }
 }
 
 // Only a closing brace that begins its line owns that line's indent.
-let close_brace_edit (chars: Source) (close: Int) (anchor: Int) (acc: Array[Edit]): Array[Edit] =
+let close_brace_edit
+    (source: IndentSource)
+    (close: Int)
+    (anchor: Int)
+    (acc: Array[Edit]): Array[Edit]
+=
     if close < 0 { acc }
-    else if !first_on_line(chars, close) { acc }
-    else { acc.push(relative_edit(chars, close, anchor, 0, false, false)) }
+    else if !first_on_line(source, close) { acc }
+    else { acc.push(relative_edit(source, close, anchor, 0, false, false)) }
 
-let block_anchor (chars: Source) (starts: Array[Int]): Option[Int] =
+let block_anchor (source: IndentSource) (starts: Array[Int]): Option[Int] =
     if Array.is_empty(starts) || starts[0] < 0 { None }
     else {
         // The preceding token skips whitespace/comments without scanning
         // raw text (or mistaking `//` inside a string for a comment).
-        let i = offset_index(chars.token_starts, starts[0], 0, chars.token_starts.len());
-        if i <= 0 { None }
+        let i = offset_index(source.token_starts, starts[0], 0, source.token_starts.len());
+        if i <= 0 || source.brace_starts.is_empty() { None }
         else {
-            let brace = chars.token_starts[i - 1];
-            if chars.text[brace] != "{" { None }
-            else { Some(line_start_of(chars, brace)) }
+            let brace = source.token_starts[i - 1];
+            let j = offset_index(source.brace_starts, brace, 0, source.brace_starts.len());
+            if source.brace_starts[j] != brace { None }
+            else { Some(indent_line_at(source, brace)) }
         }
     }
 
 let stmt_line_edits
-    (chars: Source)
+    (source: IndentSource)
     (starts: Array[Int])
     (i: Int)
     (anchor: Int)
@@ -196,25 +224,28 @@ let stmt_line_edits
     if i >= starts.len() { acc }
     // Synthetic statements have no source. A statement sharing a line
     // with its brace does not own that line's indentation either.
-    else if starts[i] < 0 { stmt_line_edits(chars, starts, i + 1, anchor, acc) }
-    else if !first_on_line(chars, starts[i]) { stmt_line_edits(chars, starts, i + 1, anchor, acc) }
+    else if starts[i] < 0 { stmt_line_edits(source, starts, i + 1, anchor, acc) }
+    else if !first_on_line(source, starts[i]) {
+        stmt_line_edits(source, starts, i + 1, anchor, acc)
+    }
     else {
         stmt_line_edits(
-            chars,
+            source,
             starts,
             i + 1,
             anchor,
-            acc.push(relative_edit(chars, starts[i], anchor, 4, true, false))
+            acc.push(relative_edit(source, starts[i], anchor, 4, true, false))
         )
     }
 
-let first_on_line (chars: Source) (offset: Int): Bool = {
-    let ls = line_start_of(chars, offset);
-    ls + indent_length(chars, ls, 0) == offset
+let first_on_line (source: IndentSource) (offset: Int): Bool = {
+    let line = indent_line_at(source, offset);
+    let byte = source.text.lines[line];
+    source.unit_lines[line] + (indent_end(source.text.bytes, byte) - byte) == offset
 }
 
 let stmt_body_edits
-    (chars: Source)
+    (source: IndentSource)
     (stmts: Array[parser.PStmt])
     (i: Int)
     (acc: Array[Edit]): Array[Edit]
@@ -222,40 +253,45 @@ let stmt_body_edits
     if i >= stmts.len() { acc }
     else {
         let a = match stmts[i] {
-            SLet(_, _, _, v) => expr_edits(chars, v, acc),
-            SAssign(_, v) => expr_edits(chars, v, acc),
-            SExpr(v) => expr_edits(chars, v, acc),
+            SLet(_, _, _, v) => expr_edits(source, v, acc),
+            SAssign(_, v) => expr_edits(source, v, acc),
+            SExpr(v) => expr_edits(source, v, acc),
         };
-        stmt_body_edits(chars, stmts, i + 1, a)
+        stmt_body_edits(source, stmts, i + 1, a)
     }
 
-let list_edits (chars: Source) (xs: Array[parser.PExpr]) (i: Int) (acc: Array[Edit]): Array[Edit] =
-    if i >= xs.len() { acc } else { list_edits(chars, xs, i + 1, expr_edits(chars, xs[i], acc)) }
+let list_edits
+    (source: IndentSource)
+    (xs: Array[parser.PExpr])
+    (i: Int)
+    (acc: Array[Edit]): Array[Edit]
+=
+    if i >= xs.len() { acc } else { list_edits(source, xs, i + 1, expr_edits(source, xs[i], acc)) }
 
 let field_edits
-    (chars: Source)
+    (source: IndentSource)
     (fs: Array[parser.FieldInitNode])
     (i: Int)
     (acc: Array[Edit]): Array[Edit]
 =
     if i >= fs.len() { acc } else {
-        field_edits(chars, fs, i + 1, expr_edits(chars, fs[i].value, acc))
+        field_edits(source, fs, i + 1, expr_edits(source, fs[i].value, acc))
     }
 
 // Match/select arms use the same brace dependency as block statements.
 let arm_line_edits
-    (chars: Source)
+    (source: IndentSource)
     (starts: Array[Int])
     (close: Int)
     (acc: Array[Edit]): Array[Edit]
 =
-    match block_anchor(chars, starts) {
+    match block_anchor(source, starts) {
         None => acc,
         Some(anchor) => close_brace_edit(
-            chars,
+            source,
             close,
             anchor,
-            stmt_line_edits(chars, starts, 0, anchor, acc)
+            stmt_line_edits(source, starts, 0, anchor, acc)
         ),
     }
 
@@ -266,7 +302,7 @@ let select_arm_starts (arms: Array[parser.SelectArmNode]) (i: Int) (acc: Array[I
     if i >= arms.len() { acc } else { select_arm_starts(arms, i + 1, acc.push(arms[i].start)) }
 
 let arm_edits
-    (chars: Source)
+    (source: IndentSource)
     (arms: Array[parser.MatchArmNode])
     (i: Int)
     (acc: Array[Edit]): Array[Edit]
@@ -274,14 +310,14 @@ let arm_edits
     if i >= arms.len() { acc }
     else {
         let a = match arms[i].guard {
-            Some(g) => expr_edits(chars, g, acc),
+            Some(g) => expr_edits(source, g, acc),
             None => acc
         };
-        arm_edits(chars, arms, i + 1, expr_edits(chars, arms[i].body, a))
+        arm_edits(source, arms, i + 1, expr_edits(source, arms[i].body, a))
     }
 
 let select_edits
-    (chars: Source)
+    (source: IndentSource)
     (arms: Array[parser.SelectArmNode])
     (i: Int)
     (acc: Array[Edit]): Array[Edit]
@@ -289,18 +325,18 @@ let select_edits
     if i >= arms.len() { acc }
     else {
         let a = match arms[i].kind {
-            SARecv(_, chan) => expr_edits(chars, chan, acc),
-            SAAfter(d) => expr_edits(chars, d, acc),
+            SARecv(_, chan) => expr_edits(source, chan, acc),
+            SAAfter(d) => expr_edits(source, d, acc),
             SAElse => acc,
         };
-        select_edits(chars, arms, i + 1, expr_edits(chars, arms[i].body, a))
+        select_edits(source, arms, i + 1, expr_edits(source, arms[i].body, a))
     }
 
 // --- Applying edits ---
 
-let edit_at (chars: Source) (offset: Int) (indent: Int): Edit =
+let edit_at (source: IndentSource) (offset: Int) (indent: Int): Edit =
     Edit {
-        line_start: line_start_of(chars, offset),
+        line: indent_line_at(source, offset),
         anchor: -1,
         indent: indent,
         owns_comments: true,
@@ -308,7 +344,7 @@ let edit_at (chars: Source) (offset: Int) (indent: Int): Edit =
     }
 
 let relative_edit
-    (chars: Source)
+    (source: IndentSource)
     (offset: Int)
     (anchor: Int)
     (delta: Int)
@@ -316,15 +352,15 @@ let relative_edit
     (cont: Bool): Edit
 =
     Edit {
-        line_start: line_start_of(chars, offset),
+        line: indent_line_at(source, offset),
         anchor: anchor,
         indent: delta,
         owns_comments: owns,
         continuation: cont
     }
 
-let line_start_of (chars: Source) (offset: Int): Int =
-    chars.lines[offset_index(chars.lines, offset, 0, chars.lines.len())]
+let indent_line_at (source: IndentSource) (offset: Int): Int =
+    offset_index(source.unit_lines, offset, 0, source.unit_lines.len())
 
 // Upper bound minus one: newline offsets belong to the preceding line,
 // while EOF after a final newline belongs to the empty last line.
@@ -336,45 +372,47 @@ let offset_index (lines: Array[Int]) (offset: Int) (lo: Int) (hi: Int): Int =
         else { offset_index(lines, offset, lo, mid) }
     }
 
-let indent_length (chars: Source) (at: Int) (n: Int): Int =
-    if at + n >= chars.text.len() { n } else if chars.text[at + n] == " " || chars.text[at + n]
-        == "\t" { indent_length(chars, at, n + 1) } else { n }
+let indent_end (bytes: Bytes) (at: Int): Int =
+    match lexer.source_ascii_at(bytes, at) {
+        32 => indent_end(bytes, at + 1),
+        9 => indent_end(bytes, at + 1),
+        _ => at
+    }
 
-// Prefix length is a source offset; columns are layout. Tabs advance to
-// the next four-column stop, matching the formatter's indentation grid.
-let indent_columns (chars: Source) (at: Int) (col: Int): Int =
-    if at >= chars.text.len() { col }
-    else if chars.text[at] == " " { indent_columns(chars, at + 1, col + 1) }
-    else if chars.text[at] == "\t" { indent_columns(chars, at + 1, col + 4 - col % 4) }
-    else { col }
+// Tabs advance to the next four-column stop in both layout passes.
+let byte_indent_columns (bytes: Bytes) (at: Int) (col: Int): Int =
+    match lexer.source_ascii_at(bytes, at) {
+        32 => byte_indent_columns(bytes, at + 1, col + 1),
+        9 => byte_indent_columns(bytes, at + 1, col + 4 - col % 4),
+        _ => col
+    }
 
 pub let spaces (n: Int): String = if n <= 0 { "" } else { " ".concat(spaces(n - 1)) }
 
 // Collect candidates in AST priority order, resolve them in source order,
 // then render once. Relative code indentation never depends on comments.
-let apply_edits (chars: Source) (edits: Array[Edit]) (toks: Array[parser.ExprSpan]): String = {
+let apply_edits (source: IndentSource) (edits: Array[Edit]) (toks: Array[parser.ExprSpan]): String = {
     let empty: Map[Int, Int] = Map.new(());
     let candidates: Map[Int, Array[Edit]] = Map.new(());
-    let by_line = resolve_lines(chars, index_candidates(edits, 0, candidates), 0, empty);
-    walk_lines(chars, by_line, toks, 0, false, "")
+    let by_line = resolve_lines(source, index_candidates(edits, 0, candidates), 0, empty);
+    walk_lines(source, by_line, toks, 0, false, "")
 }
 
 // A comment run immediately above code inherits its owner's RESOLVED
 // indent. Blank lines stop the run; closing braces do not own comments.
-let run_above (chars: Source) (line_start: Int) (indent: Int) (acc: Map[Int, Int]): Map[Int, Int] =
-    if line_start <= 0 { acc }
+let run_above (source: IndentSource) (line: Int) (indent: Int) (acc: Map[Int, Int]): Map[Int, Int] =
+    if line <= 0 { acc }
     else {
-        let prev = line_start_of(chars, line_start - 1);
-        if !is_comment_line(chars, prev) { acc }
-        else { run_above(chars, prev, indent, Map.insert(acc, prev, indent)) }
+        let prev = line - 1;
+        let first = indent_end(source.text.bytes, source.text.lines[prev]);
+        if !is_comment_start(source.text.bytes, first) { acc }
+        else { run_above(source, prev, indent, Map.insert(acc, prev, indent)) }
     }
 
 // Comment-only: the first thing on the line is `//`. A blank line is
 // NOT one, which is what stops a run at a paragraph break.
-let is_comment_line (chars: Source) (ls: Int): Bool = {
-    let at = ls + indent_length(chars, ls, 0);
-    at + 1 < chars.text.len() && chars.text[at] == "/" && chars.text[at + 1] == "/"
-}
+let is_comment_start (bytes: Bytes) (at: Int): Bool =
+    lexer.source_ascii_at(bytes, at) == 47 && lexer.source_ascii_at(bytes, at + 1) == 47
 
 // Retain candidate order so an outer structural rule owns its line.
 // A structural rule whose anchor remains hand-aligned may refuse; only
@@ -386,17 +424,17 @@ let index_candidates
 =
     if i >= edits.len() { m }
     else {
-        let prior = match Map.get(m, edits[i].line_start) {
+        let prior = match Map.get(m, edits[i].line) {
             Some(xs) => xs,
             None => []
         };
-        index_candidates(edits, i + 1, Map.insert(m, edits[i].line_start, prior.push(edits[i])))
+        index_candidates(edits, i + 1, Map.insert(m, edits[i].line, prior.push(edits[i])))
     }
 
-let assigned_indent (chars: Source) (assigned: Map[Int, Int]) (ls: Int): Int =
-    match Map.get(assigned, ls) {
+let assigned_indent (source: IndentSource) (assigned: Map[Int, Int]) (line: Int): Int =
+    match Map.get(assigned, line) {
         Some(col) => col,
-        None => indent_columns(chars, ls, 0),
+        None => byte_indent_columns(source.text.bytes, source.text.lines[line], 0),
     }
 
 // All anchors precede their dependent line. This makes source order a
@@ -404,32 +442,31 @@ let assigned_indent (chars: Source) (assigned: Map[Int, Int]) (ls: Int): Int =
 // Attach comments only once their owner's indentation is known; comment
 // lines are never anchors for code, so these forward references are safe.
 let resolve_lines
-    (chars: Source)
+    (source: IndentSource)
     (candidates: Map[Int, Array[Edit]])
     (i: Int)
     (assigned: Map[Int, Int]): Map[Int, Int]
 =
-    if i >= chars.lines.len() { assigned }
+    if i >= source.unit_lines.len() { assigned }
     else {
-        let ls = chars.lines[i];
-        let chosen = match Map.get(candidates, ls) {
+        let chosen = match Map.get(candidates, i) {
             None => None,
-            Some(xs) => resolve_candidate(chars, assigned, xs, 0),
+            Some(xs) => resolve_candidate(source, assigned, xs, 0),
         };
         match chosen {
-            None => resolve_lines(chars, candidates, i + 1, assigned),
+            None => resolve_lines(source, candidates, i + 1, assigned),
             Some(edit) => {
-                let next = Map.insert(assigned, ls, edit.indent);
-                let comments = if edit.owns_comments { run_above(chars, ls, edit.indent, next) } else {
+                let next = Map.insert(assigned, i, edit.indent);
+                let comments = if edit.owns_comments { run_above(source, i, edit.indent, next) } else {
                     next
                 };
-                resolve_lines(chars, candidates, i + 1, comments)
+                resolve_lines(source, candidates, i + 1, comments)
             },
         }
     }
 
 let resolve_candidate
-    (chars: Source)
+    (source: IndentSource)
     (assigned: Map[Int, Int])
     (xs: Array[Edit])
     (i: Int): Option[Edit]
@@ -438,18 +475,18 @@ let resolve_candidate
     else {
         let e = xs[i];
         if e.anchor < 0 { Some(e) }
-        else if e.anchor >= e.line_start { resolve_candidate(chars, assigned, xs, i + 1) }
+        else if e.anchor >= e.line { resolve_candidate(source, assigned, xs, i + 1) }
         else {
-            let col = assigned_indent(chars, assigned, e.anchor);
+            let col = assigned_indent(source, assigned, e.anchor);
             let want = col + e.indent;
-            let old = indent_columns(chars, e.line_start, 0);
+            let old = byte_indent_columns(source.text.bytes, source.text.lines[e.line], 0);
             // Keep hand-aligned anchors. A continuation line also keeps
             // its own off-grid alignment when deeper than the answer.
             if col % 4 != 0 || (e.continuation && old % 4 != 0 && old > want) {
-                resolve_candidate(chars, assigned, xs, i + 1)
+                resolve_candidate(source, assigned, xs, i + 1)
             } else {
                 Some(Edit {
-                    line_start: e.line_start,
+                    line: e.line,
                     anchor: -1,
                     indent: want,
                     owns_comments: e.owns_comments,
@@ -471,72 +508,59 @@ let resolve_candidate
 // something other than leading whitespace, which is why `fmt-check`
 // checks the TOKEN sequence rather than comparing stripped lines.
 let walk_lines
-    (chars: Source)
+    (source: IndentSource)
     (by_line: Map[Int, Int])
     (toks: Array[parser.ExprSpan])
-    (at: Int)
+    (line: Int)
     (prev_blank: Bool)
     (acc: String): String
 =
-    if at >= chars.text.len() { acc }
-    // Literal contents must bypass every whitespace rule, including blank
-    // line collapse. They also break runs of blank source lines.
-    else if inside_token(toks, 0, at) {
-        let e = line_end(chars, at);
-        walk_lines(chars, by_line, toks, e, false, acc.concat(slice(chars, at, e)))
-    }
-    else if is_blank_line(chars, at) {
-        let e = line_end(chars, at);
-        // Strip indentation while retaining the source line ending.
-        let nl = if e >= at + 2 && chars.text[e - 2] == "\r" && chars.text[e - 1] == "\n" { e - 2 } else {
-            line_end_no_nl(chars, at)
-        };
-        if prev_blank { walk_lines(chars, by_line, toks, e, true, acc) }
-        else { walk_lines(chars, by_line, toks, e, true, acc.concat(slice(chars, nl, e))) }
-    }
+    if line >= source.unit_lines.len() { acc }
     else {
-        match Map.get(by_line, at) {
-            None => {
-                let e = line_end(chars, at);
-                walk_lines(chars, by_line, toks, e, false, acc.concat(slice(chars, at, e)))
-            },
-            Some(indent) => {
-                let sp = indent_length(chars, at, 0);
-                let e = line_end(chars, at);
-                walk_lines(
-                    chars,
-                    by_line,
-                    toks,
-                    e,
-                    false,
-                    acc.concat(spaces(indent)).concat(slice(chars, at + sp, e))
-                )
-            },
+        let bytes = source.text.bytes;
+        let at = source.text.lines[line];
+        let nl = byte_line_end(source.text, line);
+        let end = if nl < bytes.len() { nl + 1 } else { nl };
+        let next = line + 1;
+        if at == end { acc }
+        // Literal contents bypass every whitespace rule, including blank
+        // line collapse. They also break runs of source blanks.
+        else if inside_token(toks, 0, source.unit_lines[line]) {
+            walk_lines(
+                source,
+                by_line,
+                toks,
+                next,
+                false,
+                acc.concat(lexer.source_byte_text(bytes, at, end))
+            )
+        }
+        else if blank_line_bytes(bytes, at, nl) {
+            let cr = nl > at && end > nl && lexer.source_ascii_at(bytes, nl - 1) == 13;
+            let start = if cr { nl - 1 } else { nl };
+            let out = if prev_blank { acc } else {
+                acc.concat(lexer.source_byte_text(bytes, start, end))
+            };
+            walk_lines(source, by_line, toks, next, true, out)
+        } else {
+            let out = match Map.get(by_line, line) {
+                None => acc.concat(lexer.source_byte_text(bytes, at, end)),
+                Some(indent) => {
+                    let prefix = acc.concat(spaces(indent));
+                    prefix.concat(lexer.source_byte_text(bytes, indent_end(bytes, at), end))
+                },
+            };
+            walk_lines(source, by_line, toks, next, false, out)
         }
     }
 
 // Whitespace to the end of the line, and nothing else.
-let is_blank_line (chars: Source) (at: Int): Bool =
-    at + count_spaces_ws(chars, at, 0) >= line_end_no_nl(chars, at)
-
-let count_spaces_ws (chars: Source) (at: Int) (n: Int): Int =
-    if at + n >= chars.text.len() { n }
-    else if chars.text[at + n] == "\n" { n }
-    else if String.is_ascii_ws(chars.text[at + n]) { count_spaces_ws(chars, at, n + 1) }
-    else { n }
-
-let line_end_no_nl (chars: Source) (at: Int): Int =
-    if at >= chars.text.len() { at } else if chars.text[at] == "\n" { at } else {
-        line_end_no_nl(chars, at + 1)
+let blank_line_bytes (bytes: Bytes) (at: Int) (end: Int): Bool =
+    if at >= end { true }
+    else {
+        let byte = lexer.source_ascii_at(bytes, at);
+        (byte == 32 || byte == 9 || byte == 13) && blank_line_bytes(bytes, at + 1, end)
     }
-
-// Through the newline, so the caller always resumes at a line start.
-let line_end (chars: Source) (at: Int): Int =
-    if at >= chars.text.len() { at } else if chars.text[at] == "\n" { at + 1 } else {
-        line_end(chars, at + 1)
-    }
-
-let slice (chars: Source) (from: Int) (to: Int): String = text_slice(chars.text, from, to)
 
 let text_slice (chars: Array[String]) (from: Int) (to: Int): String =
     Array.concat_all(Array.slice(chars, from, to))
@@ -662,17 +686,26 @@ let format_once (path: String) (src: String): String = {
     let items = parser.parse_program(lexed.tokens).items;
     let spans = parser.recorded_spans();
     parser.record_spans(false);
-    let chars = source_of(src, lexed.starts);
+    let source = indent_source(src, lexed);
     // Structural edits FIRST, continuation edits after, because
     // resolution takes the first applicable edit for a line. A line that
     // a block or an arm can place is placed by that, and the
     // continuation rule only ever speaks for lines nothing else claims.
-    let toks = spanning_tokens(chars, lexed, 0, []);
+    let toks = spanning_tokens(source, lexed, 0, []);
     apply_edits(
-        chars,
-        continuation_edits(chars, toks, spans, all_item_edits(chars, items, 0, [])),
+        source,
+        continuation_edits(source, toks, spans, all_item_edits(source, items, 0, [])),
         toks
     )
+}
+
+pub let test_byte_indentation_preserves_literal_and_crlf (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
+    let literal = "a\r\n \t\r\n${grouped_lf}\r\n b";
+    let src = "let f () = {\r\n\t// note\r\n\tlet x = \"${literal}\";\r\n \t x\r\n\t}\r\n \t\r\n\r\n";
+    let expected = "let f () = {\r\n    // note\r\n    let x = \"${literal}\";\r\n    x\r\n}\r\n\r\n";
+    assert_eq(format_once("<test>", src), expected);
 }
 
 // --- Continuation lines ---
@@ -719,12 +752,12 @@ let format_once (path: String) (src: String): String = {
 //     same reason. Whatever a construct is doing under such a line, it
 //     was not put there by counting.
 let continuation_edits
-    (chars: Source)
+    (source: IndentSource)
     (toks: Array[parser.ExprSpan])
     (spans: Array[parser.ExprSpan])
     (acc: Array[Edit]): Array[Edit]
 =
-    cont_acc(chars, multiline_only(chars, spans, 0, []), toks, 0, acc)
+    cont_acc(source, multiline_only(source, spans, 0, []), toks, 0, acc)
 
 // Tokens that themselves cross a line -- which in Plum means one thing,
 // a string literal with a real newline in it:
@@ -743,21 +776,21 @@ let continuation_edits
 // at token boundaries; this is the first that walks raw lines, so it is
 // the first that has to know a line start can be inside a token.
 let spanning_tokens
-    (chars: Source)
+    (source: IndentSource)
     (lexed: lexer.LexedSource)
     (i: Int)
     (acc: Array[parser.ExprSpan]): Array[parser.ExprSpan]
 =
     if i >= lexed.tokens.len() || i >= lexed.starts.len() { acc }
-    else if lexed.ends[i] > lexed.starts[i] && line_start_of(chars, lexed.starts[i])
-        != line_start_of(chars, lexed.ends[i] - 1) {
+    else if lexed.ends[i] > lexed.starts[i] && indent_line_at(source, lexed.starts[i])
+        != indent_line_at(source, lexed.ends[i] - 1) {
             spanning_tokens(
-                chars,
+                source,
                 lexed,
                 i + 1,
                 acc.push(parser.ExprSpan { start: lexed.starts[i], end: lexed.ends[i] })
             )
-        } else { spanning_tokens(chars, lexed, i + 1, acc) }
+        } else { spanning_tokens(source, lexed, i + 1, acc) }
 
 let inside_token (toks: Array[parser.ExprSpan]) (i: Int) (ls: Int): Bool =
     if i >= toks.len() { false }
@@ -769,63 +802,63 @@ let inside_token (toks: Array[parser.ExprSpan]) (i: Int) (ls: Int): Bool =
 // every recorded span is single-line, so dropping them here is what
 // keeps the per-line scan short.
 let multiline_only
-    (chars: Source)
+    (source: IndentSource)
     (spans: Array[parser.ExprSpan])
     (i: Int)
     (acc: Array[parser.ExprSpan]): Array[parser.ExprSpan]
 =
     if i >= spans.len() { acc }
     else {
-        let last = if spans[i].end >= chars.text.len() { chars.text.len() - 1 } else {
+        let last = if spans[i].end >= source.unit_len { source.unit_len - 1 } else {
             spans[i].end
         };
-        if last <= spans[i].start || line_start_of(chars, spans[i].start)
-            == line_start_of(chars, last) {
-                multiline_only(chars, spans, i + 1, acc)
-            } else { multiline_only(chars, spans, i + 1, acc.push(spans[i])) }
+        if last <= spans[i].start || indent_line_at(source, spans[i].start)
+            == indent_line_at(source, last) {
+                multiline_only(source, spans, i + 1, acc)
+            } else { multiline_only(source, spans, i + 1, acc.push(spans[i])) }
     }
 
 let cont_acc
-    (chars: Source)
+    (source: IndentSource)
     (spans: Array[parser.ExprSpan])
     (toks: Array[parser.ExprSpan])
-    (at: Int)
+    (line: Int)
     (acc: Array[Edit]): Array[Edit]
 =
-    if at >= chars.text.len() { acc }
+    if line >= source.unit_lines.len() || source.unit_lines[line] >= source.unit_len { acc }
     else {
-        cont_acc(chars, spans, toks, line_end(chars, at), cont_line(chars, spans, toks, at, acc))
+        cont_acc(source, spans, toks, line + 1, cont_line(source, spans, toks, line, acc))
     }
 
 let cont_line
-    (chars: Source)
+    (source: IndentSource)
     (spans: Array[parser.ExprSpan])
     (toks: Array[parser.ExprSpan])
-    (ls: Int)
+    (line: Int)
     (acc: Array[Edit]): Array[Edit]
 = {
-    let ind = indent_length(chars, ls, 0);
-    let first = ls + ind;
-    if is_blank_line(chars, ls) { acc }
-    else if is_comment_line(chars, ls) { acc }
-    else if is_header_line(chars, first) { acc }
-    else if is_closer_line(chars, first) { acc }
-    else if inside_token(toks, 0, ls) { acc }
+    let bytes = source.text.bytes;
+    let start = source.text.lines[line];
+    let first_byte = indent_end(bytes, start);
+    let start_unit = source.unit_lines[line];
+    if blank_line_bytes(bytes, first_byte, byte_line_end(source.text, line)) { acc }
+    else if is_comment_start(bytes, first_byte) { acc }
+    else if is_header_line(bytes, first_byte) { acc }
+    else if is_closer_line(bytes, first_byte) { acc }
+    else if inside_token(toks, 0, start_unit) { acc }
     else {
-        let anchor = innermost_start(spans, 0, ls, first, -1);
+        let first_unit = start_unit + (first_byte - start);
+        let anchor = innermost_start(spans, 0, start_unit, first_unit, -1);
         // Mid-line expressions have no independent indent to anchor to.
-        if anchor < 0 || !first_on_line(chars, anchor) { acc }
+        if anchor < 0 || !first_on_line(source, anchor) { acc }
         else {
-            acc.push(
-                relative_edit(
-                    chars,
-                    ls,
-                    line_start_of(chars, anchor),
-                    continues_level(chars, first),
-                    true,
-                    true
-                )
-            )
+            acc.push(Edit {
+                line: line,
+                anchor: indent_line_at(source, anchor),
+                indent: continues_level(bytes, first_byte),
+                owns_comments: true,
+                continuation: true
+            })
         }
     }
 }
@@ -843,7 +876,8 @@ let cont_line
 // three files. An `else if` chain falls out of the same rule: each
 // `else` answers to the nearest `if` that began on an earlier line,
 // which is the one it belongs to.
-let continues_level (chars: Source) (at: Int): Int = if word_at(chars, at, "else") { 0 } else { 4 }
+let continues_level (bytes: Bytes) (at: Int): Int =
+    if ascii_prefix(bytes, at, "else".as_bytes(), 0) { 0 } else { 4 }
 
 // A line that OPENS with a closing bracket is left alone. `}` is placed
 // by `close_brace_edit`, which knows exactly what it closes because
@@ -856,9 +890,10 @@ let continues_level (chars: Source) (at: Int): Int = if word_at(chars, at, "else
 // The measurement never covered these -- it excluded lines beginning
 // with a closing bracket, so it said nothing about them, and a rule the
 // corpus did not dictate is not one to guess at.
-let is_closer_line (chars: Source) (at: Int): Bool =
-    at < chars.text.len()
-        && (chars.text[at] == "}" || chars.text[at] == ")" || chars.text[at] == "]")
+let is_closer_line (bytes: Bytes) (at: Int): Bool = {
+    let byte = lexer.source_ascii_at(bytes, at);
+    byte == 125 || byte == 41 || byte == 93
+}
 
 // The enclosing extent that begins latest: it started before this line
 // and has not ended by this line's first character.
@@ -878,24 +913,22 @@ let innermost_start
 // sit between an item's first token and its body, inside no expression
 // at all -- so nothing would place them anyway were it not for the
 // item's own extent, which covers them.
-let is_header_line (chars: Source) (at: Int): Bool =
-    at < chars.text.len()
-        && (chars.text[at] == "=" || word_at(chars, at, "require") || word_at(chars, at, "ensure"))
+let is_header_line (bytes: Bytes) (at: Int): Bool =
+    lexer.source_ascii_at(bytes, at) == 61
+        || ascii_prefix(bytes, at, "require".as_bytes(), 0)
+        || ascii_prefix(bytes, at, "ensure".as_bytes(), 0)
 
-let word_at (chars: Source) (at: Int) (w: String): Bool = word_eq(chars, at, chars_of(w), 0)
-
-let word_eq (chars: Source) (at: Int) (w: Array[String]) (i: Int): Bool =
-    if i >= w.len() { true }
-    else if at + i >= chars.text.len() { false }
-    else if chars.text[at + i] != w[i] { false }
-    else { word_eq(chars, at, w, i + 1) }
+let ascii_prefix (bytes: Bytes) (at: Int) (word: Bytes) (i: Int): Bool =
+    if i >= word.len() { true }
+    else if lexer.source_ascii_at(bytes, at + i) != bytes_at_raw(word, i) { false }
+    else { ascii_prefix(bytes, at, word, i + 1) }
 
 let all_item_edits
-    (chars: Source)
+    (source: IndentSource)
     (items: Array[parser.ItemNode])
     (i: Int)
     (acc: Array[Edit]): Array[Edit]
 =
     if i >= items.len() { acc } else {
-        all_item_edits(chars, items, i + 1, item_edits(chars, items[i], acc))
+        all_item_edits(source, items, i + 1, item_edits(source, items[i], acc))
     }
