@@ -1,3 +1,4 @@
+use diagnostic;
 use parser;
 
 struct UpdateStep {
@@ -11,7 +12,7 @@ enum UpdatePathResolution {
     UpdateFieldMissing(StructInfo, Array[ITy], Int),
     UpdateFieldPrivate(StructInfo, String),
     UpdateTypePrivate(StructInfo),
-    UpdateNotStruct(Int),
+    UpdateNotStruct(StructInfo, ITy, Int),
 }
 
 let update_path (field: parser.FieldInitNode): Array[parser.FieldPathSegment] =
@@ -48,9 +49,9 @@ let resolve_update_path
                                 if type_is_visible(p2.current, inner.module, inner.is_pub) {
                                     resolve_update_path(p2, inner, inner_args, path, next)
                                 } else { UpdateTypePrivate(inner) },
-                            _ => UpdateNotStruct(index),
+                            _ => UpdateNotStruct(info, field.ty, index),
                         },
-                    _ => UpdateNotStruct(index),
+                    _ => UpdateNotStruct(info, field.ty, index),
                 }
             }
         },
@@ -118,7 +119,8 @@ let checked_update_path
     (fields: Array[parser.FieldInitNode])
     (field_index: Int): Array[UpdateStep]
 = {
-    let path = update_path(fields[field_index]);
+    let field = fields[field_index];
+    let path = update_path(field);
     match resolve_update_path(p2, root, args, path, []) {
         UpdatePathResolved(steps) => steps,
         UpdateFieldMissing(owner, owner_args, segment_index) => {
@@ -142,12 +144,38 @@ let checked_update_path
             check_type_visible(p2.current, info.module, info.is_pub, "struct", info.name);
             []
         },
-        UpdateNotStruct(index) => {
-            let name = path[index].name;
-            fail_tc("'${name}.${path[index + 1].name}' needs '${name}' to be a struct");
+        UpdateNotStruct(owner, declared, index) => {
+            fail_invalid_update_path(field, path[index], owner, declared);
             []
         },
     }
+}
+
+let fail_invalid_update_path
+    (field: parser.FieldInitNode)
+    (segment: parser.FieldPathSegment)
+    (owner: StructInfo)
+    (declared: ITy): Unit
+= {
+    let path = parser.field_init_path(field);
+    let declared_type = diagnostic_type_name(render_ty(declared));
+    let explanation = match declared {
+        ITParam(_) => "is declared as type parameter `${declared_type}`",
+        _ => "has declared type `${declared_type}`",
+    };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "INVALID_FIELD_UPDATE_PATH",
+        message: "cannot update `${path}` because `${segment.name}` ${explanation}. "
+            .concat("Intermediate fields require a declared struct type"),
+        location: identifier_error_location(segment.name, segment.offset),
+        data: JsonObject([
+            JsonEntry { key: "path", value: JsonString(path) },
+            JsonEntry { key: "segment", value: JsonString(segment.name) },
+            JsonEntry { key: "declaredType", value: JsonString(declared_type) },
+        ]),
+        fix: None,
+        related: field_declaration_note(owner, segment.name),
+    })
 }
 
 struct TypedUpdate { steps: Array[UpdateStep], value: TExpr }

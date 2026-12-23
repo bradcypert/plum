@@ -1092,6 +1092,7 @@ let propagate_reqs
     (acc: Array[OrdReq]): Array[OrdReq]
 =
     if i >= fns.len() { acc }
+    else if Array.is_empty(fns[i].generics) { propagate_reqs(fns, reqs, i + 1, acc) }
     else { propagate_reqs(fns, reqs, i + 1, propagate_in(fns, reqs, fns[i], fns[i].body, acc)) }
 
 let propagate_in
@@ -1163,9 +1164,11 @@ let has_req
         == kind { true }
     else { has_req(reqs, m, n, param, kind, i + 1) }
 
-// Which of a function's own type parameters its body compares.
+// Only a function with type parameters can collect or inherit requirements.
+// The separate call-site pass still validates calls from every function.
 let ord_reqs (fns: Array[TFn]) (i: Int) (acc: Array[OrdReq]): Array[OrdReq] =
     if i >= fns.len() { acc }
+    else if Array.is_empty(fns[i].generics) { ord_reqs(fns, i + 1, acc) }
     else { ord_reqs(fns, i + 1, ord_reqs_in(fns[i], fns[i].body, acc)) }
 
 let ord_reqs_in (f: TFn) (e: TExpr) (acc: Array[OrdReq]): Array[OrdReq] = {
@@ -1431,13 +1434,34 @@ let check_all_fns
                         items,
                         i + 1,
                         global_index,
-                        acc.push(check_fn_typed(p2, def, items[i].module))
+                        acc.push(retain_bound_checks(check_fn_typed(p2, def, items[i].module)))
                     )
                 }
             },
             _ => check_all_fns(p2, items, i + 1, global_index, acc),
         }
     }
+
+// The check-only pass only needs nongeneric bodies for call-site
+// validation. Keep the calls in visit order so checking a large project
+// does not retain every typed expression until the final bounds pass.
+let retain_bound_checks (f: TFn): TFn =
+    if Array.is_empty(f.generics) {
+        let calls = collect_bound_calls(f.body, []);
+        TFn { body: TExpr { ty: ITUnit, node: TTupleLit(calls) }, ..f }
+    } else { f }
+
+let collect_bound_calls (e: TExpr) (acc: Array[TExpr]): Array[TExpr] = {
+    let mut calls = match e.node {
+        TFnCall(module, name, _, args) =>
+            acc.push(TExpr { ty: ITUnit, node: TFnCall(module, name, [], args) }),
+        _ => acc,
+    };
+    for child in t_children(e) {
+        calls = collect_bound_calls(child, calls);
+    };
+    calls
+}
 
 let check_fn (p2: Program2) (def: parser.LetDefNode) (module_name: String): Unit = {
     check_fn_typed(p2, def, module_name);
