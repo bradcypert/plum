@@ -69,6 +69,7 @@ let finish_byte_string
 
 let byte_scan_string
     (ctx: LexContext)
+    (expr_offset_adjustment: Int)
     (bytes: Bytes)
     (size: Int)
     (open: Int)
@@ -90,6 +91,7 @@ let byte_scan_string
             let escape = byte_scan_escape(ctx, bytes, size, end + 1, end);
             byte_scan_string(
                 ctx,
+                expr_offset_adjustment,
                 bytes,
                 size,
                 open,
@@ -106,8 +108,19 @@ let byte_scan_string
             // expression resumes counting at the previous expression.
             let offset = byte_offset_to_character(bytes, from, expr_byte, expr_offset);
             let next_pieces = pieces.push(PieceLiteral(literal))
-                .push(PieceExpr(byte_text(bytes, from, close), ctx.base + offset));
-            byte_scan_string(ctx, bytes, size, open, close + 1, "", next_pieces, from, offset)
+                .push(PieceExpr(byte_text(bytes, from, close), expr_offset_adjustment + offset));
+            byte_scan_string(
+                ctx,
+                expr_offset_adjustment,
+                bytes,
+                size,
+                open,
+                close + 1,
+                "",
+                next_pieces,
+                from,
+                offset
+            )
         }
     }
 }
@@ -120,7 +133,8 @@ pub let tokenize_bytes_at (source: String) (path: String): Array[Token] =
             path: path,
             base: 0
         },
-        NoSpans
+        NoSpans,
+        0
     )
         .tokens
 
@@ -132,7 +146,8 @@ pub let tokenize_byte_spans (source: String) (path: String): ByteLexedSource = {
             path: path,
             base: 0
         },
-        ByteUnits
+        ByteUnits,
+        0
     );
     ByteLexedSource {
         tokens: scanned.tokens,
@@ -141,9 +156,16 @@ pub let tokenize_byte_spans (source: String) (path: String): ByteLexedSource = {
     }
 }
 
-let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (units: TokenSpanUnits): ScannedTokens = {
+let scan_byte_tokens
+    (bytes: Bytes)
+    (ctx: LexContext)
+    (units: TokenSpanUnits)
+    (span_base: Int): ScannedTokens
+= {
     let record_spans = units != NoSpans;
     let source_units = units == SourceUnits;
+    // Convert from the span origin to file-relative interpolation offsets.
+    let expr_offset_adjustment = ctx.base - span_base;
     let size = bytes.len();
     let mut pos = 0;
     let mut tokens = [];
@@ -152,7 +174,7 @@ let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (units: TokenSpanUnits): S
     // The anchor is the previous token end for source-unit spans. Otherwise
     // only interpolations need source-unit positions and advance the anchor.
     let mut counted_byte = 0;
-    let mut counted_offset = 0;
+    let mut counted_offset = span_base;
     let mut done = false;
     for step in 0..(size + 1) {
         if !done {
@@ -177,6 +199,7 @@ let scan_byte_tokens (bytes: Bytes) (ctx: LexContext) (units: TokenSpanUnits): S
                 };
                 let result = byte_scan_string(
                     ctx,
+                    expr_offset_adjustment,
                     bytes,
                     size,
                     start,

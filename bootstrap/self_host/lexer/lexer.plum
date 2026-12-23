@@ -178,7 +178,7 @@ let skip_ws_and_comments (chars: Array[String]) (pos: Int): Int =
     else { pos }
 
 // Source context is shared for a scan, including raw interpolation fragments.
-// Offsets in a fragment are local; diagnostics add its original source base.
+// Lexer diagnostics start with a fragment-local offset and add the file base.
 struct LexContext {
     source: String,
     path: String,
@@ -770,6 +770,23 @@ pub let tokenize_fragment_at
     (source: String)
     (path: String)
     (base: Int): LexedSource
+= tokenize_fragment_spans(fragment, source, path, base, 0)
+
+// The parser also needs token spans in the original file when it reparses
+// an interpolation. Count from its source-unit base during the walk.
+pub let tokenize_fragment_with_file_spans
+    (fragment: String)
+    (source: String)
+    (path: String)
+    (base: Int): LexedSource
+= tokenize_fragment_spans(fragment, source, path, base, base)
+
+let tokenize_fragment_spans
+    (fragment: String)
+    (source: String)
+    (path: String)
+    (base: Int)
+    (span_base: Int): LexedSource
 = {
     let scanned = scan_byte_tokens(
         fragment.as_bytes(),
@@ -778,7 +795,8 @@ pub let tokenize_fragment_at
             path: path,
             base: base
         },
-        SourceUnits
+        SourceUnits,
+        span_base
     );
     LexedSource {
         tokens: scanned.tokens,
@@ -1726,10 +1744,15 @@ pub let test_lexer_string_runs_and_fragment_offsets (): Unit = {
     let expr = " f([\"} \\\"中\"]) ";
     let fragment = literal_start.concat("$").concat("{").concat(expr).concat("}tail\"");
     let base = String.char_len(prefix);
-    let lexed = tokenize_fragment_at(fragment, prefix.concat(fragment), "fragment.plum", base);
+    let source = prefix.concat(fragment);
+    let lexed = tokenize_fragment_at(fragment, source, "fragment.plum", base);
     let end = String.char_len(fragment);
     assert_eq(lexed.starts, [0, end]);
     assert_eq(lexed.ends, [end, end]);
+    let file_spans = tokenize_fragment_with_file_spans(fragment, source, "fragment.plum", base);
+    assert_eq(file_spans.starts, [base, base + end]);
+    assert_eq(file_spans.ends, [base + end, base + end]);
+    assert_eq(file_spans.tokens, lexed.tokens);
     assert_eq(token_texts(fragment), fragment.concat("\n\n"));
     assert_eq(relex(fragment), fragment);
     match lexed.tokens[0] {
@@ -1804,6 +1827,15 @@ pub let test_large_leading_trivia_preserves_spans (): Unit = {
     let end = String.char_len(fragment);
     assert_eq(actual.starts, [start, end]);
     assert_eq(actual.ends, [end, end]);
+    let file_spans = tokenize_fragment_with_file_spans(
+        fragment,
+        parent_prefix.concat(fragment),
+        "fragment.plum",
+        base
+    );
+    assert_eq(file_spans.starts, [base + start, base + end]);
+    assert_eq(file_spans.ends, [base + end, base + end]);
+    assert_eq(file_spans.tokens, actual.tokens);
     assert_eq(token_texts(fragment), body.concat("\n\n"));
     match actual.tokens[0] {
         TokInterpStr(pieces) => match pieces[1] {
