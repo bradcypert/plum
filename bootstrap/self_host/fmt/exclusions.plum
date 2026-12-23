@@ -231,17 +231,49 @@ let kept_gap
         }
     }
 
-let keep_start (lexed: lexer.LexedSource) (range: KeptRange): Int =
-    if range.first == 0 { 0 } else { lexed.ends[range.first - 1] }
+struct KeptSource {
+    bytes: Bytes,
+    starts: Array[Int],
+    ends: Array[Int]
+}
 
-let keep_end (source: Source) (lexed: lexer.LexedSource) (range: KeptRange) (lines: Bool): Int =
-    if range.after == lexed.tokens.len() - 1 { source.text.len() }
-    else if !lines { if range.after == 0 { 0 } else { lexed.ends[range.after - 1] } }
+let kept_source (path: String) (src: String): KeptSource = {
+    let lexed = lexer.tokenize_byte_spans(src, path);
+    KeptSource {
+        bytes: src.as_bytes(),
+        starts: lexed.byte_starts,
+        ends: lexed.byte_ends
+    }
+}
+
+let before_gap (source: KeptSource) (token: Int): Int =
+    if token == 0 { 0 } else { source.ends[token - 1] }
+
+let after_last_lf_byte (bytes: Bytes) (first: Int) (at: Int): Int =
+    if at <= first { first }
+    else if bytes_at_raw(bytes, at - 1) == 10 { at }
+    else { after_last_lf_byte(bytes, first, at - 1) }
+
+// A grouped raw LF enables newline retention but cannot split the output.
+let last_gap_line_boundary (bytes: Bytes) (first: Int) (at: Int): Int = {
+    let lf = after_last_lf_byte(bytes, first, at);
+    if lf == first || lexer.advance_source_units(bytes, lf - 1, 1) == lf { lf }
+    else { last_gap_line_boundary(bytes, first, lf - 1) }
+}
+
+pub let test_kept_gap_line_end_distinguishes_grouped_lf (): Unit = {
+    let gap = Bytes.from_array([47, 47, 10, 128, 32, 10, 32, 10, 128, 32]);
+    assert_eq(after_last_lf_byte(gap, 0, gap.len()), 8);
+    assert_eq(last_gap_line_boundary(gap, 0, gap.len()), 6);
+    assert_eq(last_gap_line_boundary(gap, 6, gap.len()), 6);
+}
+
+let keep_end (source: KeptSource) (token: Int) (lines: Bool): Int =
+    if token == source.starts.len() - 1 { source.bytes.len() }
     else {
-        Int.max(
-            if range.after == 0 { 0 } else { lexed.ends[range.after - 1] },
-            line_start_of(source, lexed.starts[range.after])
-        )
+        let first = before_gap(source, token);
+        if lines { last_gap_line_boundary(source.bytes, first, source.starts[token]) }
+        else { first }
     }
 
 // Restore after each layout stage, so later stages see the preserved layout
@@ -250,47 +282,45 @@ let keep_end (source: Source) (lexed: lexer.LexedSource) (range: KeptRange) (lin
 let restore_kept (path: String) (src: String) (out: String) (kept: Array[KeptRange]): String =
     if kept.is_empty() { out }
     else {
-        let before = lexer.tokenize_spanned_at(src, path);
-        let after = lexer.tokenize_spanned_at(out, path);
-        if before.tokens.len() != after.tokens.len() {
+        let original = kept_source(path, src);
+        let formatted = kept_source(path, out);
+        if original.starts.len() != formatted.starts.len() {
             panic_raw("formatter preservation requires an unchanged token stream");
             src
-        } else {
-            let original = source_of(src, before.starts);
-            let formatted = source_of(out, after.starts);
-            restore_ranges(original, before, formatted, after, kept, 0, 0, "")
-        }
+        } else { restore_ranges(original, formatted, kept, 0, 0, "") }
     }
 
 let restore_ranges
-    (original: Source)
-    (before: lexer.LexedSource)
-    (formatted: Source)
-    (after: lexer.LexedSource)
+    (original: KeptSource)
+    (formatted: KeptSource)
     (kept: Array[KeptRange])
     (i: Int)
     (at: Int)
     (acc: String): String
 =
-    if i >= kept.len() { acc.concat(slice(formatted, at, formatted.text.len())) }
+    if i >= kept.len() {
+        acc.concat(lexer.source_byte_text(formatted.bytes, at, formatted.bytes.len()))
+    }
     else {
         let range = kept[i];
-        let lines = lexer.trivia_before_at(original.text, before, range.after).contains("\n");
+        let gap = before_gap(original, range.after);
+        let lines = after_last_lf_byte(original.bytes, gap, original.starts[range.after]) > gap;
+        let prefix = lexer.source_byte_text(
+            formatted.bytes,
+            at,
+            before_gap(formatted, range.first)
+        );
+        let body = lexer.source_byte_text(
+            original.bytes,
+            before_gap(original, range.first),
+            keep_end(original, range.after, lines)
+        );
         restore_ranges(
             original,
-            before,
             formatted,
-            after,
             kept,
             i + 1,
-            keep_end(formatted, after, range, lines),
-            acc.concat(slice(formatted, at, keep_start(after, range)))
-                .concat(
-                    slice(
-                        original,
-                        keep_start(before, range),
-                        keep_end(original, before, range, lines)
-                    )
-                )
+            keep_end(formatted, range.after, lines),
+            "${acc}${prefix}${body}"
         )
     }
