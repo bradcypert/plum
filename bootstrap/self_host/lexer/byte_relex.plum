@@ -561,6 +561,10 @@ let compare_byte_spellings
     else { compare_byte_spellings(bytes, size, ctx, spellings, spelling_size, end, next_expected) }
 }
 
+// Compare a complete source range without slicing or decoding raw bytes.
+pub let source_range_matches (bytes: Bytes) (start: Int) (end: Int) (text: String): Bool =
+    end - start == text.len() && same_spelling(bytes, start, end, text.as_bytes(), 0)
+
 let same_spelling (bytes: Bytes) (at: Int) (end: Int) (other: Bytes) (i: Int): Bool =
     if at >= end { true }
     else if bytes_at_raw(bytes, at) != bytes_at_raw(other, i) { false }
