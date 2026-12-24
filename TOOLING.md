@@ -96,7 +96,11 @@ standard output empty.
 
 A test is a top-level function named `test_*` that takes no arguments and
 returns `Unit`. You can put tests alongside the code they exercise in any
-module of your project. Try this in `main.plum` of a new project.
+module of your project. `plum test` runs only the current package's tests.
+It compiles dependencies so your tests can call their functions. To run
+a dependency's own tests, use `plum test .` in its project directory.
+
+Try this in `main.plum` of a new project.
 
 ```plum
 let double (n: Int): Int = n * 2

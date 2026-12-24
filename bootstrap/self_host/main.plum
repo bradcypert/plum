@@ -676,11 +676,7 @@ let all_std_uses (unit: Unit): Array[parser.ItemNode] = {
         |acc, m| acc.concat("use ").concat(m).concat(";\n")
     )
         .concat("let main (): Unit = ()");
-    let lexed = lexer.tokenize_spanned(src);
-    parser.set_source_context("<stdlib-modules>", src, lexed.starts, lexed.ends);
-    let items = parser.parse_program(lexed.tokens).items;
-    parser.set_source_context("", "", [], []);
-    items
+    parser.parse_source_at("<stdlib-modules>", src).items
 }
 
 // The methods and functions the COMPILER implements, as items.
@@ -742,10 +738,7 @@ let builtin_items (declared: Array[parser.ItemNode]): Array[parser.ItemNode] = {
             ),
             "\n"
         ));
-    let lexed = lexer.tokenize_spanned(src);
-    parser.set_source_context("<builtins>", src, lexed.starts, lexed.ends);
-    let items = parser.parse_program(lexed.tokens).items;
-    parser.set_source_context("", "", [], []);
+    let items = parser.parse_source_at("<builtins>", src).items;
     // The prelude's module, because that is what these are: available
     // with no `use`, in every program.
     parser.with_module(items, "prelude")
@@ -3194,8 +3187,8 @@ let usage (): Unit = {
     println("  PLUM_PROFILE=1         compiler phase timings on stderr.")
 }
 
-// Every top-level `let` whose name's LAST segment starts with `test_`,
-// recorded with its MODULE.
+// Discover tests in the current package. Only dependency items carry
+// an origin. Their declarations stay in the program for local tests to use.
 //
 // The qualification is what lets a test live beside the code it covers.
 // Discovery has always found a `test_` function in a subdirectory, but
@@ -3210,6 +3203,7 @@ let usage (): Unit = {
 // exactly what distinguishes it from another module's `test_x`.
 let discover_tests (items: Array[parser.ItemNode]) (i: Int) (acc: Array[String]): Array[String] =
     if i >= items.len() { acc }
+    else if Option.is_some(items[i].origin) { discover_tests(items, i + 1, acc) }
     else {
         let next = match items[i].kind {
             IKLet(def) => {
@@ -3376,7 +3370,9 @@ let cmd_test (dir: String) (mode: buildmode.Options): Unit = {
     let items = collect_project(dir);
     let names = discover_tests(items, 0, []);
     let src = test_dispatcher_src(names);
-    let dispatcher = parser.parse_program(lexer.tokenize(src)).items;
+    // The dispatcher's qualified calls belong to the project root. They
+    // must never inherit a source file's aliases or dependency namespace.
+    let dispatcher = parser.parse_source_at("<test-dispatcher>", src).items;
     let program = parser.ProgramNode { items: Array.concat(items, dispatcher) };
     // NO separate check here. The compile below type-checks the
     // combined program -- user items PLUS the prelude -- and checking
@@ -4745,15 +4741,9 @@ let parse_source_file (file: SourceFile): Array[parser.ItemNode] = {
     treefs.remember_source(file.path, file.root, file.relative, file.reject_links, file.identity);
     let path = file.path;
     match treefs.read_text(file.root, file.relative, file.reject_links, file.identity) {
-        // The source context is set per FILE, immediately before that
-        // file is parsed, so a parse error can report `path:line:col`
-        // with a caret instead of a bare message. See
-        // `parser.set_source_context`.
         Ok(src) => {
             buildcache.observe_source(path, src);
-            let lexed = lexer.tokenize_spanned_at(src, path);
-            parser.set_source_context(path, src, lexed.starts, lexed.ends);
-            parser.with_source_module(parser.parse_program(lexed.tokens).items, file.origin)
+            parser.with_source_module(parser.parse_source_at(path, src).items, file.origin)
         },
         Err(e) => {
             diagnostic.fail_load("SOURCE_READ_ERROR", path, "failed to read ${path}: ${e}");
