@@ -562,9 +562,6 @@ let blank_line_bytes (bytes: Bytes) (at: Int) (end: Int): Bool =
         (byte == 32 || byte == 9 || byte == 13) && blank_line_bytes(bytes, at + 1, end)
     }
 
-let text_slice (chars: Array[String]) (from: Int) (to: Int): String =
-    Array.concat_all(Array.slice(chars, from, to))
-
 // Plan structural breaks, resolve indentation, then lay out width groups.
 // Each stage runs in source order; formatting does not repeat passes until
 // the output stops changing.

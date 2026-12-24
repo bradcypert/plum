@@ -354,10 +354,11 @@ let width_emit (x: WidthLayout) (text: String): Unit = {
     x.out.set("");
     x.out.set(prior.concat(text));
     if text.contains("\n") {
-        let lines = text.split("\n");
-        let last = lines[lines.len() - 1];
-        x.column.set(String.char_len(last));
-        x.indent.set(trailing_columns(chars_of(last), 0, 0));
+        let bytes = text.as_bytes();
+        let end = bytes.len();
+        let last = after_last_lf_byte(bytes, 0, end);
+        x.column.set(lexer.source_units_in(bytes, last, end));
+        x.indent.set(gap_columns(bytes, last, end, 0));
     } else {
         x.column.set(x.column.get() + String.char_len(text));
     };
