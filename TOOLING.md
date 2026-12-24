@@ -76,6 +76,9 @@ in `data.missingFields` and links to each available declaration.
 in a struct literal or update. The range covers the later path, and
 `related` points to the earlier one. The paths are reported as strings in
 `data.path` and `data.previousPath`.
+`DUPLICATE_FIELD_DECLARATION` underlines the repeated field name in a
+struct declaration and links to its first occurrence when the source is
+navigable. It reports the names as `data.field` and `data.structName`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,

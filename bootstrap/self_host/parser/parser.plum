@@ -1341,7 +1341,7 @@ let parse_struct_decl (tokens: Array[lexer.Token]) (pos: Int) (native: Bool): St
         }
     }
     else {
-        let fields_r = parse_struct_fields_acc(tokens, p2, [], native);
+        let fields_r = parse_struct_fields_acc(tokens, p2, [], name_tok.name, native);
         StructDeclResult {
             value: StructDeclNode {
                 name: name_tok.name,
@@ -1359,20 +1359,69 @@ let parse_struct_fields_acc
     (tokens: Array[lexer.Token])
     (pos: Int)
     (acc: Array[StructFieldNode])
+    (struct_name: String)
     (native: Bool): StructFieldsResult
 = {
     let r = parse_struct_field(tokens, pos);
     // Native records keep their duplicate checks in native layout validation.
-    if !native && Array.any(acc, |field| field.name == r.value.name) {
-        let name_pos = bump_if(tokens, pos, TokPub).next_pos;
-        fail_at(name_pos, "duplicate struct field declaration `${r.value.name}`");
+    if !native {
+        match Array.find(acc, |field| field.name == r.value.name) {
+            Some(first) => fail_duplicate_field_declaration(struct_name, first, r.value),
+            None => (),
+        };
     };
     let new_acc = acc.push(r.value);
     let b = bump_if(tokens, r.next_pos, TokComma);
     if !b.matched || check(tokens, b.next_pos, TokRBrace) {
         StructFieldsResult { value: new_acc, next_pos: b.next_pos }
     }
-    else { parse_struct_fields_acc(tokens, b.next_pos, new_acc, native) }
+    else { parse_struct_fields_acc(tokens, b.next_pos, new_acc, struct_name, native) }
+}
+
+let struct_field_name_location
+    (path: String)
+    (field: StructFieldNode): Option[diagnostic.Location]
+=
+    if path == "" || field.name_offset < 0 { None } else {
+        Some(diagnostic.Location {
+            path: path,
+            start: field.name_offset,
+            end: Some(field.name_offset + String.char_len(field.name))
+        })
+    }
+
+let fail_duplicate_field_declaration
+    (struct_name: String)
+    (first: StructFieldNode)
+    (second: StructFieldNode): Unit
+= {
+    let ctx = CTX.get();
+    let message = "duplicate struct field declaration `${second.name}`";
+    let related = match struct_field_name_location(ctx.path, first) {
+        Some(loc) if diagnostic.navigable_source_path(loc.path) => [
+            diagnostic.RelatedLocation {
+                location: loc,
+                message: "Field `${first.name}` first declared here"
+            }
+        ],
+        _ => [],
+    };
+    diagnostic.fail(
+        diagnostic.Diagnostic {
+            code: "DUPLICATE_FIELD_DECLARATION",
+            message: message,
+            location: struct_field_name_location(ctx.path, second),
+            data: JsonObject([
+                JsonEntry { key: "field", value: JsonString(second.name) },
+                JsonEntry { key: "structName", value: JsonString(struct_name) },
+            ]),
+            fix: None,
+            related: related,
+        },
+        |_unit| if ctx.source == "" || second.name_offset < 0 { message } else {
+            lexer.render_at(ctx.source, ctx.path, second.name_offset, message)
+        }
+    )
 }
 
 struct StructFieldResult { value: StructFieldNode, next_pos: Int }
