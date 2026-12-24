@@ -72,7 +72,8 @@ let byte_offset_to_character (bytes: Bytes) (end: Int) (at: Int) (count: Int): I
     if at >= end { count }
     else { count_source_units(bytes, end, at + 1, count + 1) }
 
-// Both offsets must be source-unit boundaries in the original bytes.
+// Count units as if the byte range were a separate String. The first
+// byte of a nonempty range always starts a unit.
 pub let source_units_in (bytes: Bytes) (start: Int) (end: Int): Int =
     byte_offset_to_character(bytes, end, start, 0)
 

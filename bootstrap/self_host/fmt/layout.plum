@@ -321,17 +321,27 @@ let render_expansion
         let previous_end = if i == 0 { 0 } else { x.lexed.ends[i - 1] };
         let start_byte = lexer.advance_source_units(x.bytes, byte_at, offset - previous_end);
         let end_byte = lexer.advance_source_units(x.bytes, start_byte, x.lexed.ends[i] - offset);
-        let gap = lexer.source_byte_text(x.bytes, byte_at, start_byte);
         let planned = Map.get(x.breaks.get(), offset);
         let col = match planned {
-            None => if gap.contains("\n") { trailing_indent(gap) } else { indent },
+            None => {
+                let last = after_last_lf_byte(x.bytes, byte_at, start_byte);
+                if last > byte_at { gap_columns(x.bytes, last, start_byte, 0) } else { indent }
+            },
             Some(b) => if b.anchor < 0 { b.indent } else {
                 Map.get(anchors, b.anchor).unwrap_or(indent) + b.indent
             },
         };
         let trivia = match planned {
-            None => gap,
-            Some(b) => expanded_gap(gap, col, b.blank, b.closing, x.newline)
+            None => lexer.source_byte_text(x.bytes, byte_at, start_byte),
+            Some(b) => expanded_gap_bytes(
+                x.bytes,
+                byte_at,
+                start_byte,
+                col,
+                b.blank,
+                b.closing,
+                x.newline
+            )
         };
         let tok = lexer.source_byte_text(x.bytes, start_byte, end_byte);
         render_expansion(
@@ -345,37 +355,96 @@ let render_expansion
     }
 
 let trailing_indent (gap: String): Int = {
-    let lines = gap.split("\n");
-    let last = lines[lines.len() - 1];
-    let chars = chars_of(last);
-    trailing_columns(chars, 0, 0)
+    let bytes = gap.as_bytes();
+    gap_columns(bytes, after_last_lf_byte(bytes, 0, bytes.len()), bytes.len(), 0)
 }
 
-let trailing_columns (chars: Array[String]) (i: Int) (col: Int): Int =
-    if i >= chars.len() { col }
+let gap_columns (bytes: Bytes) (at: Int) (end: Int) (col: Int): Int =
+    if at >= end { col }
     else {
-        trailing_columns(chars, i + 1, if chars[i] == "\t" { col + 4 - col % 4 } else { col + 1 })
+        let next = lexer.advance_source_units(bytes, at, 1);
+        let column = if next == at + 1 && bytes_at_raw(bytes, at) == 9 { col + 4 - col % 4 }
+        else { col + 1 };
+        gap_columns(bytes, next, end, column)
     }
+
+let next_lf_byte (bytes: Bytes) (at: Int) (end: Int): Int =
+    if at >= end || bytes_at_raw(bytes, at) == 10 { at }
+    else { next_lf_byte(bytes, at + 1, end) }
+
+let next_comment_bytes (bytes: Bytes) (at: Int) (end: Int): Int =
+    if at + 1 >= end { end }
+    else if bytes_at_raw(bytes, at) == 47 && bytes_at_raw(bytes, at + 1) == 47 { at }
+    else { next_comment_bytes(bytes, at + 1, end) }
 
 // Keep comment text and its side of a boundary. A trailing comment remains
 // after its statement; leading comments remain immediately above their owner.
-let expanded_gap (gap: String) (indent: Int) (blank: Bool) (closing: Bool) (nl: String): String = {
-    let lines = indent_comments(gap.split("\n"), indent + (if closing { 4 } else { 0 }));
-    if !gap.contains("//") {
-        let count = if blank || lines.len() > 2 { 2 } else { 1 };
-        nl.concat(if count == 2 { nl } else { "" }).concat(spaces(indent))
+let expanded_gap (gap: String) (indent: Int) (blank: Bool) (closing: Bool) (nl: String): String =
+    expanded_gap_bytes(gap.as_bytes(), 0, gap.len(), indent, blank, closing, nl)
+
+let expanded_gap_bytes
+    (bytes: Bytes)
+    (start: Int)
+    (end: Int)
+    (indent: Int)
+    (blank: Bool)
+    (closing: Bool)
+    (nl: String): String
+= {
+    let comment = next_comment_bytes(bytes, start, end);
+    let first_lf = next_lf_byte(bytes, start, end);
+    if comment == end {
+        let twice = blank || (first_lf < end && next_lf_byte(bytes, first_lf + 1, end) < end);
+        nl.concat(if twice { nl } else { "" }).concat(spaces(indent))
+    } else if first_lf == end {
+        lexer.source_byte_text(bytes, start, end).concat(nl).concat(spaces(indent))
     } else {
-        let prefix = Array.join(lines.slice(0, lines.len() - 1), "\n");
-        if !gap.contains("\n") { gap.concat(nl).concat(spaces(indent)) }
+        let last_lf = after_last_lf_byte(bytes, first_lf, end) - 1;
+        let first = lexer.source_byte_text(bytes, start, first_lf);
+        let blank_after_first = blank && comment < first_lf;
+        let prefix = if blank_after_first {
+            first.concat(if first.ends_with("\r") { "\n" } else { nl }).concat(nl)
+        } else if blank { nl.concat(first) } else { first };
+        let spaced = if first_lf == last_lf { prefix }
         else {
-            let spaced = if !blank { prefix }
-            else if lines[0].contains("//") {
-                lines[0].concat(if lines[0].ends_with("\r") { "\n" } else { nl }).concat(nl)
-                    .concat(Array.join(lines.slice(1, lines.len() - 1), "\n"))
-            } else { nl.concat(prefix) };
-            spaced.concat(if spaced.ends_with("\r") { "\n" } else { nl }).concat(spaces(indent))
-        }
+            let prior = if blank_after_first { prefix } else { prefix.concat("\n") };
+            render_gap_lines(
+                bytes,
+                first_lf + 1,
+                last_lf,
+                indent + (if closing { 4 } else { 0 }),
+                prior
+            )
+        };
+        spaced.concat(if spaced.ends_with("\r") { "\n" } else { nl }).concat(spaces(indent))
     }
+}
+
+// Only complete lines after the first LF are reindented. The suffix after
+// the final LF is the old indentation of the following token.
+let render_gap_lines (bytes: Bytes) (start: Int) (last_lf: Int) (indent: Int) (acc: String): String = {
+    let end = next_lf_byte(bytes, start, last_lf);
+    let first = indent_end(bytes, start);
+    let comment = first + 1 < end && bytes_at_raw(bytes, first) == 47
+        && bytes_at_raw(bytes, first + 1) == 47;
+    let prefix = acc.concat(if comment { spaces(indent) } else { "" });
+    let out = prefix.concat(
+        lexer.source_byte_text(bytes, if comment { first } else { start }, end)
+    );
+    if end == last_lf { out }
+    else { render_gap_lines(bytes, end + 1, last_lf, indent, out.concat("\n")) }
+}
+
+pub let test_expanded_gap_preserves_raw_comment_and_crlf (): Unit = {
+    let raw = Bytes.from_array([47, 128, 10, 128, 9, 128, 9]);
+    let grouped_slash = lexer.source_byte_text(raw, 0, 2);
+    let gap = " // trail\r\n \t/${grouped_slash} leading\r\n\t \r\n  ";
+    let expected = " // trail\r\n\r\n      /${grouped_slash} leading\r\n\t \r\n  ";
+    assert_eq(expanded_gap(gap, 2, true, true, "\r\n"), expected);
+    assert_eq(expanded_gap(" // trail\r\n\t ", 2, true, false, "\r\n"), " // trail\r\n\r\n\r\n  ");
+    let tail = lexer.source_byte_text(raw, 2, raw.len());
+    assert_eq(trailing_indent("foo${tail}λ"), 5);
+    assert_eq(lexer.source_units_in(raw, 3, raw.len()), 3);
 }
 
 let spread_start (x: Expansion) (i: Int) (close: Int) (acc: Array[Int]): Array[Int] =
@@ -388,25 +457,4 @@ let spread_start (x: Expansion) (i: Int) (close: Int) (acc: Array[Int]): Array[I
             }
             else { spread_start(x, i + 1, close, acc) },
         }
-    }
-
-// The first trivia line may be a trailing comment on the preceding token.
-// Later comment lines belong inside the break and use its structural indent.
-let indent_comments (lines: Array[String]) (indent: Int): Array[String] = {
-    let out: Array[String] = [];
-    for i in 0..lines.len() {
-        let line = lines[i];
-        let chars = chars_of(line);
-        let skip = leading_spaces(chars, 0);
-        let text = text_slice(chars, skip, chars.len());
-        out = out.push(
-            if i > 0 && text.starts_with("//") { spaces(indent).concat(text) } else { line }
-        );
-    };
-    out
-}
-
-let leading_spaces (chars: Array[String]) (i: Int): Int =
-    if i < chars.len() && (chars[i] == " " || chars[i] == "\t") { leading_spaces(chars, i + 1) } else {
-        i
     }

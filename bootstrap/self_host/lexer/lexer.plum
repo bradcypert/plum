@@ -902,8 +902,8 @@ pub let trivia_before_at (chars: Array[String]) (lexed: LexedSource) (i: Int): S
 let slice_chars (chars: Array[String]) (from: Int) (to: Int): String =
     Array.concat_all(Array.slice(chars, from, to))
 
-// Seek forward from a known byte boundary by a count of lexer units.
-// The source offsets in token and item spans remain character offsets.
+// Seek forward by a count of lexer units, starting a new unit at the
+// supplied byte even if it begins with a UTF-8 continuation byte.
 pub let advance_source_units (bytes: Bytes) (at: Int) (count: Int): Int = {
     let size = bytes.len();
     if at < 0 || at > size || count < 0 { -1 } else { advance_units(bytes, size, at, count) }
