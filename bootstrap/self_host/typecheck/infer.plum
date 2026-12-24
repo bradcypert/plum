@@ -1999,6 +1999,17 @@ let infer_closure
     if params.len() != tys.len() {
         fail_tc("closure expects a different number of parameters here")
     };
+    // Validate written type names before binding the inferred parameter types.
+    for param in params {
+        match param {
+            ParamPatternTy(_, Some(ann), _) => {
+                let used_raw_pointer = raw_pointer_used();
+                let _ = resolve_ann_seen(p2.ctx, p2.current, p2.generics, ann);
+                if !used_raw_pointer { reset_raw_pointer_usage(()) };
+            },
+            _ => (),
+        };
+    };
     let inner = bind_params(env, params, tys, 0);
     note_scope(inner, scope.start, scope.end);
     let r = infer_optional_expected_value(p2, state, inner, acc, body, expected, defer_mismatch);

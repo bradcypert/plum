@@ -1,7 +1,13 @@
 use diagnostic;
 use lexer;
+use parser;
 
 enum NameLookup { ValueLookup, CallLookup(Int) }
+
+let unresolved_name_entries (name: String) (kind: String): Array[JsonEntry] = [
+    JsonEntry { key: "name", value: JsonString(name) },
+    JsonEntry { key: "kind", value: JsonString(kind) },
+]
 
 let fail_unresolved_name
     (p2: Program2)
@@ -24,13 +30,29 @@ let fail_unresolved_name
         message,
         name,
         offset,
-        [
-            JsonEntry { key: "name", value: JsonString(name) },
-            JsonEntry { key: "kind", value: JsonString(kind) },
-        ],
+        unresolved_name_entries(name, kind),
         suggestions,
         Some("")
     )
+}
+
+let fail_unresolved_type (name: String) (source: parser.TypeName): Unit = {
+    // Declaration checking can resolve a type before setting the error context.
+    let location = if source.source_path != "" && source.start >= 0 && source.end > source.start {
+        Some(diagnostic.Location {
+            path: source.source_path,
+            start: source.start,
+            end: Some(source.end)
+        })
+    } else { type_error_location(current_err_offset(()), None) };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "UNRESOLVED_NAME",
+        message: "unknown type: ${name}",
+        location: location,
+        data: JsonObject(unresolved_name_entries(name, "type")),
+        fix: None,
+        related: [],
+    })
 }
 
 // The parser gives a shorthand EIdent or PIdent the same offset as its label.

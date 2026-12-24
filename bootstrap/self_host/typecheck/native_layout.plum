@@ -131,8 +131,8 @@ let resolve_raw_pointee
     (ann: parser.Ty): RawPointee
 = {
     let native = match ann {
-        TyPath(parts) => {
-            let written = parser.join_dot(parts);
+        TyPath(name) => {
+            let written = parser.join_dot(name.segments);
             if Option.is_some(named_integer_kind(written)) || Array.contains(generics, written) {
                 None
             } else { best_native_record(ctx, viewer, written) }
@@ -163,8 +163,8 @@ let native_field_pointee
 = {
     let viewer = decl.item.module;
     let pointee = match field.ty {
-        TyPath(parts) => {
-            let written = parser.join_dot(parts);
+        TyPath(name) => {
+            let written = parser.join_dot(name.segments);
             match named_integer_kind(written) {
                 Some(kind) => Some(ScalarPointee(kind)),
                 None => Option.map(
@@ -179,6 +179,8 @@ let native_field_pointee
     match pointee {
         Some(ty) => ty,
         None => {
+            // Report annotation lookup errors before checking the native field ABI.
+            let _ = resolve_ann_seen(ctx, viewer, [], field.ty);
             fail_ctx(
                 "native field ${decl.name}.${field.name} requires a concrete integer or native record"
             );
@@ -350,8 +352,8 @@ let infer_native_layout_query
     };
     require_call_arity(full, if method == "offset_of" { 1 } else { 0 }, args);
     let candidate = match query.targs[0] {
-        TyPath(parts) => {
-            let written = parser.join_dot(parts);
+        TyPath(name) => {
+            let written = parser.join_dot(name.segments);
             if Array.contains(p2.generics, written) || Option.is_some(named_integer_kind(written)) {
                 None
             }

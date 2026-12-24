@@ -3264,7 +3264,7 @@ let takes_no_args (params: Array[parser.ParamNode]): Bool =
 let returns_unit (ty: Option[parser.Ty]): Bool =
     match ty {
         Some(t) => match t {
-            TyPath(parts) => parts.len() == 1 && parts[0] == "Unit",
+            TyPath(name) => name.segments.len() == 1 && name.segments[0] == "Unit",
             TyTuple(elems) => Array.is_empty(elems),
             _ => false,
         },
