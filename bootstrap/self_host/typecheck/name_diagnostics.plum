@@ -36,7 +36,16 @@ let fail_unresolved_name
     )
 }
 
-let fail_unresolved_type (name: String) (source: parser.TypeName): Unit = {
+let fail_unresolved_type
+    (ctx: TyContext)
+    (viewer: String)
+    (in_scope: Array[String])
+    (name: String)
+    (args: Array[ITy])
+    (source: parser.TypeName)
+    (usage: TypeUse)
+    (bare: Bool): Unit
+= {
     // Declaration checking can resolve a type before setting the error context.
     let location = if source.source_path != "" && source.start >= 0 && source.end > source.start {
         Some(diagnostic.Location {
@@ -45,14 +54,119 @@ let fail_unresolved_type (name: String) (source: parser.TypeName): Unit = {
             end: Some(source.end)
         })
     } else { type_error_location(current_err_offset(()), None) };
-    fail_type_diagnostic(diagnostic.Diagnostic {
-        code: "UNRESOLVED_NAME",
-        message: "unknown type: ${name}",
-        location: location,
-        data: JsonObject(unresolved_name_entries(name, "type")),
-        fix: None,
-        related: [],
+    let leaf = source.segments[source.segments.len() - 1];
+    let qualifier = parser.join_dot(Array.slice(source.segments, 0, source.segments.len() - 1));
+    let matches = if source.start < 0 || leaf.len() < 3
+        || !diagnostic.navigable_source_path(source.source_path) { [] }
+    else { type_suggestions(ctx, viewer, in_scope, qualifier, leaf, args, usage, bare) };
+    // The diagnostic covers the path. The edit covers only its final token,
+    // even when there is whitespace or a comment between the segments.
+    let edit = Option.map(location, |loc| diagnostic.Location {
+        start: source.end - String.char_len(leaf),
+        ..loc
+    });
+    fail_suggested_name(
+        "UNRESOLVED_NAME",
+        "unknown type: ${name}",
+        location,
+        unresolved_name_entries(name, "type"),
+        Array.map(matches, |candidate| parser.qualify_type(qualifier, candidate)),
+        identifier_fix(edit, matches, Some(""))
+    )
+}
+
+let type_suggestions
+    (ctx: TyContext)
+    (viewer: String)
+    (in_scope: Array[String])
+    (qualifier: String)
+    (leaf: String)
+    (args: Array[ITy])
+    (usage: TypeUse)
+    (bare: Bool): Array[String]
+= {
+    let owner = if qualifier == "" { "" } else { resolve_module(qualifier) };
+    let mut names = [];
+    if usage != OrdinaryType {
+        // Native records require a path, even when the brackets are empty.
+        if bare {
+            names = Array.map(
+                Array.filter(
+                    ctx.native_records,
+                    |record| owner == "" || record.item.module == owner
+                ),
+                |record| parser.bare_type_name(record.name)
+            );
+        };
+        if bare || (usage == PointerTarget && Array.is_empty(args)) {
+            if qualifier == "" {
+                names = Array.concat(names, integer_type_names(()));
+            };
+        };
+    } else {
+        names = Array.concat(
+            Array.map(
+                Array.filter(ctx.structs, |info| owner == "" || info.module == owner),
+                |info| parser.bare_type_name(info.name)
+            ),
+            Array.map(
+                Array.filter(ctx.enums, |info| owner == "" || info.module == owner),
+                |info| parser.bare_type_name(info.name)
+            )
+        );
+        if qualifier == "" {
+            names = Array.concat(names, in_scope);
+            names = Array.concat(names, integer_type_names(()));
+            names = Array.concat(names, scalar_type_names(()));
+            names = Array.concat(names, container_type_names(())).push("RawPtr");
+        };
+    };
+    identifier_suggestions(leaf, names, |candidate| {
+        let written = parser.qualify_type(qualifier, candidate);
+        type_can_replace(ctx, viewer, in_scope, written, args, usage)
     })
+}
+
+// Check the winning binding, including shadowing, before offering an edit.
+let type_can_replace
+    (ctx: TyContext)
+    (viewer: String)
+    (in_scope: Array[String])
+    (written: String)
+    (args: Array[ITy])
+    (usage: TypeUse): Bool
+= {
+    let arity = args.len();
+    if Option.is_some(integer_named(written)) { arity == 0 }
+    else if Array.contains(scalar_type_names(()), written) { usage == OrdinaryType && arity == 0 }
+    else if Array.contains(container_type_names(()), written) {
+        usage == OrdinaryType && arity == 1
+    }
+    else if written == "RawPtr" {
+        usage == OrdinaryType && arity == 1 && Option.is_some(integer_kind(args[0]))
+    }
+    else if Array.contains(in_scope, written) { usage == OrdinaryType && arity == 0 }
+    else {
+        match select_type_name(ctx, viewer, rewrite_type_path(written), false) {
+            None => false,
+            Some(identity) => if usage != OrdinaryType {
+                match find_native_record(ctx.native_records, identity) {
+                    Some(record) => type_is_visible(viewer, record.item.module, record.item.is_pub),
+                    None => false,
+                }
+            } else {
+                match find_struct(ctx, identity) {
+                    Some(info) => type_is_visible(viewer, info.module, info.is_pub)
+                        && info.generics.len() == arity,
+                    None => match find_enum(ctx, identity) {
+                        Some(info) => type_is_visible(viewer, info.module, info.is_pub)
+                            && info.generics.len() == arity,
+                        None => false,
+                    },
+                }
+            },
+        }
+    }
 }
 
 // The parser gives a shorthand EIdent or PIdent the same offset as its label.
@@ -190,6 +304,46 @@ let fail_suggested_identifier
     (replacement_suffix: Option[String]): Unit
 = {
     let location = identifier_error_location(name, offset);
+    fail_suggested_name(
+        code,
+        message,
+        location,
+        entries,
+        suggestions,
+        identifier_fix(location, suggestions, replacement_suffix)
+    )
+}
+
+let identifier_fix
+    (location: Option[diagnostic.Location])
+    (suggestions: Array[String])
+    (replacement_suffix: Option[String]): Option[diagnostic.Fix]
+=
+    match (location, replacement_suffix) {
+        (Some(loc), Some(suffix)) if suggestions.len() == 1 => {
+            let replacement = suggestions[0].concat(suffix);
+            Option.map(loc.end, |end| diagnostic.Fix {
+                title: "Replace with `${replacement}`",
+                edits: [
+                    diagnostic.SourceEdit {
+                        start: loc.start,
+                        end: end,
+                        text: replacement
+                    }
+                ]
+            })
+        },
+        _ => None,
+    }
+
+let fail_suggested_name
+    (code: String)
+    (message: String)
+    (location: Option[diagnostic.Location])
+    (entries: Array[JsonEntry])
+    (suggestions: Array[String])
+    (fix: Option[diagnostic.Fix]): Unit
+=
     fail_type_diagnostic(diagnostic.Diagnostic {
         code: code,
         message: if Array.is_empty(suggestions) { message } else {
@@ -204,25 +358,9 @@ let fail_suggested_identifier
                 })
             }
         ),
-        fix: match (location, replacement_suffix) {
-            (Some(loc), Some(suffix)) if suggestions.len() == 1 => {
-                let replacement = suggestions[0].concat(suffix);
-                Option.map(loc.end, |end| diagnostic.Fix {
-                    title: "Replace with `${replacement}`",
-                    edits: [
-                        diagnostic.SourceEdit {
-                            start: loc.start,
-                            end: end,
-                            text: replacement
-                        }
-                    ]
-                })
-            },
-            _ => None,
-        },
+        fix: fix,
         related: [],
     })
-}
 
 let name_suggestions
     (p2: Program2)

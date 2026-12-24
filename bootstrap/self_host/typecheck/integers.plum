@@ -224,6 +224,9 @@ pub let integer_name (kind: IntegerKind): String = match kind {
     IntegerU64 => "U64",
 }
 
+let integer_type_names (): Array[String] =
+    ["Int", "I64", "I8", "I16", "I32", "U8", "U16", "U32", "U64"]
+
 let integer_named (name: String): Option[ITy] = match name {
     "Int" => Some(ITInt),
     "I64" => Some(ITInt),
