@@ -42,9 +42,17 @@ use compiler_metadata;
 
 // --- AST ---
 
+// The source span covers the type path up to any generic argument list.
+pub struct TypeName {
+    pub segments: Array[String],
+    pub source_path: String,
+    pub start: Int,
+    pub end: Int
+}
+
 pub enum Ty {
-    TyPath(Array[String]),
-    TyGeneric(Array[String], Array[Ty]),
+    TyPath(TypeName),
+    TyGeneric(TypeName, Array[Ty]),
     TyFunction(Array[Ty], Ty),
     // `(A, B)` — a tuple TYPE. Plum has always had tuple values; it
     // gained a way to write their type in 2026-08, which is what lets a
@@ -1670,11 +1678,17 @@ let parse_type (tokens: Array[lexer.Token]) (pos: Int): TypeResult =
     if check(tokens, pos, TokLParen) { parse_paren_or_function_type(tokens, pos) }
     else {
         let path_r = parse_dotted_path_acc(tokens, pos, []);
+        let name = TypeName {
+            segments: path_r.value,
+            source_path: current_path(()),
+            start: offset_at(pos),
+            end: end_offset_at(path_r.next_pos - 1)
+        };
         let result = if check(tokens, path_r.next_pos, TokLBracket) {
             let args_r = parse_generic_args(tokens, path_r.next_pos);
-            TypeResult { value: TyGeneric(path_r.value, args_r.value), next_pos: args_r.next_pos }
+            TypeResult { value: TyGeneric(name, args_r.value), next_pos: args_r.next_pos }
         } else {
-            TypeResult { value: TyPath(path_r.value), next_pos: path_r.next_pos }
+            TypeResult { value: TyPath(name), next_pos: path_r.next_pos }
         };
         if TYPE_SITES_ON.get() {
             note_type_site_with_annotation(
@@ -1703,7 +1717,15 @@ let parse_paren_or_function_type (tokens: Array[lexer.Token]) (pos: Int): TypeRe
         TypeResult { value: params_r.value[0], next_pos: close_pos }
     } else if Array.is_empty(params_r.value) {
         // `()` as a TYPE is Unit, not an empty tuple.
-        TypeResult { value: TyPath(["Unit"]), next_pos: close_pos }
+        TypeResult {
+            value: TyPath(TypeName {
+                segments: ["Unit"],
+                source_path: "",
+                start: -1,
+                end: -1
+            }),
+            next_pos: close_pos
+        }
     } else {
         TypeResult { value: TyTuple(params_r.value), next_pos: close_pos }
     }
@@ -3193,13 +3215,25 @@ let parse_closure_params_acc
 = {
     let name_tok = expect_ident(tokens, pos);
     let ty_b = bump_if(tokens, name_tok.next_pos, TokColon);
-    let after_ty = if ty_b.matched {
+    let param = if ty_b.matched {
         let t = parse_type(tokens, ty_b.next_pos);
-        t.next_pos
-    } else { ty_b.next_pos };
-    let new_acc = acc.push(ParamIdent(name_tok.name, offset_at(pos)));
-    let comma_b = bump_if(tokens, after_ty, TokComma);
-    if !comma_b.matched { ParamsResult { value: new_acc, next_pos: after_ty } }
+        ParamResult {
+            value: ParamPatternTy(
+                PIdent(name_tok.name, offset_at(pos)),
+                Some(t.value),
+                source_span(pos, name_tok.next_pos)
+            ),
+            next_pos: t.next_pos
+        }
+    } else {
+        ParamResult {
+            value: ParamIdent(name_tok.name, offset_at(pos)),
+            next_pos: ty_b.next_pos
+        }
+    };
+    let new_acc = acc.push(param.value);
+    let comma_b = bump_if(tokens, param.next_pos, TokComma);
+    if !comma_b.matched { ParamsResult { value: new_acc, next_pos: comma_b.next_pos } }
     else { parse_closure_params_acc(tokens, comma_b.next_pos, new_acc) }
 }
 
@@ -3403,9 +3437,9 @@ let op_symbol (op: BOp): String = match op {
 }
 
 pub let render_type (ty: Ty): String = match ty {
-    TyPath(segments) => join_dot(segments),
+    TyPath(name) => join_dot(name.segments),
     TyGeneric(base, args) => sexpr(
-        Array.concat(["gt", join_dot(base)], Array.map(args, |t| render_type(t)))
+        Array.concat(["gt", join_dot(base.segments)], Array.map(args, |t| render_type(t)))
     ),
     TyFunction(params, ret) => "(fn (${join_space(Array.map(params, |t| render_type(t)))}) -> ${render_type(ret)})",
     TyTuple(elems) => "(tup ${join_space(Array.map(elems, |t| render_type(t)))})",
@@ -3426,8 +3460,8 @@ pub let render_type (ty: Ty): String = match ty {
 //
 // The reason given for the pattern fix was never about patterns.
 pub let render_type_source (ty: Ty): String = match ty {
-    TyPath(segments) => join_dot(segments),
-    TyGeneric(base, args) => join_dot(base).concat("[")
+    TyPath(name) => join_dot(name.segments),
+    TyGeneric(base, args) => join_dot(base.segments).concat("[")
         .concat(join_list(Array.map(args, |t| render_type_source(t)))).concat("]"),
     TyFunction(params, ret) => "(${join_list(Array.map(params, |t| render_type_source(t)))}) -> ${render_type_source(ret)}",
     // A tuple of one is not a tuple; `(Int)` is how a parenthesised
@@ -3481,7 +3515,7 @@ let render_expr (e: PExpr): String = match e {
     ),
     EFor(pattern, iter, body) => "(for ${render_pattern(pattern)} ${render_expr(iter)} ${render_block(body)})",
     EClosure(params, body, _) => sexpr(
-        ["closure", paren(join_space(Array.map(params, |p| render_param(p)))), render_expr(body)]
+        ["closure", paren(join_space(Array.map(params, render_closure_param))), render_expr(body)]
     ),
     EUnsafe(block) => "(unsafe ${render_block(block)})",
     ESpawn(block) => "(spawn ${render_block(block)})",
@@ -3579,6 +3613,11 @@ let render_param (p: ParamNode): String = match p {
     ParamIdent(name, _) => name,
     ParamPatternTy(pattern, Some(ty), _) => "(${render_pattern(pattern)}:${render_type(ty)})",
     ParamPatternTy(pattern, None, _) => "(${render_pattern(pattern)})",
+}
+
+let render_closure_param (p: ParamNode): String = match p {
+    ParamPatternTy(PIdent(name, _), _, _) => name,
+    _ => render_param(p),
 }
 
 let render_struct_item (kind: String) (pub_marker: String) (decl: StructDeclNode): String = {

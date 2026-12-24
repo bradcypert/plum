@@ -905,7 +905,7 @@ pub let resolve_ann_seen
         //
         // A single-segment name is unaffected: joined, it is itself.
         TyGeneric(base, args) => {
-            let name = parser.join_dot(base);
+            let name = parser.join_dot(base.segments);
             if name == "RawPtr" {
                 check_type_arity(name, 1, args.len());
                 raw_pointer_type(resolve_raw_pointee(ctx, viewer, in_scope, args[0]))
@@ -915,11 +915,19 @@ pub let resolve_ann_seen
                     viewer,
                     in_scope,
                     name,
-                    Array.map(args, |a| resolve_ann_seen(ctx, viewer, in_scope, a))
+                    Array.map(args, |a| resolve_ann_seen(ctx, viewer, in_scope, a)),
+                    base
                 )
             }
         },
-        TyPath(segments) => resolve_named(ctx, viewer, in_scope, parser.join_dot(segments), []),
+        TyPath(path) => resolve_named(
+            ctx,
+            viewer,
+            in_scope,
+            parser.join_dot(path.segments),
+            [],
+            path
+        ),
         TyTuple(elems) => ITTuple(Array.map(elems, |e| resolve_ann_seen(ctx, viewer, in_scope, e))),
     }
 
@@ -939,7 +947,8 @@ let resolve_named
     (viewer: String)
     (in_scope: Array[String])
     (name: String)
-    (args: Array[ITy]): ITy
+    (args: Array[ITy])
+    (source: parser.TypeName): ITy
 =
     if canonical_primitive_name(name) == "Int" {
         check_type_arity(name, 0, args.len());
@@ -1038,7 +1047,7 @@ let resolve_named
                             "native record ${name} is only admitted as a RawPtr pointee or inline native field"
                         );
                     };
-                    fail_ctx("unknown type: ".concat(name));
+                    fail_unresolved_type(name, source);
                     ITUnit
                 },
             },

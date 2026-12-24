@@ -25,7 +25,7 @@ pub let cg_has_fixed_externs (program: parser.ProgramNode): Bool =
     )
 
 let cg_fixed_annotation (ty: parser.Ty): Bool = match ty {
-    TyPath(parts) => Option.is_some(cg_c_integer_named(parser.join_dot(parts))),
+    TyPath(name) => Option.is_some(cg_c_integer_named(parser.join_dot(name.segments))),
     _ => false,
 }
 

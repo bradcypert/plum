@@ -458,6 +458,12 @@ def main():
             for command in ['check', 'emit-llvm']:
                 failed = run(COMPILER, command, neg, ok=False)
                 assert message in failed.stdout + failed.stderr, (text, message, failed)
+
+        # Looking up a closure annotation leaves its inferred parameter an Int.
+        neg.write_text('let apply (f: (Int) -> Int): Int = f(41)\n'
+                       'let main (): Unit = println(apply(|x: RawPtr[U8]| x + 1).to_string())\n')
+        run(COMPILER, 'emit-llvm', neg, '--target', 'aarch64-unknown-linux-gnu')
+
         neg.write_text('struct Box { field: RawPtr[U8] }\nlet main (): Unit = ()\n')
         run(COMPILER, 'check', neg)
         for target in ['aarch64-unknown-linux-gnu', 'x86_64-w64-windows-gnu', 'x86_64-unknown-linux-gnux32']:

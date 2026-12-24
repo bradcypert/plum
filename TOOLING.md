@@ -43,8 +43,10 @@ position includes a method receiver when it supplies the first parameter.
 count when the method is checked against a signature that includes it.
 `UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
-`function` for a bare call. When Plum finds close names in scope, it includes
-up to three in `data.suggestions`.
+`function` for a bare call. A type lookup uses `type` and underlines the
+written type path, including its qualifier. Each nested type argument has
+its own range. When Plum finds close value or function names in scope, it
+includes up to three in `data.suggestions`.
 `UNKNOWN_FIELD` identifies an unknown name in a struct field read,
 literal, update, or pattern. It includes the spelling in `data.field`
 and the struct type known at the error in `data.receiverType`.

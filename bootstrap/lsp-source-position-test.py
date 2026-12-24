@@ -192,6 +192,7 @@ def check(compiler):
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
     check_identifier_diagnostics(compiler)
+    check_unresolved_type_annotations(compiler)
     check_field_update_conflicts(compiler)
     check_field_type_diagnostics(compiler)
     check_invalid_field_update_paths(compiler)
@@ -1068,6 +1069,75 @@ def check_identifier_diagnostics(compiler):
             fixed = shadowed[:start] + replacement + shadowed[start + len(name):]
             (sibling / "sibling.plum").write_bytes(fixed.encode())
             assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+
+
+def check_unresolved_type_annotations(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-unresolved-type-annotations-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        model = project / "model"
+        model.mkdir(parents=True)
+        scratch.mkdir()
+        path = project / "main.plum"
+        (model / "model.plum").write_text("pub struct Box[T] { pub value: T }\n")
+        clean = "use model as m;\nlet demo[T] (value: m.Box[T]): Unit = ()\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            ('// Test UTF-16 columns in a CRLF source.\r\nlet caption (): String = "é😀" '
+             "let demo (value: Array[Result[Strnig, Int]]): Unit = ()\r\n", "Strnig", "Strnig"),
+            ("use model as m;\nlet demo (value: Array[m . Missing]): Unit = ()\n",
+             "m . Missing", "m.Missing"),
+            ("use model as m;\nstruct Envelope { box: m.Bxo[Int] }\n", "m.Bxo", "m.Bxo"),
+            ("let demo (): Unit = { let number: Missing = 42; () }\n", "Missing", "Missing"),
+            ("let demo () = |x: Missing| x + 1\n", "Missing", "Missing"),
+            ("let demo () = Array.map([1], |x: Missing| x + 1)\n", "Missing", "Missing"),
+            ('extern "C" struct Layout { member: Missing }\n', "Missing", "Missing"),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize")
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for source, spelling, name in cases:
+                start = source.index(spelling)
+                end = start + len(spelling)
+                message = f"unknown type: {name}"
+                data = {"name": name, "kind": "type"}
+
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                assert report["code"] == "UNRESOLVED_NAME", report
+                assert (report["message"], report["data"]) == (message, data), report
+                location = report["location"]
+                file_bytes = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                assert file_bytes.endswith(b"/project/main.plum"), location
+                assert (location["start"], location["end"]) == (start, end), location
+
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                notice = client.notifications[-1]["params"]
+                assert notice["uri"] == uri(path), notice
+                [editor] = notice["diagnostics"]
+                assert editor["code"] == report["code"], editor
+                assert (editor["message"], editor["data"]) == (message, data), editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end),
+                }, editor
+                assert path.read_bytes() == clean.encode()
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
 
 
 def check_field_update_conflicts(compiler):
