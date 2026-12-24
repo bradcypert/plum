@@ -197,6 +197,7 @@ def check(compiler):
     check_invalid_field_update_paths(compiler)
     check_private_field_diagnostics(compiler)
     check_missing_struct_fields(compiler)
+    check_duplicate_field_declarations(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -757,12 +758,6 @@ def check_missing_struct_fields(compiler):
             client.request("textDocument/formatting")
             [invalid_update] = client.notifications[-1]["params"]["diagnostics"]
             assert invalid_update["message"] == "a dotted struct update requires a `..` spread", invalid_update
-
-            source = "struct Profile { age: Int, age: Int }\nlet demo (): Profile = Profile { age: 42 }\n"
-            client.notify("didChange", path, source)
-            client.request("textDocument/formatting")
-            [duplicate_field] = client.notifications[-1]["params"]["diagnostics"]
-            assert duplicate_field["message"] == "duplicate struct field declaration `age`", duplicate_field
 
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
@@ -1368,6 +1363,79 @@ def check_type_diagnostics(compiler):
             empty = {"schema": 1, "diagnostics": []}
             assert cli_json_report(compiler, 0, native_path(path), "--diagnostics=json") == empty
             assert cli_json_report(compiler, 0, "--diagnostics=json", cwd=project) == empty
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_duplicate_field_declarations(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-duplicate-field-declarations-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        clean = "struct Profile { age: Int }\nstruct Account { age: String }\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            ("struct Profile { age: Int, age: Int }\n", "age", "Profile"),
+            # Keep the emoji on the fields' line to exercise both UTF-16 columns.
+            ('// Unicode with CRLF\r\nlet caption (): String = "é😀" '
+             "pub struct Box[T] { pub value: T, pub value: Int }\r\n", "value", "Box"),
+        )
+        code = "DUPLICATE_FIELD_DECLARATION"
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(path), "--diagnostics=json")["diagnostics"] == []
+            for source, field, struct_name in cases:
+                first = source.index(f"{field}:")
+                second = source.rindex(f"{field}:")
+                message = f"duplicate struct field declaration `{field}`"
+                note_message = f"Field `{field}` first declared here"
+                data = {"field": field, "structName": struct_name}
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                report = client.notifications[-1]["params"]
+                assert report["uri"] == uri(path), report
+                [editor] = report["diagnostics"]
+                assert editor["code"] == code, editor
+                assert (editor["message"], editor["data"]) == (message, data), editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, second),
+                    "end": diagnostic_position(source, second + len(field)),
+                }, editor
+                assert editor["relatedInformation"] == [{
+                    "message": note_message,
+                    "location": {"uri": uri(path), "range": {
+                        "start": diagnostic_position(source, first),
+                        "end": diagnostic_position(source, first + len(field)),
+                    }},
+                }], editor
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(path), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                assert (report["code"], report["message"], report["data"]) == (code, message, data), report
+                [note] = report["related"]
+                assert note["message"] == note_message, note
+                for location, start in ((report["location"], second), (note["location"], first)):
+                    file_bytes = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
+                    assert file_bytes.endswith(b"/project/main.plum"), location
+                    assert (location["start"], location["end"]) == (start, start + len(field)), location
+
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == []
