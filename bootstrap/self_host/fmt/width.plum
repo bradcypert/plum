@@ -381,25 +381,37 @@ let width_gap
     (shift: Int)
     (inline: Bool): Unit
 = {
-    let header = Map.get(x.headers, i);
-    let col = match header {
-        Some(c) => c,
-        None => forced
-    };
-    let formatted = if col >= 0 { expanded_gap(gap, col, false, closing, x.newline) }
-    else if inline && !gap.contains("//") {
-        // The measured flattening of an uncommented line break is either
-        // empty or a single space. A single-line gap uses its original text.
-        if !gap.contains("\n") { gap }
-        else {
-            let token_width = width_token_columns(x.source, x.lexed, i);
-            if x.flat.columns[i + 1] - x.flat.columns[i] == token_width { "" } else { " " }
-        }
+    let kept = kept_at(x.kept, i, 0, x.kept.len());
+    match kept {
+        Some(range) if i < range.after || i == x.lexed.tokens.len() - 1 => width_emit(x, gap),
+        _ => {
+            let col = Map.get(x.headers, i).unwrap_or(forced);
+            let formatted = if col >= 0 { expanded_gap(gap, col, false, closing, x.newline) }
+            else if inline && !gap.contains("//") {
+                // An uncommented line break flattens to one space or none.
+                if !gap.contains("\n") { gap }
+                else {
+                    let token_width = width_token_columns(x.source, x.lexed, i);
+                    if x.flat.columns[i + 1] - x.flat.columns[i] == token_width { "" }
+                    else { " " }
+                }
+            }
+            else if shift != 0 && gap.contains("\n") {
+                expanded_gap(
+                    gap,
+                    Int.max(0, trailing_indent(gap) + shift),
+                    false,
+                    closing,
+                    x.newline
+                )
+            } else { gap };
+            let text = match kept {
+                Some(_) => kept_gap_end(gap, formatted),
+                None => formatted,
+            };
+            width_emit(x, text);
+        },
     }
-    else if shift != 0 && gap.contains("\n") {
-        expanded_gap(gap, Int.max(0, trailing_indent(gap) + shift), false, closing, x.newline)
-    } else { gap };
-    width_emit(x, kept_gap(x.kept, i, x.lexed.tokens.len() - 1, gap, formatted));
 }
 
 // A closure's parameter commas are not argument separators. A pipe following

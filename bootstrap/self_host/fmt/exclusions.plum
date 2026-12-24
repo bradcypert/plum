@@ -229,24 +229,37 @@ let kept_token (kept: Array[KeptRange]) (token: Int): Bool =
         None => false
     }
 
-let kept_gap
-    (kept: Array[KeptRange])
-    (token: Int)
-    (eof: Int)
-    (original: String)
-    (formatted: String): String
-=
-    match kept_at(kept, token, 0, kept.len()) {
-        None => formatted,
-        Some(range) => if token < range.after || token == eof { original }
-        else if !original.contains("\n") { formatted }
-        else {
-            let lines = original.split("\n");
-            let tail = formatted.split("\n");
-            Array.join(lines.slice(0, lines.len() - 1), "\n").concat("\n")
-                .concat(tail[tail.len() - 1])
-        }
+// At a protected range's exit, retain the original through its final LF
+// and take the following indentation from the formatted gap.
+let kept_gap_end (original: String) (formatted: String): String = {
+    let original_bytes = original.as_bytes();
+    let end = after_last_lf_byte(original_bytes, 0, original_bytes.len());
+    if end == 0 { formatted }
+    else {
+        let formatted_bytes = formatted.as_bytes();
+        let start = after_last_lf_byte(formatted_bytes, 0, formatted_bytes.len());
+        let prefix = if end == original_bytes.len() { original } else {
+            lexer.source_byte_text(original_bytes, 0, end)
+        };
+        let suffix = if start == 0 { formatted } else {
+            lexer.source_byte_text(formatted_bytes, start, formatted_bytes.len())
+        };
+        prefix.concat(suffix)
     }
+}
+
+pub let test_kept_gap_end_preserves_raw_lf_and_formatted_tail (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
+    let orphan = lexer.source_byte_text(raw, 1, raw.len());
+    assert_eq(kept_gap_end("  ", "\r\n    "), "\r\n    ");
+    assert_eq(kept_gap_end(" // keep\r\n\t", "    "), " // keep\r\n    ");
+    assert_eq(kept_gap_end(" // keep\n", "\r\n"), " // keep\n");
+    assert_eq(
+        kept_gap_end(" // keep${grouped_lf} ", " \r${grouped_lf}\t"),
+        " // keep\n${orphan}\t"
+    );
+}
 
 struct KeptSource {
     bytes: Bytes,
