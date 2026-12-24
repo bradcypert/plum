@@ -29,6 +29,7 @@ struct StructFieldTemplate {
 // Names carry the module-qualified identity; visibility belongs to the declaration.
 struct StructInfo {
     name: String,
+    name_offset: Int,
     generics: Array[String],
     fields: Array[StructFieldTemplate],
     module: String,
@@ -44,6 +45,8 @@ struct VariantInfo {
 
 struct EnumInfo {
     name: String,
+    path: String,
+    name_offset: Int,
     generics: Array[String],
     variants: Array[VariantInfo],
     module: String,
@@ -79,7 +82,15 @@ let handle_info (decl: parser.HandleDeclNode) (module_name: String) (is_pub: Boo
         on_drop: decl.on_drop
     }
 
+struct GenericScope {
+    path: String,
+    start: Int,
+    end: Int,
+    params: Array[parser.GenericParamNode]
+}
+
 pub struct TyContext {
+    generic_scopes: Array[GenericScope],
     pub structs: Array[StructInfo],
     pub enums: Array[EnumInfo],
     handles: Array[HandleInfo],
@@ -389,17 +400,18 @@ pub let module_label (m: String): String =
 // itself, so the split is unavoidable here.
 pub let build_context (program: parser.ProgramNode): TyContext = {
     let saved = ERR.get();
-    let names_only = collect_names_acc(program.items, 0, builtin_context(()));
+    let initial = builtin_context(generic_scopes(program.items));
+    let names_only = collect_names_acc(program.items, 0, initial);
     // Fields and variant payloads need the same bindings as signatures and bodies.
     PACKAGES.set(package_scope(program.items));
     set_uses(collect_uses(program.items, 0, []));
-    let out = if Array.is_empty(names_only.native_records) { builtin_context(()) }
+    let out = if Array.is_empty(names_only.native_records) { initial }
     else {
         let layouts = build_native_layouts(names_only);
         TyContext {
             native_layouts: layouts,
             native_records: names_only.native_records,
-            ..builtin_context(())
+            ..initial
         }
     };
     let ctx = resolve_decls_acc(program.items, 0, names_only, out);
@@ -423,7 +435,8 @@ pub let build_context (program: parser.ProgramNode): TyContext = {
 // Kept as an empty function rather than deleted outright: the next
 // genuinely-undeclarable type goes here, and this comment is where the
 // reason for one would be written down.
-let builtin_context (unit: Unit): TyContext = TyContext {
+let builtin_context (scopes: Array[GenericScope]): TyContext = TyContext {
+    generic_scopes: scopes,
     structs: [],
     enums: [],
     handles: [],
@@ -432,6 +445,28 @@ let builtin_context (unit: Unit): TyContext = TyContext {
 }
 
 let reserved_native_namespace (name: String): Bool = name == "RawPtr" || name == "NativeLayout"
+
+let item_generic_params (item: parser.ItemNode): Array[parser.GenericParamNode] = match item.kind {
+    IKLet(def) => def.generics,
+    IKStruct(decl) => decl.generics,
+    IKEnum(decl) => decl.generics,
+    _ => [],
+}
+
+// Keep the enclosing declaration's range so identically named type
+// parameters in different functions link to the right binding.
+let generic_scopes (items: Array[parser.ItemNode]): Array[GenericScope] =
+    Array.fold(items, [], |scopes, item| {
+        let params = item_generic_params(item);
+        if Array.is_empty(params) { scopes } else {
+            scopes.push(GenericScope {
+                path: item.path,
+                start: item.start,
+                end: item.end,
+                params: params
+            })
+        }
+    })
 
 let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext): TyContext =
     if i >= items.len() { ctx }
@@ -453,6 +488,7 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
             IKStruct(decl) => collect_names_acc(items, i + 1, TyContext {
                 structs: ctx.structs.push(StructInfo {
                     name: parser.qualify_type(items[i].module, decl.name),
+                    name_offset: decl.name_offset,
                     generics: Array.map(decl.generics, |g| g.name),
                     fields: [],
                     module: items[i].module,
@@ -472,6 +508,7 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
             IKHandle(decl) => collect_names_acc(items, i + 1, TyContext {
                 structs: ctx.structs.push(StructInfo {
                     name: parser.qualify_type(items[i].module, decl.name),
+                    name_offset: decl.name_offset,
                     generics: [],
                     fields: [],
                     module: items[i].module,
@@ -484,6 +521,8 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
             IKEnum(decl) => collect_names_acc(items, i + 1, TyContext {
                 enums: ctx.enums.push(EnumInfo {
                     name: parser.qualify_type(items[i].module, decl.name),
+                    path: items[i].path,
+                    name_offset: decl.name_offset,
                     generics: Array.map(decl.generics, |g| g.name),
                     variants: [],
                     module: items[i].module,
@@ -517,7 +556,7 @@ let resolve_decls_acc
                 items,
                 i + 1,
                 names,
-                add_enum(names, out, decl, items[i].module, items[i].is_pub)
+                add_enum(names, out, decl, items[i])
             ),
             IKHandle(decl) => resolve_decls_acc(
                 items,
@@ -555,6 +594,7 @@ let add_struct
     TyContext {
         structs: out.structs.push(StructInfo {
             name: parser.qualify_type(item.module, decl.name),
+            name_offset: decl.name_offset,
             generics: generic_names,
             fields: fields,
             module: item.module,
@@ -569,9 +609,9 @@ let add_enum
     (names: TyContext)
     (out: TyContext)
     (decl: parser.EnumDeclNode)
-    (module_name: String)
-    (is_pub: Bool): TyContext
+    (item: parser.ItemNode): TyContext
 = {
+    let module_name = item.module;
     let generic_names = Array.map(decl.generics, |g| g.name);
     let variants = Array.map(decl.variants, |v| VariantInfo {
         tag: v.name,
@@ -581,10 +621,12 @@ let add_enum
     TyContext {
         enums: out.enums.push(EnumInfo {
             name: parser.qualify_type(module_name, decl.name),
+            path: item.path,
+            name_offset: decl.name_offset,
             generics: generic_names,
             variants: variants,
             module: module_name,
-            is_pub: is_pub
+            is_pub: item.is_pub
         }),
         ..out
     }
@@ -600,6 +642,7 @@ let add_handle
     TyContext {
         structs: out.structs.push(StructInfo {
             name: parser.qualify_type(item.module, decl.name),
+            name_offset: decl.name_offset,
             generics: [],
             fields: [],
             module: item.module,
@@ -932,7 +975,7 @@ let resolve_annotation
         TyGeneric(base, args) => {
             let name = parser.join_dot(base.segments);
             if name == "RawPtr" {
-                check_type_arity(name, 1, args.len());
+                check_type_arity(ctx, base, name, 1, args.len(), BuiltinType);
                 raw_pointer_type(resolve_raw_pointee(ctx, viewer, in_scope, args[0]))
             } else {
                 resolve_named(
@@ -960,10 +1003,6 @@ let resolve_annotation
         TyTuple(elems) => ITTuple(Array.map(elems, |e| resolve_ann_seen(ctx, viewer, in_scope, e))),
     }
 
-let check_type_arity (name: String) (expected: Int) (supplied: Int): Unit =
-    if expected == supplied { () }
-    else { fail_ctx("type ${name} expects ${expected} type argument(s), got ${supplied}") }
-
 // I64 shares Int's representation and associated-function namespace. Keep
 // normalization at lookup boundaries so values named I64 still shadow it.
 pub let canonical_primitive_name (name: String): String = if name == "I64" { "Int" } else { name }
@@ -982,65 +1021,65 @@ let resolve_named
     (bare: Bool): ITy
 =
     if canonical_primitive_name(name) == "Int" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITInt
     }
     else if Option.is_some(integer_named(name)) {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         match integer_named(name) {
             Some(t) => t,
             None => ITUnit
         }
     }
     else if name == "Float" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITFloat
     }
     else if name == "Bool" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITBool
     }
     else if name == "String" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITStr
     }
     else if name == "CStr" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITCStr
     }
     else if name == "RawCStr" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITRawCStr
     }
     else if name == "RawPtr" {
-        check_type_arity(name, 1, args.len());
+        check_type_arity(ctx, source, name, 1, args.len(), BuiltinType);
         ITUnit
     }
     else if name == "Bytes" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITBytes
     }
     else if name == "Unit" {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), BuiltinType);
         ITUnit
     }
     else if name == "Array" {
-        check_type_arity(name, 1, args.len());
+        check_type_arity(ctx, source, name, 1, args.len(), BuiltinType);
         ITStruct("Array", args)
     }
     // Handles, not declarations: `Task`/`Sender`/`Receiver` have no
     // fields to look up, and the type argument is what `.join()`/
     // `.recv()` read the element type from.
     else if name == "Task" {
-        check_type_arity(name, 1, args.len());
+        check_type_arity(ctx, source, name, 1, args.len(), BuiltinType);
         ITStruct("Task", args)
     }
     else if name == "Sender" {
-        check_type_arity(name, 1, args.len());
+        check_type_arity(ctx, source, name, 1, args.len(), BuiltinType);
         ITStruct("Sender", args)
     }
     else if name == "Receiver" {
-        check_type_arity(name, 1, args.len());
+        check_type_arity(ctx, source, name, 1, args.len(), BuiltinType);
         ITStruct("Receiver", args)
     }
     // `Ref[T]` is a TYPE you can write, not only one inference can
@@ -1049,11 +1088,11 @@ let resolve_named
     // ref(1)` failed with "unknown type: Ref" while the identical line
     // without the annotation compiled.
     else if name == "Ref" {
-        check_type_arity(name, 1, args.len());
+        check_type_arity(ctx, source, name, 1, args.len(), BuiltinType);
         ITRef(args[0])
     }
     else if Array.contains(in_scope, name) {
-        check_type_arity(name, 0, args.len());
+        check_type_arity(ctx, source, name, 0, args.len(), TypeParameter);
         ITParam(name)
     }
     // Resolved through the VIEWER's own module first, so a name means
@@ -1063,13 +1102,27 @@ let resolve_named
         match best_struct(ctx, viewer, resolved) {
             Some(info) => {
                 check_type_visible(viewer, info.module, info.is_pub, "struct", name);
-                check_type_arity(name, info.generics.len(), args.len());
+                check_type_arity(
+                    ctx,
+                    source,
+                    name,
+                    info.generics.len(),
+                    args.len(),
+                    NamedType(info.path, info.name_offset)
+                );
                 ITStruct(info.name, args)
             },
             None => match best_enum(ctx, viewer, resolved) {
                 Some(info) => {
                     check_type_visible(viewer, info.module, info.is_pub, "enum", name);
-                    check_type_arity(name, info.generics.len(), args.len());
+                    check_type_arity(
+                        ctx,
+                        source,
+                        name,
+                        info.generics.len(),
+                        args.len(),
+                        NamedType(info.path, info.name_offset)
+                    );
                     ITEnum(info.name, args)
                 },
                 None => {

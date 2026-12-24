@@ -1,1 +1,2 @@
-self-hosted type checker: type Array expects 1 type argument(s), got 0
+error: type Array expects 1 type argument(s), got 0
+main.plum:1:21

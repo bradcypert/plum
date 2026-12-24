@@ -1,1 +1,2 @@
-self-hosted type checker: type Choice expects 1 type argument(s), got 2
+error: type Choice expects 1 type argument(s), got 2
+main.plum:3:20

@@ -191,6 +191,7 @@ def check(compiler):
     check_type_diagnostics(compiler)
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
+    check_type_arity_diagnostics(compiler)
     check_identifier_diagnostics(compiler)
     check_unresolved_type_annotations(compiler)
     check_field_update_conflicts(compiler)
@@ -1302,6 +1303,97 @@ def check_field_update_conflicts(compiler):
                 assert terminal.returncode == 1 and message in terminal.stdout + terminal.stderr, terminal
                 assert f"main.plum:{line}:{column}" in terminal.stdout + terminal.stderr, terminal
                 path.write_bytes(clean.encode())
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_type_arity_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-type-arity-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        model = project / "model"
+        model.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", model / "model.plum"
+        definitions = ('let label (): String = "é😀" pub struct Box[T] { pub value: T }\r\n'
+                       "pub enum Choice[A, B] { First(A), Second(B) }\r\n")
+        declaration.write_bytes(definitions.encode())
+        clean = "use model as m;\nlet demo (value: m.Box[Int]): Unit = ()\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            ("let demo (x: Array): Unit = ()\n", "Array", 1, 0, None),
+            ("let demo (x: Array[]): Unit = ()\n", "Array", 1, 0, None),
+            ("let demo (x: Array[Int, String]): Unit = ()\n", "Array", 1, 2, None),
+            ('let label (): String = "é😀" let demo (x: Array[Result[Int]]): Unit = ()\r\n',
+             "Result", 2, 1, None),
+            ("let demo (x: RawPtr[]): Unit = ()\n", "RawPtr", 1, 0, None),
+            ("let demo (x: I64[Int]): Unit = ()\n", "I64", 0, 1, None),
+            ("use model as m;\r\nlet demo (x: m . Box): Unit = ()\r\n", "m . Box", 1, 0, "Box"),
+            ("use model as m;\nlet demo (x: Array[m.Choice[Int]]): Unit = ()\n",
+             "m.Choice", 2, 1, "Choice"),
+            ("use model as m;\nstruct Wrapper { value: m.Box[Int, String] }\n",
+             "m.Box", 1, 2, "Box"),
+            ("struct Wrapper { value: Later[] }\nstruct Later[T] { value: T }\n", "Later", 1, 0, "struct Later"),
+            ("enum Same { Case }\nstruct Same[T] { item: T }\nlet demo (x: Same): Unit = ()\n",
+             "Same", 1, 0, "struct Same"),
+            ("let demo[T] (x: T[Int]): Unit = ()\n", "T", 0, 1, "T"),
+            ('extern "C" { fn release(raw: Int); }\nhandle Resource { on_drop: release }\n'
+             'let demo (x: Resource[Int]): Unit = ()\n', "Resource", 0, 1, "Resource"),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            for source, spelling, expected, actual, declared in cases:
+                start = source.index(spelling) if spelling == "Later" else source.rindex(spelling)
+                end = start + len(spelling)
+                name = spelling.replace(" ", "")
+                data = {"name": name, "expected": expected, "actual": actual}
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                notice = client.notifications[-1]["params"]
+                assert notice["uri"] == uri(path), notice
+                [editor] = notice["diagnostics"]
+                assert editor["code"] == "TYPE_ARITY_MISMATCH" and editor["data"] == data, editor
+                assert editor["range"] == {"start": diagnostic_position(source, start),
+                                           "end": diagnostic_position(source, end)}, editor
+                assert path.read_bytes() == clean.encode()
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for key in ("code", "message", "data"):
+                    assert report[key] == editor[key], report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), report
+                if declared is None:
+                    assert "related" not in report and "relatedInformation" not in editor
+                else:
+                    target, text = (declaration, definitions) if "." in name else (path, source)
+                    last = text.index(declared) + len(declared)
+                    first = last - len(name.rsplit(".", 1)[-1])
+                    [note] = report["related"]
+                    loc = note["location"]
+                    file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
+                    assert file_bytes.endswith(b"/" + target.relative_to(root).as_posix().encode()), note
+                    assert (loc["start"], loc["end"]) == (first, last), note
+                    assert editor["relatedInformation"] == [{
+                        "message": note["message"],
+                        "location": {"uri": uri(target), "range": {
+                            "start": diagnostic_position(text, first),
+                            "end": diagnostic_position(text, last),
+                        }},
+                    }], editor
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == []

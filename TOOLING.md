@@ -41,6 +41,10 @@ position includes a method receiver when it supplies the first parameter.
 `CALL_ARITY_MISMATCH` includes the expected and actual argument counts in
 `data.expected` and `data.actual`. An implicit receiver contributes to the
 count when the method is checked against a signature that includes it.
+`TYPE_ARITY_MISMATCH` underlines the type path before its argument list.
+It includes the written name in `data.name` and the required and supplied
+type argument counts in `data.expected` and `data.actual`. It links to the
+declaration when source is available.
 `UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
 `function` for a bare call. A type lookup uses `type` and underlines the

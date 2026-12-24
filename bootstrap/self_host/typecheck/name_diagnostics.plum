@@ -36,6 +36,89 @@ let fail_unresolved_name
     )
 }
 
+// Signature and declaration checks can run before the current error position is set.
+let type_name_location (source: parser.TypeName): Option[diagnostic.Location] =
+    if source.source_path != "" && source.start >= 0 && source.end > source.start {
+        Some(diagnostic.Location {
+            path: source.source_path,
+            start: source.start,
+            end: Some(source.end)
+        })
+    } else { type_error_location(current_err_offset(()), None) }
+
+enum TypeDeclaration { BuiltinType, NamedType(String, Int), TypeParameter }
+
+let check_type_arity
+    (ctx: TyContext)
+    (source: parser.TypeName)
+    (name: String)
+    (expected: Int)
+    (actual: Int)
+    (declaration: TypeDeclaration): Unit
+=
+    if expected != actual {
+        fail_type_diagnostic(diagnostic.Diagnostic {
+            code: "TYPE_ARITY_MISMATCH",
+            message: "type ${name} expects ${expected} type argument(s), got ${actual}",
+            location: type_name_location(source),
+            data: JsonObject([
+                JsonEntry { key: "name", value: JsonString(name) },
+                JsonEntry { key: "expected", value: JsonNumber(expected.to_float()) },
+                JsonEntry { key: "actual", value: JsonNumber(actual.to_float()) },
+            ]),
+            fix: None,
+            related: type_declaration_note(ctx.generic_scopes, source, name, declaration)
+        });
+    }
+
+let type_declaration_note
+    (scopes: Array[GenericScope])
+    (source: parser.TypeName)
+    (name: String)
+    (declaration: TypeDeclaration): Array[diagnostic.RelatedLocation]
+= {
+    let location = match declaration {
+        BuiltinType => None,
+        NamedType(path, offset) => type_declaration_location(
+            path,
+            parser.bare_type_name(name),
+            offset
+        ),
+        TypeParameter => {
+            let scope = Array.find(
+                scopes,
+                |scope| scope.path == source.source_path
+                    && scope.start <= source.start && source.start < scope.end
+            );
+            match scope {
+                Some(scope) => match Array.find(scope.params, |param| param.name == name) {
+                    Some(param) => type_declaration_location(scope.path, name, param.name_offset),
+                    None => None,
+                },
+                None => None,
+            }
+        },
+    };
+    match location {
+        Some(loc) => [diagnostic.RelatedLocation { location: loc, message: "Type declared here" }],
+        None => [],
+    }
+}
+
+let type_declaration_location
+    (path: String)
+    (name: String)
+    (offset: Int): Option[diagnostic.Location]
+=
+    if offset < 0 || !diagnostic.navigable_source_path(path) { None }
+    else {
+        Some(diagnostic.Location {
+            path: path,
+            start: offset,
+            end: Some(offset + String.char_len(name))
+        })
+    }
+
 let fail_unresolved_type
     (ctx: TyContext)
     (viewer: String)
@@ -46,14 +129,7 @@ let fail_unresolved_type
     (usage: TypeUse)
     (bare: Bool): Unit
 = {
-    // Declaration checking can resolve a type before setting the error context.
-    let location = if source.source_path != "" && source.start >= 0 && source.end > source.start {
-        Some(diagnostic.Location {
-            path: source.source_path,
-            start: source.start,
-            end: Some(source.end)
-        })
-    } else { type_error_location(current_err_offset(()), None) };
+    let location = type_name_location(source);
     let leaf = source.segments[source.segments.len() - 1];
     let qualifier = parser.join_dot(Array.slice(source.segments, 0, source.segments.len() - 1));
     let matches = if source.start < 0 || leaf.len() < 3

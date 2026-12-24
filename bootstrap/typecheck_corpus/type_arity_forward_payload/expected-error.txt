@@ -1,1 +1,2 @@
-self-hosted type checker: type Later expects 2 type argument(s), got 1
+error: type Later expects 2 type argument(s), got 1
+main.plum:1:20

@@ -1,1 +1,2 @@
-self-hosted type checker: type types.Box expects 1 type argument(s), got 0
+error: type types.Box expects 1 type argument(s), got 0
+main.plum:3:20

@@ -1,1 +1,2 @@
-self-hosted type checker: type Receiver expects 1 type argument(s), got 0
+error: type Receiver expects 1 type argument(s), got 0
+main.plum:2:20

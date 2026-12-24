@@ -1,1 +1,2 @@
-self-hosted type checker: type Ref expects 1 type argument(s), got 2
+error: type Ref expects 1 type argument(s), got 2
+main.plum:2:20
