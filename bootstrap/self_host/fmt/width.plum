@@ -180,14 +180,25 @@ let measure_flat_layout
 pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
     let raw = Bytes.from_array([10, 128]);
     let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
-    let src = "f(\r\n-2,\r\n\"first${grouped_lf}tail\",// keep λ\r\nx)";
-    let lexed = lexer.tokenize_byte_spans(src, "<test>");
-    let source = byte_line_source(src.as_bytes());
-    let empty: Map[Int, Int] = Map.new(());
-    let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens, 0, [], empty));
-    assert_eq(flat.columns, [0, 1, 2, 3, 4, 5, 18, 19, 31, 32, 32]);
-    assert_eq(flat.hard, [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2]);
-    assert_eq(flat.suffix, [0, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
+    for interpolation in ["", "$".concat("{1+2}")] {
+        let src = "f(\r\n-2,\r\n\"first${interpolation}${grouped_lf}tail\",// keep λ\r\nx)";
+        let lexed = lexer.tokenize_byte_spans(src, "<test>");
+        let interpolated = match lexed.tokens[5] {
+            TokInterpStr(_) => true,
+            _ => false
+        };
+        assert_eq(interpolated, interpolation != "");
+        let source = byte_line_source(src.as_bytes());
+        let empty: Map[Int, Int] = Map.new(());
+        let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens, 0, [], empty));
+        let extra = interpolation.len();
+        assert_eq(
+            flat.columns,
+            [0, 1, 2, 3, 4, 5, 18 + extra, 19 + extra, 31 + extra, 32 + extra, 32 + extra]
+        );
+        assert_eq(flat.hard, [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2]);
+        assert_eq(flat.suffix, [0, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
+    }
 }
 
 // Columns count flattened text through the end of each token. Start at
