@@ -585,44 +585,47 @@ pub let format (path: String) (src: String): String =
 // A gap containing a NEWLINE is left alone -- that is line structure,
 // and belongs to the indent pass. So is a gap containing a comment: a
 // trailing `// ...` sets its own distance from the code.
-let str_of_bytes_raw (bytes: Bytes): String = ""
+enum GapRule { KeepGap, RemoveGap, SpaceGap }
 
-// Spans are in character units. Move forward through the bytes once,
-// keeping the two spellings needed to distinguish binary and unary minus.
+// Spans are in source units. Copy each run of unchanged bytes only when
+// a spacing edit splits it. The EOF gap includes trailing trivia.
 let normalize_gaps (src: String) (lexed: lexer.LexedSource): String = {
     let bytes = src.as_bytes();
-    let mut offset = 0;
-    let mut at = 0;
-    let mut prev = "";
-    let mut prev2 = "";
+    let mut unit_at = 0;
+    let mut gap_byte = 0;
+    let mut run_start = 0;
     let mut out = "";
-    let mut changed = false;
     for i in 0..lexed.tokens.len() {
-        let start = lexed.starts[i];
-        let end = lexed.ends[i];
-        let first = lexer.advance_source_units(bytes, at, start - offset);
-        let after = lexer.advance_source_units(bytes, first, end - start);
-        let gap = str_of_bytes_raw(bytes.slice(at, first));
-        let text = str_of_bytes_raw(bytes.slice(first, after));
-        let spaced = canonical_gap(gap, prev, text, prev2);
-        // The original bytes already contain the prefix up to the first edit.
-        if changed || spaced != gap {
-            if !changed {
-                out = str_of_bytes_raw(bytes.slice(0, at));
-                changed = true;
-            };
-            out = out.concat(spaced).concat(text);
+        let start_unit = lexed.starts[i];
+        let token_byte = lexer.advance_source_units(bytes, gap_byte, start_unit - unit_at);
+        let rule = canonical_gap(lexed.tokens, i);
+        let edit = match rule {
+            KeepGap => false,
+            RemoveGap => token_byte > gap_byte,
+            SpaceGap => token_byte != gap_byte + 1 || bytes_at_raw(bytes, gap_byte) != 32,
         };
-        offset = end;
-        at = after;
-        prev2 = prev;
-        prev = text;
+        if edit && inline_gap(bytes, gap_byte, token_byte) {
+            out = out.concat(lexer.source_byte_text(bytes, run_start, gap_byte));
+            if rule == SpaceGap {
+                out = out.concat(" ");
+            };
+            run_start = token_byte;
+        };
+        unit_at = lexed.ends[i];
+        gap_byte = lexer.advance_source_units(bytes, token_byte, unit_at - start_unit);
     };
-    if changed { out } else { src }
+    if run_start == 0 && out.is_empty() { src } else {
+        out.concat(lexer.source_byte_text(bytes, run_start, bytes.len()))
+    }
 }
 
-let canonical_gap (gap: String) (prev: String) (next: String) (prev2: String): String =
-    if gap.contains("\n") || gap.contains("//") { gap }
+let inline_gap (bytes: Bytes) (start: Int) (end: Int): Bool =
+    next_lf_byte(bytes, start, end) == end && next_comment_bytes(bytes, start, end) == end
+
+let canonical_gap (tokens: Array[lexer.Token]) (i: Int): GapRule = {
+    let next = tokens[i];
+    let prev = if i > 0 { tokens[i - 1] } else { TokEof };
+    let prev2 = if i > 1 { tokens[i - 2] } else { TokEof };
     // Nothing before a separator or a closing bracket, and nothing
     // after an opening one. Unanimous in the corpus: not one space
     // appears after `(` or before `)` outside a string.
@@ -633,14 +636,15 @@ let canonical_gap (gap: String) (prev: String) (next: String) (prev2: String): S
     // second one spaced. Nothing at the token level tells the two
     // apart, so the space before a colon is left as written and only
     // the space after it is normalised.
-    else if next == "," || next == ")" || next == "]" { "" }
-    else if prev == "(" || prev == "[" { "" }
+    if next == TokComma || next == TokRParen || next == TokRBracket { RemoveGap }
+    else if prev == TokLParen || prev == TokLBracket { RemoveGap }
     // One after. `x: Int` and `f(a, b)`.
-    else if prev == "," || prev == ":" { " " }
+    else if prev == TokComma || prev == TokColon { SpaceGap }
     // A BINARY operator gets one space on each side. `a+b` becomes
     // `a + b`, and `n*2 + (n-1)/3` becomes `n * 2 + (n - 1) / 3`.
-    else if is_binary_op(next, prev) || is_binary_op(prev, prev2) { " " }
-    else { gap }
+    else if is_binary_op(next, prev) || is_binary_op(prev, prev2) { SpaceGap }
+    else { KeepGap }
+}
 
 // Is this token a binary operator HERE?
 //
@@ -654,27 +658,36 @@ let canonical_gap (gap: String) (prev: String) (next: String) (prev2: String): S
 // list -- `|x| x + 1` -- and spacing that as an operator would give
 // `| x | x + 1`. `.` is excluded because `a.b` is not an expression
 // with operands, it is a name.
-let is_binary_op (tok: String) (before: String): Bool =
-    if tok == "-" { ends_an_operand(before) }
-    else {
-        tok == "+" || tok == "*" || tok == "/" || tok == "%"
-            || tok == "==" || tok == "!=" || tok == "<" || tok == ">"
-            || tok == "<=" || tok == ">=" || tok == "&&" || tok == "||"
-            || tok == "|>"
+let is_binary_op (tok: lexer.Token) (before: lexer.Token): Bool =
+    if tok == TokMinus { ends_an_operand(before) }
+    else { always_binary(tok) }
+
+let always_binary (tok: lexer.Token): Bool =
+    tok == TokPlus || tok == TokStar || tok == TokSlash || tok == TokPercent
+        || tok == TokEqEq || tok == TokNotEq || tok == TokLt || tok == TokGt
+        || tok == TokLtEq || tok == TokGtEq || tok == TokAndAnd || tok == TokOrOr
+        || tok == TokPipeGt
+
+// Can this token END an operand? Only then is a following minus binary.
+let ends_an_operand (tok: lexer.Token): Bool =
+    match tok {
+        TokIdent(name) => name != "return",
+        _ => tok != TokEof && tok != TokLParen && tok != TokLBracket && tok != TokLBrace
+            && tok != TokComma && tok != TokSemicolon && tok != TokEq && tok != TokFatArrow
+            && tok != TokColon && tok != TokPipe && tok != TokMinus && !always_binary(tok),
     }
 
-// Can this token END an operand? Only then is a following `-` binary.
-let ends_an_operand (tok: String): Bool =
-    tok != "" && tok != "(" && tok != "[" && tok != "{" && tok != ","
-        && tok != ";" && tok != "=" && tok != "=>" && tok != ":"
-        && tok != "return" && tok != "|"
-        // An operator cannot end an operand, so `a * -1` keeps the `-`
-        // unary. `is_binary_op` is not consulted here because it would
-        // recurse; the list is the operators that are never unary.
-        && tok != "+" && tok != "*" && tok != "/" && tok != "%"
-        && tok != "==" && tok != "!=" && tok != "<" && tok != ">"
-        && tok != "<=" && tok != ">=" && tok != "&&" && tok != "||"
-        && tok != "|>" && tok != "-"
+pub let test_spacing_preserves_source_runs (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
+    let literal = "\"λ + ${grouped_lf}x\"";
+    let src = "  f( ${literal},return -1,@value-2,3.0  -  4 ) // +\r\n  a+\r\n b + // c\n  d  ";
+    let expected = "  f(${literal}, return -1, @value - 2, 3.0 - 4) // +\r\n  a +\r\n b + // c\n  d  ";
+    assert_eq(normalize_gaps(src, lexer.tokenize_spanned(src)), expected);
+    assert_eq(normalize_gaps(expected, lexer.tokenize_spanned(expected)), expected);
+    assert_eq(normalize_gaps("+a", lexer.tokenize_spanned("+a")), " + a");
+    assert_eq(normalize_gaps("a+", lexer.tokenize_spanned("a+")), "a + ");
+}
 
 let format_once (path: String) (src: String): String = {
     let lexed = lexer.tokenize_spanned_at(src, path);

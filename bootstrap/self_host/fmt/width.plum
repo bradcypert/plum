@@ -94,38 +94,18 @@ struct FlatLayout {
     suffix: Array[Int]
 }
 
-// Only an uncommented line break needs neighboring token spellings to
-// decide how much whitespace remains when the gap is flattened.
-let flattened_gap_width (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Int = {
-    let text = width_spacing_text(source, lexed, i);
-    let previous = width_spacing_text(source, lexed, i - 1);
-    if text == "." || previous == "." { 0 }
+// Flatten an uncommented line break using the same token rules as spacing.
+let flattened_gap_width (tokens: Array[lexer.Token]) (i: Int): Int = {
+    let next = tokens[i];
+    if next == TokDot || (i > 0 && tokens[i - 1] == TokDot) { 0 }
     else {
-        let before_previous = width_spacing_text(source, lexed, i - 2);
-        canonical_gap(
-            if text == "(" || text == "[" { "" } else { " " },
-            previous,
-            text,
-            before_previous
-        ).len()
-    }
-}
-
-let width_spacing_text (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
-    if i < 0 { "" }
-    else {
-        // Identifier names can matter (for example `return`). Literal
-        // payloads and builtins all act like an ordinary operand.
-        match lexed.tokens[i] {
-            TokIdent(name) => name,
-            TokInt(_) => "0",
-            TokFloat(_) => "0",
-            TokStr(_) => "0",
-            TokInterpStr(_) => "0",
-            TokBuiltin(_) => "0",
-            _ => width_token_text(source, lexed, i)
+        match canonical_gap(tokens, i) {
+            RemoveGap => 0,
+            SpaceGap => 1,
+            KeepGap => if next == TokLParen || next == TokLBracket { 0 } else { 1 },
         }
     }
+}
 
 let measure_flat_layout
     (source: ByteLineSource)
@@ -141,11 +121,11 @@ let measure_flat_layout
         let comment = gap_len > 1 && next_comment_bytes(source.bytes, gap_start, gap_end) < gap_end;
         let gap_width = if gap_len == 0 { 0 }
         else if gap_len == 1 {
-            if bytes_at_raw(source.bytes, gap_start) == 10 { flattened_gap_width(source, lexed, i) }
+            if bytes_at_raw(source.bytes, gap_start) == 10 { flattened_gap_width(lexed.tokens, i) }
             else { 1 }
         } else if comment || next_lf_byte(source.bytes, gap_start, gap_end) == gap_end {
             lexer.source_units_in(source.bytes, gap_start, gap_end)
-        } else { flattened_gap_width(source, lexed, i) };
+        } else { flattened_gap_width(lexed.tokens, i) };
         let expanded_brace = lexed.tokens[i] == TokLBrace && match Map.get(closes, i) {
             Some(close) => width_line_start(source, lexed.byte_starts[i])
                 != width_line_start(source, lexed.byte_starts[close]),
