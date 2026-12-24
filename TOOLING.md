@@ -45,8 +45,11 @@ count when the method is checked against a signature that includes it.
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
 `function` for a bare call. A type lookup uses `type` and underlines the
 written type path, including its qualifier. Each nested type argument has
-its own range. When Plum finds close value or function names in scope, it
-includes up to three in `data.suggestions`.
+its own range. When Plum finds close names in scope, it includes up to
+three in `data.suggestions`. Type suggestions respect visibility and the
+number of type arguments. For a qualified name, suggestions include the
+written qualifier. A single match offers a quick fix that replaces only
+the final identifier, preserving aliases, spacing, and type arguments.
 `UNKNOWN_FIELD` identifies an unknown name in a struct field read,
 literal, update, or pattern. It includes the spelling in `data.field`
 and the struct type known at the error in `data.receiverType`.

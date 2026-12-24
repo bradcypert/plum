@@ -1079,30 +1079,88 @@ def check_unresolved_type_annotations(compiler):
         model.mkdir(parents=True)
         scratch.mkdir()
         path = project / "main.plum"
-        (model / "model.plum").write_text("pub struct Box[T] { pub value: T }\n")
+        (model / "model.plum").write_text(
+            "pub struct Box[T] { pub value: T }\n"
+            "struct Secret { value: Int }\n"
+            "pub struct Shared { value: Int }\n"
+        )
+        other = project / "other"
+        other.mkdir()
+        (other / "other.plum").write_text(
+            "use model as alias;\npub enum Shared { Item }\n"
+        )
         clean = "use model as m;\nlet demo[T] (value: m.Box[T]): Unit = ()\n"
         path.write_bytes(clean.encode())
         cases = (
             ('// Test UTF-16 columns in a CRLF source.\r\nlet caption (): String = "é😀" '
-             "let demo (value: Array[Result[Strnig, Int]]): Unit = ()\r\n", "Strnig", "Strnig"),
+             "let demo (value: Array[Result[Strnig, Int]]): Unit = ()\r\n", "Strnig", "Strnig", ["String"]),
             ("use model as m;\nlet demo (value: Array[m . Missing]): Unit = ()\n",
-             "m . Missing", "m.Missing"),
-            ("use model as m;\nstruct Envelope { box: m.Bxo[Int] }\n", "m.Bxo", "m.Bxo"),
-            ("let demo (): Unit = { let number: Missing = 42; () }\n", "Missing", "Missing"),
-            ("let demo () = |x: Missing| x + 1\n", "Missing", "Missing"),
-            ("let demo () = Array.map([1], |x: Missing| x + 1)\n", "Missing", "Missing"),
-            ('extern "C" struct Layout { member: Missing }\n', "Missing", "Missing"),
+             "m . Missing", "m.Missing", []),
+            ("use model as m;\nstruct Envelope { box: m . Bxo[Int] }\n", "m . Bxo", "m.Bxo", ["m.Box"]),
+            ("let demo (value: alias.Bxo[Int]): Unit = ()\n", "alias.Bxo", "alias.Bxo", []),
+            ("let demo (value: model.Secrte): Unit = ()\n", "model.Secrte", "model.Secrte", []),
+            ("let demo (value: Sharedd): Unit = ()\n", "Sharedd", "Sharedd", []),
+            ("let demo (value: model.Bxo): Unit = ()\n", "model.Bxo", "model.Bxo", []),
+            ("let demo (value: Strnig[Int]): Unit = ()\n", "Strnig", "Strnig", []),
+            ("let demo[Element] (value: Elemnet): Unit = ()\n", "Elemnet", "Elemnet", ["Element"]),
+            ("let demo (value: Elemnet): Unit = ()\n", "Elemnet", "Elemnet", []),
+            ("let demo (value: Arrya[Int]): Unit = ()\n", "Arrya", "Arrya", ["Array"]),
+            ("let demo (value: Reslut[Int, String]): Unit = ()\n", "Reslut", "Reslut", ["Result"]),
+            ("struct Cat {}\nenum Cot { Item }\nlet demo (x: Cut): Unit = ()\n", "Cut", "Cut", ["Cat", "Cot"]),
+            ("struct Cat {}\nstruct Cot {}\nstruct Cit {}\nstruct Cet {}\nlet demo (x: Cut): Unit = ()\n",
+             "Cut", "Cut", ["Cat", "Cet", "Cit"]),
+            ("struct Box {}\nlet demo (x: Bxo[Int]): Unit = ()\n", "Bxo", "Bxo", []),
+            ("let demo (x: Bxo[Int]): Unit = ()\n", "Bxo", "Bxo", ["Box"]),
+            ("let demo (): Unit = { let number: Missing = 42; () }\n", "Missing", "Missing", []),
+            ("let demo () = |x: Missing| x + 1\n", "Missing", "Missing", []),
+            ("let demo () = Array.map([1], |x: Missing| x + 1)\n", "Missing", "Missing", []),
+            ('extern "C" struct Layout { member: Missing }\n', "Missing", "Missing", []),
+            ('extern "C" struct Layout { member: Strnig }\n', "Strnig", "Strnig", []),
+            ("let demo (value: RawPtr[Strnig]): Unit = ()\n", "Strnig", "Strnig", []),
+            ('extern "C" struct Header { value: Int }\nlet demo (p: RawPtr[Haeder]): Unit = ()\n',
+             "Haeder", "Haeder", ["Header"]),
+            ('extern "C" struct Header { value: Int }\nlet demo (p: RawPtr[Haeder[]]): Unit = ()\n',
+             "Haeder", "Haeder", []),
+            ('extern "C" struct Header { value: Int }\nextern "C" struct Layout { member: Haeder[] }\n',
+             "Haeder", "Haeder", []),
+            ("let demo (x: model . // keep this comment\r\n Bxo[Int]): Unit = ()\r\n",
+             "model . // keep this comment\r\n Bxo", "model.Bxo", ["model.Box"]),
+            ("let demo (x: Secrte): Unit = ()\n", "Secrte", "Secrte", []),
+            ("let demo (x: RawPrt[Int]): Unit = ()\n", "RawPrt", "RawPrt", ["RawPtr"]),
+            ("let demo (x: RawPrt[String]): Unit = ()\n", "RawPrt", "RawPrt", []),
         )
         client = Client(compiler, scratch)
+        document = {"uri": uri(path)}
+
+        def change(source, version):
+            client.send("textDocument/didChange", {
+                "textDocument": {**document, "version": version},
+                "contentChanges": [{"text": source}],
+            })
+            client.request("textDocument/formatting")
+            notice = client.notifications[-1]["params"]
+            assert notice["uri"] == uri(path), notice
+            return notice["diagnostics"]
+
         try:
-            client.request("initialize")
-            client.notify("didOpen", path, clean)
+            client.request("initialize", {
+                "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
+            })
+            client.send("textDocument/didOpen", {
+                "textDocument": {**document, "text": clean, "version": 0}
+            })
             assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
-            for source, spelling, name in cases:
+            for i, (source, spelling, name, suggestions) in enumerate(cases):
+                version = i * 2 + 1
                 start = source.index(spelling)
                 end = start + len(spelling)
                 message = f"unknown type: {name}"
                 data = {"name": name, "kind": "type"}
+                if suggestions:
+                    data["suggestions"] = suggestions
+                    quoted = [f"`{s}`" for s in suggestions]
+                    alternatives = " or ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
+                    message += f". Did you mean {alternatives}?"
 
                 path.write_bytes(source.encode())
                 [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
@@ -1114,22 +1172,45 @@ def check_unresolved_type_annotations(compiler):
                 assert file_bytes.endswith(b"/project/main.plum"), location
                 assert (location["start"], location["end"]) == (start, end), location
 
-                client.notify("didChange", path, source)
-                client.request("textDocument/formatting")
-                notice = client.notifications[-1]["params"]
-                assert notice["uri"] == uri(path), notice
-                [editor] = notice["diagnostics"]
+                [editor] = change(source, version)
                 assert editor["code"] == report["code"], editor
-                assert (editor["message"], editor["data"]) == (message, data), editor
+                editor_data = {key: value for key, value in editor["data"].items() if key != "fix"}
+                assert (editor["message"], editor_data) == (message, data), editor
                 assert editor["range"] == {
                     "start": diagnostic_position(source, start),
                     "end": diagnostic_position(source, end),
                 }, editor
+                actions = client.request("textDocument/codeAction", {
+                    "textDocument": document,
+                    "range": editor["range"],
+                    "context": {"only": ["quickfix"], "diagnostics": [editor]},
+                })
+                if len(suggestions) == 1:
+                    replacement = suggestions[0].rsplit(".", 1)[-1]
+                    leaf = end - len(name.rsplit(".", 1)[-1])
+                    title = f"Replace with `{replacement}`"
+                    assert report["fix"] == {
+                        "title": title, "edits": [{"start": leaf, "end": end, "text": replacement}],
+                    }, report
+                    [action] = actions
+                    assert action["title"] == title and action["kind"] == "quickfix", action
+                    assert action["edit"]["documentChanges"] == [{
+                        "textDocument": {**document, "version": version},
+                        "edits": [{"range": {
+                            "start": diagnostic_position(source, leaf),
+                            "end": diagnostic_position(source, end),
+                        }, "newText": replacement}],
+                    }], action
+                    fixed = source[:leaf] + replacement + source[end:]
+                    assert change(fixed, version + 1) == []
+                    path.write_bytes(fixed.encode())
+                    assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+                    path.write_bytes(clean.encode())
+                else:
+                    assert actions == [] and "fix" not in report and "fix" not in editor["data"], editor
                 assert path.read_bytes() == clean.encode()
 
-            client.notify("didChange", path, clean)
-            client.request("textDocument/formatting")
-            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert change(clean, len(cases) * 2 + 1) == []
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)

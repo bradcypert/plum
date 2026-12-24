@@ -647,7 +647,16 @@ let has_type_name (ctx: TyContext) (name: String): Bool =
     Option.is_some(find_struct(ctx, name)) || Option.is_some(find_enum(ctx, name))
         || (has_native_records(ctx) && Option.is_some(find_native_record(ctx.native_records, name)))
 
-let best_type_name (ctx: TyContext) (viewer: String) (name: String): Option[String] = {
+let best_type_name (ctx: TyContext) (viewer: String) (name: String): Option[String] =
+    select_type_name(ctx, viewer, name, true)
+
+// Speculative lookup skips ambiguous candidates and preserves the original error.
+let select_type_name
+    (ctx: TyContext)
+    (viewer: String)
+    (name: String)
+    (report_ambiguity: Bool): Option[String]
+= {
     // A qualified name is exact, even if a relative path could also exist.
     if String.contains(name, ".") {
         if has_type_name(ctx, name) { Some(name) } else { None }
@@ -660,20 +669,25 @@ let best_type_name (ctx: TyContext) (viewer: String) (name: String): Option[Stri
         else if has_type_name(ctx, prelude) { Some(prelude) }
         else {
             let suffix = ".".concat(name);
-            let structs = bare_struct_names(
-                ctx.structs,
-                viewer,
-                suffix,
-                0,
-                BareTypeNames { visible: None, hidden: None }
-            );
+            let structs = bare_struct_names(ctx.structs, viewer, suffix, 0, BareTypeNames {
+                visible: None,
+                hidden: None,
+                ambiguous: false
+            });
             let enums = bare_enum_names(ctx.enums, viewer, suffix, 0, structs);
             let found = bare_native_names(ctx.native_records, viewer, suffix, enums);
             // Preserve a visibility diagnostic for a private-only name. A private
             // sibling does not compete with a public declaration for fallback.
-            match found.visible {
-                Some(qname) => Some(qname),
-                None => found.hidden
+            if found.ambiguous {
+                if report_ambiguity {
+                    fail_ctx("ambiguous type name: ${name}; use a module-qualified type name");
+                };
+                None
+            } else {
+                match found.visible {
+                    Some(qname) => Some(qname),
+                    None => found.hidden
+                }
             }
         }
     }
@@ -681,7 +695,11 @@ let best_type_name (ctx: TyContext) (viewer: String) (name: String): Option[Stri
 
 // Only two candidate identities are retained; no candidate list or index
 // lives in TyContext. Ambiguity diagnostics are independent of scan order.
-struct BareTypeNames { visible: Option[String], hidden: Option[String] }
+struct BareTypeNames {
+    visible: Option[String],
+    hidden: Option[String],
+    ambiguous: Bool
+}
 
 let add_bare_type
     (found: BareTypeNames)
@@ -691,16 +709,8 @@ let add_bare_type
     (is_pub: Bool): BareTypeNames
 =
     if is_pub || viewer == owner || viewer == ANY_MODULE() {
-        match found.visible {
-            None => BareTypeNames { visible: Some(qname), hidden: found.hidden },
-            Some(_) => {
-                fail_ctx(
-                    "ambiguous type name: ".concat(parser.bare_type_name(qname))
-                        .concat("; use a module-qualified type name")
-                );
-                found
-            },
-        }
+        if Option.is_some(found.visible) { BareTypeNames { ambiguous: true, ..found } }
+        else { BareTypeNames { visible: Some(qname), ..found } }
     }
     else {
         // Stable even when several inaccessible declarations share a name.
@@ -708,7 +718,7 @@ let add_bare_type
             None => qname,
             Some(old) => if qname < old { qname } else { old }
         };
-        BareTypeNames { visible: found.visible, hidden: Some(hidden) }
+        BareTypeNames { hidden: Some(hidden), ..found }
     }
 
 let bare_struct_names
@@ -885,11 +895,26 @@ pub let check_type_visible
         )
     }
 
+enum TypeUse { OrdinaryType, NativeField, PointerTarget }
+
+let scalar_type_names (): Array[String] =
+    ["Bool", "Float", "String", "CStr", "RawCStr", "Bytes", "Unit"]
+
+let container_type_names (): Array[String] = ["Array", "Task", "Sender", "Receiver", "Ref"]
+
 pub let resolve_ann_seen
     (ctx: TyContext)
     (viewer: String)
     (in_scope: Array[String])
     (t: parser.Ty): ITy
+= resolve_annotation(ctx, viewer, in_scope, t, OrdinaryType)
+
+let resolve_annotation
+    (ctx: TyContext)
+    (viewer: String)
+    (in_scope: Array[String])
+    (t: parser.Ty)
+    (usage: TypeUse): ITy
 =
     match t {
         TyFunction(params, ret) => ITFunction(
@@ -916,7 +941,9 @@ pub let resolve_ann_seen
                     in_scope,
                     name,
                     Array.map(args, |a| resolve_ann_seen(ctx, viewer, in_scope, a)),
-                    base
+                    base,
+                    usage,
+                    false
                 )
             }
         },
@@ -926,7 +953,9 @@ pub let resolve_ann_seen
             in_scope,
             parser.join_dot(path.segments),
             [],
-            path
+            path,
+            usage,
+            true
         ),
         TyTuple(elems) => ITTuple(Array.map(elems, |e| resolve_ann_seen(ctx, viewer, in_scope, e))),
     }
@@ -948,7 +977,9 @@ let resolve_named
     (in_scope: Array[String])
     (name: String)
     (args: Array[ITy])
-    (source: parser.TypeName): ITy
+    (source: parser.TypeName)
+    (usage: TypeUse)
+    (bare: Bool): ITy
 =
     if canonical_primitive_name(name) == "Int" {
         check_type_arity(name, 0, args.len());
@@ -1047,7 +1078,7 @@ let resolve_named
                             "native record ${name} is only admitted as a RawPtr pointee or inline native field"
                         );
                     };
-                    fail_unresolved_type(name, source);
+                    fail_unresolved_type(ctx, viewer, in_scope, name, args, source, usage, bare);
                     ITUnit
                 },
             },

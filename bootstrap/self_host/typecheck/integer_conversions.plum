@@ -65,7 +65,7 @@ let infer_integer_conversion
 // associated compiler operations, not methods on an integer receiver.
 pub let integer_conversion_builtins (): Array[BuiltinFn] = {
     let mut items: Array[BuiltinFn] = [];
-    for name in ["Int", "I64", "I8", "I16", "I32", "U8", "U16", "U32", "U64"] {
+    for name in integer_type_names(()) {
         items = items.push(BuiltinFn {
             name: "${name}.from",
             detail: "let ${name}.from[S] (value: S): ${name}",

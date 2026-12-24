@@ -39,23 +39,10 @@ let add_native_record
         fail_ctx("native record ${name} is already declared");
     };
     if item.module == ""
-        && (Option.is_some(named_integer_kind(name)) || Array.contains(
-            [
-                "Bool",
-                "Float",
-                "String",
-                "CStr",
-                "RawCStr",
-                "Bytes",
-                "Unit",
-                "Array",
-                "Task",
-                "Sender",
-                "Receiver",
-                "Ref"
-            ],
-            name
-        )) {
+        && (
+            Option.is_some(named_integer_kind(name)) || Array.contains(scalar_type_names(()), name)
+                || Array.contains(container_type_names(()), name)
+        ) {
             fail_ctx("${name} is a reserved built-in type");
         };
     TyContext {
@@ -142,7 +129,7 @@ let resolve_raw_pointee
     match native {
         Some(record) => RecordPointee(visible_native_record(record, viewer)),
         None => {
-            let ty = resolve_ann_seen(ctx, viewer, generics, ann);
+            let ty = resolve_annotation(ctx, viewer, generics, ann, PointerTarget);
             match integer_kind(ty) {
                 Some(kind) => ScalarPointee(kind),
                 None => {
@@ -180,7 +167,7 @@ let native_field_pointee
         Some(ty) => ty,
         None => {
             // Report annotation lookup errors before checking the native field ABI.
-            let _ = resolve_ann_seen(ctx, viewer, [], field.ty);
+            let _ = resolve_annotation(ctx, viewer, [], field.ty, NativeField);
             fail_ctx(
                 "native field ${decl.name}.${field.name} requires a concrete integer or native record"
             );
