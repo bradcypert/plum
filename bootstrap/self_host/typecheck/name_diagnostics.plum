@@ -99,10 +99,47 @@ let type_declaration_note
             }
         },
     };
+    type_declaration_link(location)
+}
+
+let type_declaration_link
+    (location: Option[diagnostic.Location]): Array[diagnostic.RelatedLocation]
+=
     match location {
         Some(loc) => [diagnostic.RelatedLocation { location: loc, message: "Type declared here" }],
         None => [],
     }
+
+let private_type_message (viewer: String) (owner: String) (kind: String) (name: String): String =
+    kind.concat(" ").concat(name).concat(" is private to ").concat(module_label(owner))
+        .concat(". Add `pub` to its declaration to use it from ").concat(module_label(viewer))
+
+let fail_private_type
+    (viewer: String)
+    (owner: String)
+    (kind: String)
+    (name: String)
+    (source: parser.TypeName)
+    (path: String)
+    (offset: Int): Unit
+= {
+    let written = parser.join_dot(source.segments);
+    let declaration = type_declaration_location(path, parser.bare_type_name(name), offset);
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "PRIVATE_TYPE",
+        message: private_type_message(viewer, owner, kind, name),
+        location: type_name_location(source),
+        data: JsonObject([
+            JsonEntry { key: "name", value: JsonString(written) },
+            JsonEntry {
+                key: "kind",
+                value: JsonString(if kind == "native record" { "native_record" } else { kind })
+            },
+            JsonEntry { key: "declaringModule", value: JsonString(owner) },
+        ]),
+        fix: None,
+        related: type_declaration_link(declaration)
+    })
 }
 
 let type_declaration_location

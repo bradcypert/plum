@@ -2,6 +2,7 @@ use parser;
 
 struct NativeRecordDecl {
     name: String,
+    name_offset: Int,
     item: parser.ItemNode,
     fields: Array[parser.StructFieldNode]
 }
@@ -48,6 +49,7 @@ let add_native_record
     TyContext {
         native_records: ctx.native_records.push(NativeRecordDecl {
             name: name,
+            name_offset: decl.name_offset,
             item: item,
             fields: decl.fields
         }),
@@ -100,34 +102,55 @@ let best_native_record_named
         }
     }
 
-let visible_native_record (record: NativeRecordDecl) (viewer: String): String = {
-    check_type_visible(
-        viewer,
-        record.item.module,
-        record.item.is_pub,
-        "native record",
-        record.name
-    );
+let visible_native_record
+    (record: NativeRecordDecl)
+    (viewer: String)
+    (source: parser.TypeName): String
+= {
+    if !type_is_visible(viewer, record.item.module, record.item.is_pub) {
+        fail_private_type(
+            viewer,
+            record.item.module,
+            "native record",
+            record.name,
+            source,
+            record.item.path,
+            record.name_offset
+        );
+    };
     record.name
 }
+
+let resolve_native_name
+    (ctx: TyContext)
+    (viewer: String)
+    (generics: Array[String])
+    (ann: parser.Ty): Option[String]
+=
+    match ann {
+        TyPath(name) => {
+            let written = parser.join_dot(name.segments);
+            if Option.is_some(named_integer_kind(written)) || Array.contains(generics, written) {
+                None
+            } else {
+                Option.map(
+                    best_native_record(ctx, viewer, written),
+                    |record|
+                        visible_native_record(record, viewer, name)
+                )
+            }
+        },
+        _ => None,
+    }
 
 let resolve_raw_pointee
     (ctx: TyContext)
     (viewer: String)
     (generics: Array[String])
     (ann: parser.Ty): RawPointee
-= {
-    let native = match ann {
-        TyPath(name) => {
-            let written = parser.join_dot(name.segments);
-            if Option.is_some(named_integer_kind(written)) || Array.contains(generics, written) {
-                None
-            } else { best_native_record(ctx, viewer, written) }
-        },
-        _ => None,
-    };
-    match native {
-        Some(record) => RecordPointee(visible_native_record(record, viewer)),
+=
+    match resolve_native_name(ctx, viewer, generics, ann) {
+        Some(name) => RecordPointee(name),
         None => {
             let ty = resolve_annotation(ctx, viewer, generics, ann, PointerTarget);
             match integer_kind(ty) {
@@ -141,7 +164,6 @@ let resolve_raw_pointee
             }
         },
     }
-}
 
 let native_field_pointee
     (ctx: TyContext)
@@ -157,7 +179,7 @@ let native_field_pointee
                 None => Option.map(
                     best_native_record(ctx, viewer, written),
                     |record|
-                        RecordPointee(visible_native_record(record, viewer))
+                        RecordPointee(visible_native_record(record, viewer, name))
                 ),
             }
         },
@@ -338,19 +360,9 @@ let infer_native_layout_query
         fail_tc("${full} requires one explicit native record type argument")
     };
     require_call_arity(full, if method == "offset_of" { 1 } else { 0 }, args);
-    let candidate = match query.targs[0] {
-        TyPath(name) => {
-            let written = parser.join_dot(name.segments);
-            if Array.contains(p2.generics, written) || Option.is_some(named_integer_kind(written)) {
-                None
-            }
-            else { best_native_record(p2.ctx, p2.current, written) }
-        },
-        _ => None,
-    };
+    let candidate = resolve_native_name(p2.ctx, p2.current, p2.generics, query.targs[0]);
     let value = match candidate {
-        Some(record) => {
-            let name = visible_native_record(record, p2.current);
+        Some(name) => {
             if method == "offset_of" {
                 native_field_layout(p2.ctx, p2.current, name, args.values[0].value).offset
             }

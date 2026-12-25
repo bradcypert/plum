@@ -889,9 +889,9 @@ Worth knowing before you "fix" them:
   injected, which surfaces as a confusing user-facing type error.
 - **`pub` is enforced for functions, types and fields.** Functions:
   `check_visible` in `typecheck/infer.plum`. Types:
-  `check_type_visible` in `typecheck/context.plum`, from annotations
-  (`resolve_named`), construction (literal, variant) and destructuring
-  (both pattern forms). Field reads, writes, and both pattern forms
+  `type_is_visible` guards annotations and native record lookups, which
+  report `fail_private_type` at the written type path. Construction and
+  destructuring use `check_type_visible`. Field reads, writes, and both pattern forms
   use `type_is_visible` and `fail_private_field` to enforce field privacy.
   Keep coverage for every path. A positional pattern reaches every
   field and points at the constructor when one is private.

@@ -30,6 +30,7 @@ struct StructFieldTemplate {
 struct StructInfo {
     name: String,
     name_offset: Int,
+    is_handle: Bool,
     generics: Array[String],
     fields: Array[StructFieldTemplate],
     module: String,
@@ -487,6 +488,7 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
         match items[i].kind {
             IKStruct(decl) => collect_names_acc(items, i + 1, TyContext {
                 structs: ctx.structs.push(StructInfo {
+                    is_handle: false,
                     name: parser.qualify_type(items[i].module, decl.name),
                     name_offset: decl.name_offset,
                     generics: Array.map(decl.generics, |g| g.name),
@@ -507,6 +509,7 @@ let collect_names_acc (items: Array[parser.ItemNode]) (i: Int) (ctx: TyContext):
             // resolve everywhere a type name can appear.
             IKHandle(decl) => collect_names_acc(items, i + 1, TyContext {
                 structs: ctx.structs.push(StructInfo {
+                    is_handle: true,
                     name: parser.qualify_type(items[i].module, decl.name),
                     name_offset: decl.name_offset,
                     generics: [],
@@ -595,6 +598,7 @@ let add_struct
         structs: out.structs.push(StructInfo {
             name: parser.qualify_type(item.module, decl.name),
             name_offset: decl.name_offset,
+            is_handle: false,
             generics: generic_names,
             fields: fields,
             module: item.module,
@@ -643,6 +647,7 @@ let add_handle
         structs: out.structs.push(StructInfo {
             name: parser.qualify_type(item.module, decl.name),
             name_offset: decl.name_offset,
+            is_handle: true,
             generics: [],
             fields: [],
             module: item.module,
@@ -930,13 +935,7 @@ pub let check_type_visible
     (name: String): Unit
 =
     if type_is_visible(viewer, owner, is_pub) { () }
-    else {
-        fail_ctx(
-            kind.concat(" ").concat(name).concat(" is private to ").concat(module_label(owner))
-                .concat(". Add `pub` to its declaration to use it from ")
-                .concat(module_label(viewer))
-        )
-    }
+    else { fail_ctx(private_type_message(viewer, owner, kind, name)) }
 
 enum TypeUse { OrdinaryType, NativeField, PointerTarget }
 
@@ -1101,7 +1100,18 @@ let resolve_named
         let resolved = rewrite_type_path(name);
         match best_struct(ctx, viewer, resolved) {
             Some(info) => {
-                check_type_visible(viewer, info.module, info.is_pub, "struct", name);
+                if !type_is_visible(viewer, info.module, info.is_pub) {
+                    let kind = if info.is_handle { "handle" } else { "struct" };
+                    fail_private_type(
+                        viewer,
+                        info.module,
+                        kind,
+                        name,
+                        source,
+                        info.path,
+                        info.name_offset
+                    );
+                };
                 check_type_arity(
                     ctx,
                     source,
@@ -1114,7 +1124,17 @@ let resolve_named
             },
             None => match best_enum(ctx, viewer, resolved) {
                 Some(info) => {
-                    check_type_visible(viewer, info.module, info.is_pub, "enum", name);
+                    if !type_is_visible(viewer, info.module, info.is_pub) {
+                        fail_private_type(
+                            viewer,
+                            info.module,
+                            "enum",
+                            name,
+                            source,
+                            info.path,
+                            info.name_offset
+                        );
+                    };
                     check_type_arity(
                         ctx,
                         source,
@@ -1126,10 +1146,14 @@ let resolve_named
                     ITEnum(info.name, args)
                 },
                 None => {
-                    if Option.is_some(best_native_record(ctx, viewer, name)) {
-                        fail_ctx(
-                            "native record ${name} is only admitted as a RawPtr pointee or inline native field"
-                        );
+                    match best_native_record(ctx, viewer, name) {
+                        Some(record) => {
+                            let _ = visible_native_record(record, viewer, source);
+                            fail_ctx(
+                                "native record ${name} is only admitted as a RawPtr pointee or inline native field"
+                            );
+                        },
+                        None => (),
                     };
                     fail_unresolved_type(ctx, viewer, in_scope, name, args, source, usage, bare);
                     ITUnit
