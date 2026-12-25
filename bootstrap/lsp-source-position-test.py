@@ -1439,6 +1439,13 @@ def check_ambiguous_type_names(compiler):
             ('let demo (): Int = Pair { n: 1, label: "ok" }\n', pairs, []),
             ('let demo (): left.Pair = { Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
             ('let demo (): Array[left.Pair] = [Pair { n: 1, label: "ok" }]\n', pairs, pairs[:1]),
+            ('let demo (): Array[left.Pair] = if true { [] } else { [Pair { n: 1, label: "ok" }] }\n',
+             pairs, pairs[:1]),
+            ('let consume (f: (Bool) -> Array[left.Pair]): Array[left.Pair] = f(true)\n'
+             'let demo () = consume(|flag| match flag { true => [], false => [Pair { n: 1, label: "ok" }], })\n',
+             pairs, pairs[:1]),
+            ('let demo (): Ref[Ref[left.Pair]] = ref(ref(Pair { n: 1, label: "ok" }))\n', pairs, pairs[:1]),
+            ('let demo (): Ref[Ref[left.Pair]] = Pair { n: 1, label: "ok" } |> ref |> ref\n', pairs, pairs[:1]),
             ('let demo (): Ref[left.Pair] = ref(Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
             ('let use_pair (f: (Unit) -> left.Pair): left.Pair = f(())\n'
              'let demo () = use_pair(|u| Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),

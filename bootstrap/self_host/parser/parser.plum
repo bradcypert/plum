@@ -136,10 +136,38 @@ pub enum PExpr {
 
 pub struct CallArgument {
     pub value: PExpr,
-    pub span: Option[ExprSpan]
+    pub span: Option[ExprSpan],
+    // An enclosing call or pipe can reuse this result without rescanning a
+    // nested argument tree when the checker propagates its expected type.
+    pub contextual_literal: Bool
 }
 
-pub let unlocated_argument (value: PExpr): CallArgument = CallArgument { value: value, span: None }
+// A literal can need the consumer's type for qualification even when no
+// fixed-width integer needs contextual inference. Follow only result positions.
+pub let has_contextual_literal (e: PExpr): Bool = match e {
+    EStructLit(_, _, _, _) => true,
+    EClosure(_, body, _) => has_contextual_literal(body),
+    EBlock(block) | EUnsafe(block) => Option.unwrap_or(
+        Option.map(block.tail, has_contextual_literal),
+        false
+    ),
+    EArray(items) | ETuple(items) => Array.any(items, has_contextual_literal),
+    ECall(callee, args, _, _) => has_contextual_literal(callee)
+        || Array.any(args, |arg| arg.contextual_literal),
+    EPipe(lhs, rhs, _) => lhs.contextual_literal || has_contextual_literal(rhs),
+    EIf(_, yes, no) => has_contextual_literal(EBlock(yes))
+        || Option.unwrap_or(Option.map(no, has_contextual_literal), false),
+    EMatch(_, arms, _, _) => Array.any(arms, |arm| has_contextual_literal(arm.body)),
+    _ => false,
+}
+
+pub let call_argument (value: PExpr) (span: Option[ExprSpan]): CallArgument = CallArgument {
+    value: value,
+    span: span,
+    contextual_literal: has_contextual_literal(value)
+}
+
+pub let unlocated_argument (value: PExpr): CallArgument = call_argument(value, None)
 
 pub struct Arguments {
     pub values: Array[CallArgument],
@@ -2199,7 +2227,7 @@ let parse_pipe_rest
     if !b.matched { ExprResult { value: lhs, next_pos: pos } }
     else {
         let rhs = parse_or(tokens, b.next_pos, ns);
-        let argument = CallArgument { value: lhs, span: source_span(start, pos) };
+        let argument = call_argument(lhs, source_span(start, pos));
         let receiver = call_receiver_span(tokens, b.next_pos, rhs.next_pos, rhs.value);
         parse_pipe_rest(tokens, start, rhs.next_pos, EPipe(argument, rhs.value, receiver), ns)
     }
@@ -2642,7 +2670,7 @@ let parse_argument_list_acc
     (acc: Array[CallArgument]): ArgsResult
 = {
     let r = parse_argument(tokens, pos);
-    let new_acc = acc.push(CallArgument { value: r.value, span: source_span(pos, r.next_pos) });
+    let new_acc = acc.push(call_argument(r.value, source_span(pos, r.next_pos)));
     let b = bump_if(tokens, r.next_pos, TokComma);
     if !b.matched || check(tokens, b.next_pos, TokRParen) {
         ArgsResult { value: new_acc, next_pos: b.next_pos }

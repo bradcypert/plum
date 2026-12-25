@@ -23,25 +23,6 @@ let infer_expected
 =
     infer_expected_value(p2, state, env, acc, e, expected, false)
 
-// A literal can need the consumer's type for qualification even when no
-// fixed-width integer needs contextual inference. Follow only result positions.
-let has_contextual_literal (e: parser.PExpr): Bool = match e {
-    EStructLit(_, _, _, _) => true,
-    EClosure(_, body, _) => has_contextual_literal(body),
-    EBlock(block) | EUnsafe(block) => Option.unwrap_or(
-        Option.map(block.tail, has_contextual_literal),
-        false
-    ),
-    EArray(items) | ETuple(items) => Array.any(items, has_contextual_literal),
-    ECall(callee, args, _, _) => has_contextual_literal(callee)
-        || Array.any(args, |arg| has_contextual_literal(arg.value)),
-    EPipe(lhs, rhs, _) => has_contextual_literal(lhs.value) || has_contextual_literal(rhs),
-    EIf(_, yes, no) => has_contextual_literal(EBlock(yes))
-        || Option.unwrap_or(Option.map(no, has_contextual_literal), false),
-    EMatch(_, arms, _, _) => Array.any(arms, |arm| has_contextual_literal(arm.body)),
-    _ => false,
-}
-
 let infer_expected_value
     (p2: Program2)
     (state: FreshState)
@@ -67,7 +48,7 @@ let infer_expected_with_context
     (contextual: Bool): InferResult
 = {
     let expected = subst_apply(acc, expected0);
-    if !contextual && !has_fixed_ty(expected) && !has_contextual_literal(e) {
+    if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
         infer_expr(p2, state, env, acc, e)
     } else {
         match e {
@@ -258,7 +239,9 @@ let infer_expected_closure
             infer_expr(p2, state, env, acc, value),
         EClosure(params, body, scope) => {
             let fixed = has_fixed_ty(ITFunction(ptys, ret));
-            let expected_ret = if fixed || has_contextual_literal(body) { Some(ret) } else { None };
+            let expected_ret = if fixed || parser.has_contextual_literal(body) { Some(ret) } else {
+                None
+            };
             infer_closure(
                 p2,
                 state,

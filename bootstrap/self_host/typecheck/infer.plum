@@ -3719,7 +3719,7 @@ let infer_call_shapes
                         state,
                         env,
                         acc,
-                        parser.CallArgument { value: base, span: args.receiver },
+                        parser.call_argument(base, args.receiver),
                         method_name,
                         member_offset,
                         args,
@@ -3906,10 +3906,7 @@ let infer_call_shapes
                                                         state,
                                                         env,
                                                         acc,
-                                                        parser.CallArgument {
-                                                            value: base,
-                                                            span: args.receiver
-                                                        },
+                                                        parser.call_argument(base, args.receiver),
                                                         method_name,
                                                         member_offset,
                                                         args,
@@ -3952,7 +3949,7 @@ let infer_call_shapes
                                 state,
                                 env,
                                 acc,
-                                parser.CallArgument { value: base, span: args.receiver },
+                                parser.call_argument(base, args.receiver),
                                 method_name,
                                 member_offset,
                                 args,
@@ -3966,7 +3963,7 @@ let infer_call_shapes
                     state,
                     env,
                     acc,
-                    parser.CallArgument { value: base, span: args.receiver },
+                    parser.call_argument(base, args.receiver),
                     method_name,
                     member_offset,
                     args,
@@ -4215,7 +4212,7 @@ let infer_array_fold_expected
     };
     let callback_params = [subst_apply(s_init, ir.ty), subst_apply(s_init, elem_fresh.ty)];
     let callback_ty = ITFunction(callback_params, subst_apply(s_init, ir.ty));
-    let fr = if has_fixed_ty(callback_ty) || has_contextual_literal(callback.value) {
+    let fr = if has_fixed_ty(callback_ty) || parser.has_contextual_literal(callback.value) {
         infer_expected(p2, ir.state, env, s_init, callback.value, callback_ty)
     }
     else { infer_closure_seeded(p2, ir.state, env, s_init, callback.value, callback_params) };
@@ -5099,7 +5096,7 @@ let infer_call_args
                 infer_deferred_value(p2, state, env, acc, arg, param_tys[i]),
             _ => match subst_apply(acc, param_tys[i]) {
                 ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
-                    || has_contextual_literal(arg) {
+                    || parser.has_contextual_literal(arg) {
                         infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
                     } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
                 want => infer_expected_value(p2, state, env, acc, arg, want, defer_mismatch),
@@ -6354,6 +6351,13 @@ let infer_stmts
 // expressions and code generation all see the same constraints.
 struct BranchResult { ty: ITy, subst: Subst }
 
+// An empty branch leaves fresh variables in its actual type. Refine only
+// the hint for the next branch, keeping actual results for unification.
+let branch_hint (expected: Option[ITy]) (actual: ITy) (acc: Subst): ITy = {
+    let hinted = seed_expected_result(acc, actual, expected);
+    subst_apply(hinted, actual)
+}
+
 let unify_branch_result
     (previous: Option[ITy])
     (ty: ITy)
@@ -6412,7 +6416,8 @@ let infer_if_expected
     };
     match else_branch {
         Some(e) => {
-            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, tr.ty, defer_mismatch);
+            let hint = branch_hint(expected, tr.ty, tr.subst);
+            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, hint, defer_mismatch);
             let result = unify_branch_result(
                 Some(tr.ty),
                 er.ty,
@@ -6831,6 +6836,7 @@ let infer_match_expected
             arms,
             0,
             expected,
+            expected,
             defer_mismatch,
             []
         );
@@ -7164,6 +7170,7 @@ let infer_match_arms
     (arms: Array[parser.MatchArmNode])
     (i: Int)
     (result_ty: Option[ITy])
+    (expected: Option[ITy])
     (defer_mismatch: Bool)
     (tarms: Array[TArm]): ArmsResult
 =
@@ -7223,13 +7230,14 @@ let infer_match_arms
                 tguard: None
             },
         };
+        let hint = Option.map(result_ty, |ty| branch_hint(expected, ty, gr.subst));
         let bodyr = infer_optional_expected_value(
             p2,
             gr.state,
             br.env,
             gr.subst,
             arms[i].body,
-            result_ty,
+            hint,
             defer_mismatch
         );
         let previous = if defer_mismatch && i == 0 { None } else { result_ty };
@@ -7243,6 +7251,7 @@ let infer_match_arms
             arms,
             i + 1,
             Some(result.ty),
+            expected,
             defer_mismatch,
             tarms.push(TArm {
                 pattern: br.pattern,
