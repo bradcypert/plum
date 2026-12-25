@@ -299,6 +299,7 @@ pub let test_byte_token_spans_match_character_ranges (): Unit = {
     for source in [
         "",
         "// λ🐦\r\n",
+        "let long_name = @builtin(1_000, 3.5e-2) // tail",
         grouped.concat("let s = \"λ ")
             .concat("$").concat("{f(1)} 🐦\" // tail\r\n")
     ] {
@@ -306,6 +307,9 @@ pub let test_byte_token_spans_match_character_ranges (): Unit = {
         let expected = tokenize_chars_at(source, "byte-spans.plum", chars);
         let actual = tokenize_byte_spans(source, "byte-spans.plum");
         assert_eq(actual.tokens, expected.tokens);
+        let ranges = token_byte_ranges(source, "byte-spans.plum");
+        assert_eq(ranges.starts, actual.byte_starts);
+        assert_eq(ranges.ends, actual.byte_ends);
         let bytes = source.as_bytes();
         let mut at = 0;
         let mut offset = 0;

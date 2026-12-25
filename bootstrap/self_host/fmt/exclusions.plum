@@ -261,22 +261,7 @@ pub let test_kept_gap_end_preserves_raw_lf_and_formatted_tail (): Unit = {
     );
 }
 
-struct KeptSource {
-    bytes: Bytes,
-    starts: Array[Int],
-    ends: Array[Int]
-}
-
-let kept_source (path: String) (src: String): KeptSource = {
-    let lexed = lexer.tokenize_byte_spans(src, path);
-    KeptSource {
-        bytes: src.as_bytes(),
-        starts: lexed.byte_starts,
-        ends: lexed.byte_ends
-    }
-}
-
-let before_gap (source: KeptSource) (token: Int): Int =
+let before_gap (source: lexer.ByteTokenRanges) (token: Int): Int =
     if token == 0 { 0 } else { source.ends[token - 1] }
 
 let after_last_lf_byte (bytes: Bytes) (first: Int) (at: Int): Int =
@@ -298,7 +283,7 @@ pub let test_kept_gap_line_end_distinguishes_grouped_lf (): Unit = {
     assert_eq(last_gap_line_boundary(gap, 6, gap.len()), 6);
 }
 
-let keep_end (source: KeptSource) (token: Int) (lines: Bool): Int =
+let keep_end (source: lexer.ByteTokenRanges) (token: Int) (lines: Bool): Int =
     if token == source.starts.len() - 1 { source.bytes.len() }
     else {
         let first = before_gap(source, token);
@@ -310,10 +295,10 @@ let keep_end (source: KeptSource) (token: Int) (lines: Bool): Int =
 // rather than a temporary reformatted version of it. Width emission also keeps
 // protected gaps live, so subsequent columns/continuations use their real text.
 let restore_kept (path: String) (src: String) (out: String) (kept: Array[KeptRange]): String =
-    if kept.is_empty() { out }
+    if kept.is_empty() || src == out { out }
     else {
-        let original = kept_source(path, src);
-        let formatted = kept_source(path, out);
+        let original = lexer.token_byte_ranges(src, path);
+        let formatted = lexer.token_byte_ranges(out, path);
         if original.starts.len() != formatted.starts.len() {
             panic_raw("formatter preservation requires an unchanged token stream");
             src
@@ -321,8 +306,8 @@ let restore_kept (path: String) (src: String) (out: String) (kept: Array[KeptRan
     }
 
 let restore_ranges
-    (original: KeptSource)
-    (formatted: KeptSource)
+    (original: lexer.ByteTokenRanges)
+    (formatted: lexer.ByteTokenRanges)
     (kept: Array[KeptRange])
     (i: Int)
     (at: Int)
