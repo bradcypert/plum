@@ -491,13 +491,18 @@ pub let token_range_gaps (source: String) (path: String) (ranges: Array[TokenRan
         path: path,
         base: 0
     };
-    collect_range_gaps(ctx, source.as_bytes(), ranges, 0, 0, 0, [])
+    collect_range_gaps(ctx, source.as_bytes(), ranges, requested_range(ranges, 0), 0, 0, 0, [])
 }
+
+// Once the last range closes, no further token can match a boundary.
+let requested_range (ranges: Array[TokenRange]) (i: Int): TokenRange =
+    if i < ranges.len() { ranges[i] } else { TokenRange { first: -1, after: -1 } }
 
 let collect_range_gaps
     (ctx: LexContext)
     (bytes: Bytes)
     (ranges: Array[TokenRange])
+    (range: TokenRange)
     (pos: Int)
     (token: Int)
     (first_byte: Int)
@@ -506,9 +511,8 @@ let collect_range_gaps
     let size = bytes.len();
     let start = byte_skip_ws_and_comments(bytes, size, pos);
     let end = byte_lex_token_end(ctx, bytes, size, start);
-    let i = gaps.len();
-    let first = if i < ranges.len() && token == ranges[i].first { pos } else { first_byte };
-    let next = if i < ranges.len() && token == ranges[i].after {
+    let first = if token == range.first { pos } else { first_byte };
+    let next = if token == range.after {
         gaps.push(ByteRangeGaps {
             first_byte: first,
             exit_start: pos,
@@ -521,7 +525,10 @@ let collect_range_gaps
             token_count: token + 1,
             gaps: next
         }
-    } else { collect_range_gaps(ctx, bytes, ranges, end, token + 1, first, next) }
+    } else {
+        let active = if token == range.after { requested_range(ranges, next.len()) } else { range };
+        collect_range_gaps(ctx, bytes, ranges, active, end, token + 1, first, next)
+    }
 }
 
 let byte_keyword_code (bytes: Bytes) (pos: Int) (end: Int) (code: Int): Int =
