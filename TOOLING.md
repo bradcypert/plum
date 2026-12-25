@@ -65,6 +65,11 @@ binding, for example by expanding `{ nmae }` to `{ name: nmae }`.
 For dotted updates, the range covers the unknown path segment. A replacement
 must resolve the full path and avoid a duplicate path or a parent–child
 overlap. Disjoint sibling paths may share a prefix.
+`PRIVATE_TYPE` underlines the inaccessible type path and links to the
+declaration when the source is navigable. It reports the written name
+(including aliases) in `data.name`, the canonical module in
+`data.declaringModule`, and `data.kind` as `struct`, `enum`, `handle`,
+or `native_record`.
 `PRIVATE_FIELD` underlines the inaccessible field and links to its
 declaration when the source is navigable. It includes `data.field`,
 `data.receiverType`, and `data.declaringModule`, plus the full `data.path`

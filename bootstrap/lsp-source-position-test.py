@@ -192,6 +192,7 @@ def check(compiler):
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
     check_type_arity_diagnostics(compiler)
+    check_private_type_diagnostics(compiler)
     check_identifier_diagnostics(compiler)
     check_unresolved_type_annotations(compiler)
     check_field_update_conflicts(compiler)
@@ -1303,6 +1304,96 @@ def check_field_update_conflicts(compiler):
                 assert terminal.returncode == 1 and message in terminal.stdout + terminal.stderr, terminal
                 assert f"main.plum:{line}:{column}" in terminal.stdout + terminal.stderr, terminal
                 path.write_bytes(clean.encode())
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_private_type_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-private-types-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        model = project / "model"
+        model.mkdir(parents=True)
+        scratch.mkdir()
+        path, declaration = project / "main.plum", model / "model.plum"
+        definitions = (
+            'let label (): String = "é😀" struct Secret[T] { value: T }\r\n'
+            "enum Shade { Dark }\r\n"
+            'extern "C" { fn release(raw: Int); }\r\n'
+            "handle Resource { on_drop: release }\r\n"
+            'extern "C" struct Header { value: Int }\r\n'
+            'extern "C" struct Packet { header: Header }\r\n'
+            "let own (s: Secret[Int]) (shade: Shade) (r: Resource) (p: RawPtr[Header]): Unit = ()\r\n"
+            "pub struct Public { pub value: Int }\r\n"
+        )
+        declaration.write_bytes(definitions.encode())
+        clean = "use model as m;\nlet demo (x: m.Public): Unit = ()\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            ('use model as m;\r\nlet label (): String = "😀" '
+             "let demo (x: Array[m . Secret[Int]]): Unit = ()\r\n", "m . Secret", "struct"),
+            ("let demo (x: Secret[Int]): Unit = ()\n", "Secret", "struct"),
+            ("use model as m;\nstruct Wrapper { value: m.Secret }\n", "m.Secret", "struct"),
+            ("use model as m;\nlet demo (): m.Shade = ()\n", "m.Shade", "enum"),
+            ("let demo (x: model.Resource): Unit = ()\n", "model.Resource", "handle"),
+            ("use model as m;\nlet demo (x: m.Resource): Unit = ()\n", "m.Resource", "handle"),
+            ("use model as m;\nlet demo (x: m.Header): Unit = ()\n", "m.Header", "native_record"),
+            ("use model as m;\nlet demo (p: RawPtr[m.Header]): Unit = ()\n", "m.Header", "native_record"),
+            ('use model as m;\nextern "C" struct Outer { header: m.Header }\n', "m.Header", "native_record"),
+            ("use model as m;\nlet size = NativeLayout.size_of[m.Header]()\n", "m.Header", "native_record"),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+            for source, spelling, kind in cases:
+                start = source.index(spelling)
+                end = start + len(spelling)
+                name = spelling.replace(" ", "")
+                leaf = name.rsplit(".", 1)[-1]
+                first = definitions.index(leaf)
+                last = first + len(leaf)
+                data = {"name": name, "kind": kind, "declaringModule": "model"}
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                notice = client.notifications[-1]["params"]
+                assert notice["uri"] == uri(path), notice
+                [editor] = notice["diagnostics"]
+                assert editor["code"] == "PRIVATE_TYPE" and editor["data"] == data, editor
+                assert editor["range"] == {"start": diagnostic_position(source, start),
+                                           "end": diagnostic_position(source, end)}, editor
+                assert path.read_bytes() == clean.encode()
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for key in ("code", "message", "data"):
+                    assert report[key] == editor[key], report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), report
+                [note] = report["related"]
+                loc = note["location"]
+                file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
+                assert file_bytes.endswith(b"/project/model/model.plum"), note
+                assert (loc["start"], loc["end"]) == (first, last), note
+                assert editor["relatedInformation"] == [{
+                    "message": "Type declared here",
+                    "location": {"uri": uri(declaration), "range": {
+                        "start": diagnostic_position(definitions, first),
+                        "end": diagnostic_position(definitions, last),
+                    }},
+                }], editor
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == []
