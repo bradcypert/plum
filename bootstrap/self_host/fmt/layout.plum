@@ -8,7 +8,7 @@ struct LineBreak {
 }
 
 struct Expansion {
-    bytes: Bytes,
+    source: String,
     lines: Array[Int],
     lexed: lexer.LexedSource,
     closes: Map[Int, Int],
@@ -40,7 +40,7 @@ let expand_layout (path: String) (src: String) (kept: Array[KeptRange]): String 
     let closes: Map[Int, Int] = Map.new(());
     let breaks: Map[Int, LineBreak] = Map.new(());
     let x = Expansion {
-        bytes: bytes,
+        source: normalized,
         lines: lexer.source_lf_line_starts(bytes),
         lexed: lexed,
         closes: matching_groups(lexed.tokens, 0, [], closes),
@@ -49,8 +49,7 @@ let expand_layout (path: String) (src: String) (kept: Array[KeptRange]): String 
         newline: if normalized.contains("\r\n") { "\r\n" } else { "\n" }
     };
     expand_items(x, items, 0);
-    let anchors: Map[Int, Int] = Map.new(());
-    render_expansion(x, 0, 0, anchors, 0, "")
+    render_expansion(x)
 }
 
 // Index braces, parentheses and brackets once so nested records and types
@@ -304,55 +303,71 @@ let expand_record (x: Expansion) (open: Int) (compact: Int): Unit =
         }
     }
 
-// Resolve relative indentation while emitting tokens. Every anchor precedes
-// its dependents, including records nested inside fields or callback bodies.
-// The byte cursor stays at the previous token's end in the original source.
-let render_expansion
-    (x: Expansion)
-    (i: Int)
-    (byte_at: Int)
-    (anchors: Map[Int, Int])
-    (indent: Int)
-    (acc: String): String
-=
-    if i >= x.lexed.tokens.len() { acc }
-    else {
+// Resolve anchors in source order, including those inside unchanged runs.
+// Only a changed break interrupts the pending source bytes.
+let render_expansion (x: Expansion): String = {
+    let bytes = x.source.as_bytes();
+    let mut anchors: Map[Int, Int] = Map.new(());
+    let mut indent = 0;
+    let mut gap_byte = 0;
+    let mut run_start = 0;
+    let mut parts: Array[String] = [];
+    for i in 0..x.lexed.tokens.len() {
         let offset = x.lexed.starts[i];
         let previous_end = if i == 0 { 0 } else { x.lexed.ends[i - 1] };
-        let start_byte = lexer.advance_source_units(x.bytes, byte_at, offset - previous_end);
-        let end_byte = lexer.advance_source_units(x.bytes, start_byte, x.lexed.ends[i] - offset);
-        let planned = Map.get(x.breaks.get(), offset);
-        let col = match planned {
+        let token_byte = lexer.advance_source_units(bytes, gap_byte, offset - previous_end);
+        match Map.get(x.breaks.get(), offset) {
             None => {
-                let last = after_last_lf_byte(x.bytes, byte_at, start_byte);
-                if last > byte_at { gap_columns(x.bytes, last, start_byte, 0) } else { indent }
+                let last = after_last_lf_byte(bytes, gap_byte, token_byte);
+                if last > gap_byte {
+                    indent = gap_columns(bytes, last, token_byte, 0);
+                };
             },
-            Some(b) => if b.anchor < 0 { b.indent } else {
-                Map.get(anchors, b.anchor).unwrap_or(indent) + b.indent
+            Some(b) => {
+                indent = if b.anchor < 0 { b.indent } else {
+                    Map.get(anchors, b.anchor).unwrap_or(indent) + b.indent
+                };
+                let gap = expanded_gap_bytes(
+                    bytes,
+                    gap_byte,
+                    token_byte,
+                    indent,
+                    b.blank,
+                    b.closing,
+                    x.newline
+                );
+                if !lexer.source_range_matches(bytes, gap_byte, token_byte, gap) {
+                    let run = lexer.source_byte_text(bytes, run_start, gap_byte);
+                    parts = parts.push(run).push(gap);
+                    run_start = token_byte;
+                };
             },
         };
-        let trivia = match planned {
-            None => lexer.source_byte_text(x.bytes, byte_at, start_byte),
-            Some(b) => expanded_gap_bytes(
-                x.bytes,
-                byte_at,
-                start_byte,
-                col,
-                b.blank,
-                b.closing,
-                x.newline
-            )
+        // Blocks, arms and records all anchor their breaks at an opening brace.
+        if x.lexed.tokens[i] == TokLBrace {
+            anchors = Map.insert(anchors, offset, indent);
         };
-        let tok = lexer.source_byte_text(x.bytes, start_byte, end_byte);
-        render_expansion(
-            x,
-            i + 1,
-            end_byte,
-            Map.insert(anchors, offset, col),
-            col,
-            acc.concat(trivia).concat(tok)
-        )
+        gap_byte = lexer.advance_source_units(bytes, token_byte, x.lexed.ends[i] - offset);
+    };
+    if parts.is_empty() { x.source } else {
+        parts.push(lexer.source_byte_text(bytes, run_start, bytes.len())).concat_all()
     }
+}
+
+pub let test_expansion_preserves_runs_and_nested_anchors (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
+    let prefix = "let f () = call(\r\n    {";
+    let literal = "let x = \"a${grouped_lf}b\"; // note\r\n";
+    let tail = "\r\n) // tail\r\n  ";
+    let src = prefix.concat(" ").concat(literal)
+        .concat(" { let y = 2; y + x } },\r\n    { let z = 3; z }").concat(tail);
+    let expected = prefix.concat("\r\n        ").concat(literal)
+        .concat("        {\r\n            let y = 2;\r\n            y + x\r\n        }\r\n    },")
+        .concat("\r\n    {\r\n        let z = 3;\r\n        z\r\n    }").concat(tail);
+    assert_eq(expand_layout("<test>", src, []), expected);
+    assert_eq(expand_layout("<test>", expected, []), expected);
+}
 
 let trailing_indent (gap: String): Int = {
     let bytes = gap.as_bytes();
