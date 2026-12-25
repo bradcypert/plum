@@ -41,6 +41,7 @@ let byte_line_end (source: ByteLineSource) (line: Int): Int =
 // Both indexes use the same line numbers. Parser offsets count source
 // units; indentation and rendering read bytes from the matching line.
 struct IndentSource {
+    original: String,
     text: ByteLineSource,
     unit_lines: Array[Int],
     unit_len: Int,
@@ -51,6 +52,7 @@ struct IndentSource {
 let indent_source (src: String) (lexed: lexer.LexedSource): IndentSource = {
     let text = byte_line_source(src.as_bytes());
     IndentSource {
+        original: src,
         text: text,
         unit_lines: collect_unit_lines(text, 1, 0, [0]),
         unit_len: lexed.starts[lexed.starts.len() - 1],
@@ -395,7 +397,7 @@ let apply_edits (source: IndentSource) (edits: Array[Edit]) (toks: Array[parser.
     let empty: Map[Int, Int] = Map.new(());
     let candidates: Map[Int, Array[Edit]] = Map.new(());
     let by_line = resolve_lines(source, index_candidates(edits, 0, candidates), 0, empty);
-    walk_lines(source, by_line, toks, 0, false, "")
+    walk_lines(source, by_line, toks)
 }
 
 // A comment run immediately above code inherits its owner's RESOLVED
@@ -496,63 +498,57 @@ let resolve_candidate
         }
     }
 
-// One pass over the source. At the start of each line, either the line
-// has an edit -- in which case its existing indentation is dropped and
-// the wanted indent written instead -- or it is copied untouched.
-// `prev_blank` carries the second opinion: a run of blank lines
-// collapses to one.
-//
-// The corpus is nearly unanimous -- 1,586 runs of a single blank line
-// against two runs of a double -- which is why this is a rule at all
-// rather than a preference. It is also the first rule here that changes
-// something other than leading whitespace, which is why `fmt-check`
-// checks the TOKEN sequence rather than comparing stripped lines.
+// Only indentation and blank-line edits split a source run. Copy the
+// intervening bytes together, including the contents of multiline tokens.
 let walk_lines
     (source: IndentSource)
     (by_line: Map[Int, Int])
-    (toks: Array[parser.ExprSpan])
-    (line: Int)
-    (prev_blank: Bool)
-    (acc: String): String
-=
-    if line >= source.unit_lines.len() { acc }
-    else {
-        let bytes = source.text.bytes;
+    (toks: Array[parser.ExprSpan]): String
+= {
+    let bytes = source.text.bytes;
+    let mut run_start = 0;
+    let mut parts: Array[String] = [];
+    let mut prev_blank = false;
+    for line in 0..source.unit_lines.len() {
         let at = source.text.lines[line];
         let nl = byte_line_end(source.text, line);
         let end = if nl < bytes.len() { nl + 1 } else { nl };
-        let next = line + 1;
-        if at == end { acc }
-        // Literal contents bypass every whitespace rule, including blank
-        // line collapse. They also break runs of source blanks.
-        else if inside_token(toks, 0, source.unit_lines[line]) {
-            walk_lines(
-                source,
-                by_line,
-                toks,
-                next,
-                false,
-                acc.concat(lexer.source_byte_text(bytes, at, end))
-            )
-        }
-        else if blank_line_bytes(bytes, at, nl) {
-            let cr = nl > at && end > nl && lexer.source_ascii_at(bytes, nl - 1) == 13;
-            let start = if cr { nl - 1 } else { nl };
-            let out = if prev_blank { acc } else {
-                acc.concat(lexer.source_byte_text(bytes, start, end))
+        if at < end {
+            let literal = inside_token(toks, 0, source.unit_lines[line]);
+            let blank = !literal && blank_line_bytes(bytes, at, nl);
+            if blank {
+                let cr = nl > at && end > nl && lexer.source_ascii_at(bytes, nl - 1) == 13;
+                let keep_from = if prev_blank { end } else if cr { nl - 1 } else { nl };
+                if keep_from > at {
+                    if run_start < at {
+                        parts = parts.push(lexer.source_byte_text(bytes, run_start, at));
+                    };
+                    run_start = keep_from;
+                };
+            } else if !literal {
+                match Map.get(by_line, line) {
+                    None => (),
+                    Some(indent) => {
+                        let first = indent_end(bytes, at);
+                        if first - at != indent || !only_spaces(bytes, at, first) {
+                            let run = lexer.source_byte_text(bytes, run_start, at);
+                            parts = parts.push(run).push(spaces(indent));
+                            run_start = first;
+                        };
+                    },
+                };
             };
-            walk_lines(source, by_line, toks, next, true, out)
-        } else {
-            let out = match Map.get(by_line, line) {
-                None => acc.concat(lexer.source_byte_text(bytes, at, end)),
-                Some(indent) => {
-                    let prefix = acc.concat(spaces(indent));
-                    prefix.concat(lexer.source_byte_text(bytes, indent_end(bytes, at), end))
-                },
-            };
-            walk_lines(source, by_line, toks, next, false, out)
-        }
+            prev_blank = blank;
+        };
+    };
+    if parts.is_empty() && run_start == 0 { source.original } else {
+        parts.push(lexer.source_byte_text(bytes, run_start, bytes.len())).concat_all()
     }
+}
+
+// A tab is an edit even when it reaches the same column as the wanted spaces.
+let only_spaces (bytes: Bytes) (at: Int) (end: Int): Bool =
+    at == end || (bytes_at_raw(bytes, at) == 32 && only_spaces(bytes, at + 1, end))
 
 // Whitespace to the end of the line, and nothing else.
 let blank_line_bytes (bytes: Bytes) (at: Int) (end: Int): Bool =
@@ -716,6 +712,18 @@ pub let test_byte_indentation_preserves_literal_and_crlf (): Unit = {
     let src = "let f () = {\r\n\t// note\r\n\tlet x = \"${literal}\";\r\n \t x\r\n\t}\r\n \t\r\n\r\n";
     let expected = "let f () = {\r\n    // note\r\n    let x = \"${literal}\";\r\n    x\r\n}\r\n\r\n";
     assert_eq(format_once("<test>", src), expected);
+}
+
+pub let test_indent_runs_preserve_blank_line_boundaries (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped = lexer.source_byte_text(raw, 0, raw.len());
+    let literal = "\"raw\r\n\t\r\n${grouped}q\"";
+    let src = "  \r\n\r\nlet f () = {\r\n \t   let x = ${literal};\r\n\t\t x\r\n}\r\n  \r\n \t\r\n\t";
+    let expected = "\r\nlet f () = {\r\n    let x = ${literal};\r\n    x\r\n}\r\n\r\n";
+    assert_eq(format_once("<test>", src), expected);
+    assert_eq(format_once("<test>", expected), expected);
+    assert_eq(format_once("<test>", "  \r\n\t\n  \t"), "\r\n");
+    assert_eq(format_once("<test>", " \t"), "");
 }
 
 // --- Continuation lines ---
