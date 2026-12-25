@@ -9,6 +9,8 @@ struct WidthLayout {
     kept: Array[KeptRange],
     newline: String,
     out: Ref[String],
+    writing: Ref[Bool],
+
     column: Ref[Int],
     indent: Ref[Int],
 }
@@ -23,14 +25,8 @@ let width_line_over_limit (source: ByteLineSource) (byte: Int): Bool = {
     end - start > 100 && lexer.source_units_in(source.bytes, start, end) > 100
 }
 
-let width_token_text (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
-    lexer.source_byte_text(source.bytes, lexed.byte_starts[i], lexed.byte_ends[i])
-
 let width_gap_start (lexed: lexer.ByteLexedSource) (i: Int): Int =
     if i == 0 { 0 } else { lexed.byte_ends[i - 1] }
-
-let width_trivia (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): String =
-    lexer.source_byte_text(source.bytes, width_gap_start(lexed, i), lexed.byte_starts[i])
 
 let width_gap_has_comment (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Bool = {
     let end = lexed.byte_starts[i];
@@ -78,11 +74,13 @@ let format_width_kept (path: String) (src: String) (kept: Array[KeptRange]): Str
         kept: kept,
         newline: if src.contains("\r\n") { "\r\n" } else { "\n" },
         out: ref(""),
+        writing: ref(false),
+
         column: ref(0),
         indent: ref(0)
     };
     width_range(x, 0, lexed.tokens.len(), -1, false, 0, 0);
-    x.out.get()
+    if x.writing.get() { x.out.get() } else { src }
 }
 
 // Prefix measurements make fit decisions independent of existing line breaks.
@@ -397,71 +395,115 @@ let header_parameters
         }
     }
 
-let width_emit (x: WidthLayout) (text: String): Unit = {
-    // Drop the Ref's alias before appending, so the owned buffer can grow
-    // in place instead of copying the whole output prefix for every token.
-    let prior = x.out.get();
-    x.out.set("");
-    x.out.set(prior.concat(text));
-    if text.contains("\n") {
-        let bytes = text.as_bytes();
-        let end = bytes.len();
-        let last = after_last_lf_byte(bytes, 0, end);
-        x.column.set(lexer.source_units_in(bytes, last, end));
-        x.indent.set(gap_columns(bytes, last, end, 0));
+// The final line of a literal contributes columns but never an indent anchor.
+let width_token (x: WidthLayout) (i: Int): Unit = {
+    if x.writing.get() {
+        width_append(
+            x,
+            lexer.source_byte_text(x.source.bytes, x.lexed.byte_starts[i], x.lexed.byte_ends[i])
+        );
+    };
+    if width_token_has_lf(x.source, x.lexed, i) {
+        let end = x.lexed.byte_ends[i];
+        let last = after_last_lf_byte(x.source.bytes, x.lexed.byte_starts[i], end);
+        x.column.set(lexer.source_units_in(x.source.bytes, last, end));
     } else {
-        x.column.set(x.column.get() + String.char_len(text));
+        x.column.set(x.column.get() + width_token_columns(x.source, x.lexed, i));
     };
 }
 
-// Token text can contain newlines in a literal. Its final line is not source
-// indentation, so it must not supply an anchor for following continuations.
-let width_token (x: WidthLayout) (i: Int): Unit = {
-    let indent = x.indent.get();
-    width_emit(x, width_token_text(x.source, x.lexed, i));
-    x.indent.set(indent)
+// Release the Ref's alias before appending so the buffer can grow in place.
+let width_append (x: WidthLayout) (text: String): Unit = {
+    let prior = x.out.get();
+    x.out.set("");
+    x.out.set(prior.concat(text));
+}
+
+// On the first edit, copy the untouched prefix once. Until then only
+// the byte cursor and layout columns advance.
+let width_replace_gap (x: WidthLayout) (start: Int) (end: Int) (gap: String): Unit = {
+    if x.writing.get() { width_append(x, gap) }
+    else if !lexer.source_range_matches(x.source.bytes, start, end, gap) {
+        x.writing.set(true);
+        x.out.set(lexer.source_byte_text(x.source.bytes, 0, start).concat(gap));
+    };
+}
+
+let width_advance_gap (x: WidthLayout) (bytes: Bytes) (start: Int) (end: Int): Unit = {
+    if start == end { () }
+    else if end == start + 1 && bytes_at_raw(bytes, start) != 10 {
+        x.column.set(x.column.get() + 1);
+    } else {
+        let last = after_last_lf_byte(bytes, start, end);
+        if last > start {
+            x.column.set(lexer.source_units_in(bytes, last, end));
+            x.indent.set(gap_columns(bytes, last, end, 0));
+        } else {
+            x.column.set(x.column.get() + lexer.source_units_in(bytes, start, end));
+        };
+    };
+}
+
+let width_gap_indent (x: WidthLayout) (i: Int): Int = {
+    let end = x.lexed.byte_starts[i];
+    let last = after_last_lf_byte(x.source.bytes, width_gap_start(x.lexed, i), end);
+    gap_columns(x.source.bytes, last, end, 0)
 }
 
 let width_gap
     (x: WidthLayout)
     (i: Int)
-    (gap: String)
     (forced: Int)
     (closing: Bool)
     (shift: Int)
     (inline: Bool): Unit
 = {
+    let bytes = x.source.bytes;
+    let start = width_gap_start(x.lexed, i);
+    let end = x.lexed.byte_starts[i];
     let kept = kept_at(x.kept, i, 0, x.kept.len());
-    match kept {
-        Some(range) if i < range.after || i == x.lexed.tokens.len() - 1 => width_emit(x, gap),
-        _ => {
-            let col = Map.get(x.headers, i).unwrap_or(forced);
-            let formatted = if col >= 0 { expanded_gap(gap, col, false, closing, x.newline) }
-            else if inline && !gap.contains("//") {
-                // An uncommented line break flattens to one space or none.
-                if !gap.contains("\n") { gap }
-                else {
-                    let token_width = width_token_columns(x.source, x.lexed, i);
-                    if x.flat.columns[i + 1] - x.flat.columns[i] == token_width { "" }
-                    else { " " }
-                }
-            }
-            else if shift != 0 && gap.contains("\n") {
-                expanded_gap(
-                    gap,
-                    Int.max(0, trailing_indent(gap) + shift),
-                    false,
-                    closing,
-                    x.newline
-                )
-            } else { gap };
-            let text = match kept {
-                Some(_) => kept_gap_end(gap, formatted),
-                None => formatted,
-            };
-            width_emit(x, text);
-        },
-    }
+    let protected = match kept {
+        Some(range) => i < range.after || i == x.lexed.tokens.len() - 1,
+        None => false,
+    };
+    let col = Map.get(x.headers, i).unwrap_or(forced);
+    let needs_formatting = !protected
+        && (col >= 0 || ((inline || shift != 0) && width_gap_has_lf(x.source, x.lexed, i)));
+    if !needs_formatting {
+        if x.writing.get() {
+            width_append(x, lexer.source_byte_text(bytes, start, end));
+        };
+        width_advance_gap(x, bytes, start, end);
+    } else {
+        let formatted = if col >= 0 {
+            expanded_gap_bytes(bytes, start, end, col, false, closing, x.newline)
+        } else if inline && !width_gap_has_comment(x.source, x.lexed, i) {
+            let token_width = width_token_columns(x.source, x.lexed, i);
+            if x.flat.columns[i + 1] - x.flat.columns[i] == token_width { "" }
+            else { " " }
+        } else if shift != 0 {
+            let indent = Int.max(0, width_gap_indent(x, i) + shift);
+            expanded_gap_bytes(bytes, start, end, indent, false, closing, x.newline)
+        } else { lexer.source_byte_text(bytes, start, end) };
+        let text = match kept {
+            Some(_) => kept_gap_end(lexer.source_byte_text(bytes, start, end), formatted),
+            None => formatted,
+        };
+        width_replace_gap(x, start, end, text);
+        width_advance_gap(x, text.as_bytes(), 0, text.len());
+    };
+}
+
+pub let test_width_preserves_prefix_and_literal_bytes (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped = lexer.source_byte_text(raw, 0, raw.len());
+    let tail = " // tail\r\n  ";
+    let src = "f(\"a${grouped}b\", 2)".concat(tail);
+    let expected = "f(\r\n    \"a${grouped}b\",\r\n    2\r\n)".concat(tail);
+    assert_eq(format_width_kept("<test>", src, []), expected);
+    assert_eq(format_width_kept("<test>", expected, []), expected);
+    let flat = "f(\r\n a,\r\n b\r\n)".concat(tail);
+    assert_eq(format_width_kept("<test>", flat, []), "f(a, b)".concat(tail));
 }
 
 // A closure's parameter commas are not argument separators. A pipe following
@@ -555,7 +597,6 @@ let width_range
             let tok = x.lexed.tokens[i];
             let chain = method_dot(x, i, end)
                 || (chain_operator(tok) && !operand_position(x, i, start));
-            let gap = width_trivia(x.source, x.lexed, i);
             if chain && chain_indent < 0 {
                 chain_indent = x.indent.get() + 4;
             };
@@ -565,19 +606,22 @@ let width_range
                     + x.flat.suffix[x.lexed.tokens.len() - link]
             } else { 0 };
             let multiline_link = link > i && x.flat.hard[link] != x.flat.hard[i + 1];
+            let gap_len = if chain { x.lexed.byte_starts[i] - width_gap_start(x.lexed, i) } else {
+                0
+            };
             let break_chain = chain && i >= compact_until
                 && (
-                    gap.contains("\n") || multiline_link || x.column.get() + gap.len() + size
-                        > 100
+                    multiline_link || width_gap_has_lf(x.source, x.lexed, i)
+                        || x.column.get() + gap_len + size > 100
                 );
             width_gap(
                 x,
                 i,
-                gap,
                 if next_indent >= 0 { next_indent }
-                else if tok == TokElse && !if_indents.is_empty() && gap.contains("\n") {
-                    if_indents[if_indents.len() - 1]
-                }
+                else if tok == TokElse && !if_indents.is_empty()
+                    && width_gap_has_lf(x.source, x.lexed, i) {
+                        if_indents[if_indents.len() - 1]
+                    }
                 else if break_chain { chain_indent } else { -1 },
                 false,
                 expression_shift,
@@ -619,7 +663,6 @@ let width_range
                     width_gap(
                         x,
                         close,
-                        width_trivia(x.source, x.lexed, close),
                         if wrap { anchor } else { -1 },
                         true,
                         expression_shift,
@@ -634,18 +677,17 @@ let width_range
                     };
                     for p in i..(Int.min(close + 1, end)) {
                         if p != i {
-                            let gap = width_trivia(x.source, x.lexed, p);
-                            width_gap(x, p, gap, -1, false, shift, p < compact_until);
+                            width_gap(x, p, -1, false, shift, p < compact_until);
                         };
                         width_token(x, p);
                     };
                     at = Int.min(close + 1, end);
                     if at < end {
-                        let body_gap = width_trivia(x.source, x.lexed, at);
-                        if at == compact_until || (body_gap.contains("\n") && at >= compact_until) {
-                            next_indent = x.indent.get() + 4;
-                            expression_shift = next_indent - trailing_indent(body_gap);
-                        };
+                        if at == compact_until
+                            || (width_gap_has_lf(x.source, x.lexed, at) && at >= compact_until) {
+                                next_indent = x.indent.get() + 4;
+                                expression_shift = next_indent - width_gap_indent(x, at);
+                            };
                     };
                 } else {
                     width_token(x, i);
