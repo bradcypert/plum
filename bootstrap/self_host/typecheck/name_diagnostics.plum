@@ -157,13 +157,11 @@ let type_declaration_location
     }
 
 let fail_ambiguous_type
-    (ctx: TyContext)
-    (viewer: String)
-    (site: TypeUseSite)
+    (source: parser.TypeName)
     (candidates: Array[TypeCandidate])
-    (message: String): Unit
+    (message: String)
+    (accepts: (String) -> Bool): Unit
 = {
-    let source = site.source;
     let name = parser.join_dot(source.segments);
     let sorted = Array.sort_by(candidates, |a: TypeCandidate, b: TypeCandidate| a.name <= b.name);
     let mut names = [];
@@ -187,7 +185,7 @@ let fail_ambiguous_type
             let unique = i + 1 == sorted.len() || sorted[i + 1].name != identity;
             if unique && diagnostic.navigable_source_path(source.source_path) && source.start >= 0
                 && source.end > source.start
-                && candidate_fits(ctx, viewer, identity, site.arity, site.usage) {
+                && accepts(identity) {
                     match candidate_spelling(source.source_path, identity, name) {
                         Some(written) => {
                             fixes = fixes.push(replacement_fix(source.start, source.end, written));

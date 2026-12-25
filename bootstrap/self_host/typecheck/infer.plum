@@ -1893,7 +1893,7 @@ let infer_expr_inner
             close
         ),
         EFor(pattern, iter, body) => infer_for(p2, state, env, acc, pattern, iter, body),
-        EStructLit(path, fields, spread, close) => infer_struct_lit(
+        EStructLit(path, fields, spread, close) => infer_struct_lit_expected(
             p2,
             state,
             env,
@@ -1901,7 +1901,8 @@ let infer_expr_inner
             path,
             fields,
             spread,
-            close
+            close,
+            None
         ),
         // Explicit type arguments are supported by dedicated direct calls
         // such as channel[T]() and RawPtr.from_address[T](address). The
@@ -6487,34 +6488,33 @@ let infer_for
 let check_loop_pattern (pattern: TPattern): Unit =
     if pattern_is_binding(pattern) { () } else { fail_tc("for-loop pattern must be a binding") }
 
-let infer_struct_lit
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (path: Array[String])
-    (fields0: Array[parser.FieldInitNode])
-    (spread: Option[parser.PExpr])
-    (close: Int): InferResult
-=
-    infer_struct_lit_expected(p2, state, env, acc, path, fields0, spread, close, None)
-
 let infer_struct_lit_expected
     (p2: Program2)
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (path: Array[String])
+    (path: parser.TypeName)
     (fields0: Array[parser.FieldInitNode])
     (spread: Option[parser.PExpr])
     (close: Int)
     (expected: Option[ITy]): InferResult
 = {
-    let name = if path.len() == 1 { path[0] } else { rewrite_type_path(parser.join_dot(path)) };
-    if Option.is_some(best_native_record_named(p2.ctx, p2.current, name)) {
+    let name = rewrite_type_path(parser.join_dot(path.segments));
+    let identity = select_type_name(p2.ctx, p2.current, name, AtLiteral(
+        path,
+        |candidate|
+            literal_choice(p2, state, env, acc, candidate, fields0, spread, expected)
+    ));
+    if Option.is_some(
+        Option.and_then(identity, |qname| find_native_record(p2.ctx.native_records, qname))
+    ) {
         fail_tc("native record ${name} cannot be built with a struct literal");
     };
-    check_struct_named(p2.ctx, p2.current, name);
+    let selected = Option.and_then(identity, |qname| find_struct(p2.ctx, qname));
+    match selected {
+        Some(info) => check_type_visible(p2.current, info.module, info.is_pub, "struct", name),
+        None => (),
+    };
     // A handle is registered as a zero-field struct so that every
     // existing name-resolution path works on it. That makes `File {}`
     // parse and check as an empty struct literal -- and it would
@@ -6528,13 +6528,16 @@ let infer_struct_lit_expected
                 .concat(".from_raw(n) inside an `unsafe` block")
         )
     } else { () };
-    match best_struct(p2.ctx, p2.current, name) {
+    match selected {
         Some(info) => {
             let dotted = Array.any(fields0, |field| !Array.is_empty(field.extra_path));
             check_field_update_conflicts(fields0, dotted);
             let fr = fresh_list(state, info.generics.len());
             let lit_ty = ITStruct(info.name, fr.tys);
-            let contextual = seed_expected_result(acc, lit_ty, expected);
+            let contextual = match expected {
+                Some(ITStruct(_, _)) => seed_expected_result(acc, lit_ty, expected),
+                _ => acc,
+            };
             let seeded = seed_struct_spread(env, contextual, lit_ty, fr.tys, spread);
             match spread {
                 Some(base) if dotted =>

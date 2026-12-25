@@ -708,7 +708,12 @@ struct TypeUseSite {
     arity: Option[Int]
 }
 
-enum TypeLookup { Unpositioned, Speculative, AtType(TypeUseSite) }
+enum TypeLookup {
+    Unpositioned,
+    Speculative,
+    AtType(TypeUseSite),
+    AtLiteral(parser.TypeName, (String) -> Bool)
+}
 
 // Speculative lookup skips ambiguous candidates and preserves the original error.
 let select_type_name
@@ -742,7 +747,18 @@ let select_type_name
                 match lookup {
                     Speculative => (),
                     Unpositioned => fail_ctx(message),
-                    AtType(site) => fail_ambiguous_type(ctx, viewer, site, found.visible, message),
+                    AtType(site) => fail_ambiguous_type(
+                        site.source,
+                        found.visible,
+                        message,
+                        |identity| candidate_fits(ctx, viewer, identity, site.arity, site.usage)
+                    ),
+                    AtLiteral(source, accepts) => fail_ambiguous_type(
+                        source,
+                        found.visible,
+                        message,
+                        accepts
+                    ),
                 };
                 None
             } else if Array.is_empty(found.visible) { found.hidden }

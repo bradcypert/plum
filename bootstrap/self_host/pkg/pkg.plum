@@ -317,10 +317,10 @@ let not_data (path: String) (what: String): Unit =
 
 let to_manifest (path: String) (src: String) (e: parser.PExpr): Manifest = match e {
     EStructLit(lit_path, fields, _, _) => {
-        if last_segment(lit_path) != "Package" {
+        if last_segment(lit_path.segments) != "Package" {
             fail(
                 path,
-                "a manifest is one `Package { .. }`, but this one is `${last_segment(lit_path)}`"
+                "a manifest is one `Package { .. }`, but this one is `${last_segment(lit_path.segments)}`"
             )
         };
         reject_unknown(
@@ -500,10 +500,10 @@ let name_offset (fields: Array[parser.FieldInitNode]) (i: Int): Int =
 
 let dep_of (path: String) (e: parser.PExpr): Dep = match e {
     EStructLit(lit_path, fields, _, _) => {
-        if last_segment(lit_path) != "Dep" {
+        if last_segment(lit_path.segments) != "Dep" {
             fail(
                 path,
-                "every entry in `deps` is a `Dep { .. }`, but this one is `${last_segment(lit_path)}`"
+                "every entry in `deps` is a `Dep { .. }`, but this one is `${last_segment(lit_path.segments)}`"
             )
         };
         reject_unknown(

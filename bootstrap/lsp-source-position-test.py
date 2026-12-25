@@ -1377,9 +1377,15 @@ def check_ambiguous_type_names(compiler):
         definitions = {
             "left": 'let caption (): String = "é😀" pub struct Shade { pub value: Int }\r\n'
                     'pub struct Box[T] { pub value: T }\r\n'
+                    'pub struct Pair { pub n: Int, pub label: String }\r\n'
+                    'pub struct Cell { pub x: Int, pub y: Int }\r\n'
+                    'pub struct View[T] { pub item: Cell, pub value: T }\r\n'
                     'pub extern "C" struct Header { pub id: U32 }\r\n',
             "right": 'pub enum Shade { Dark }\n'
                      'pub enum Box { Empty }\n'
+                     'pub struct Pair { pub n: Int, pub label: String }\n'
+                     'pub struct Cell { pub x: Int, y: Int }\n'
+                     'pub struct View[T] { pub item: Cell, pub value: T }\n'
                      'pub extern "C" struct Header { other: U32 }\n',
             "third": 'pub handle Shade { on_drop: release }\n'
                      'extern "C" { fn release(raw: Int); }\n'
@@ -1397,6 +1403,9 @@ def check_ambiguous_type_names(compiler):
         shades = ["left.Shade", "right.Shade", "third.Shade"]
         headers = ["left.Header", "right.Header", "third.Header"]
         boxes = ["left.Box", "right.Box"]
+        pairs = ["left.Pair", "right.Pair"]
+        cells = ["left.Cell", "right.Cell"]
+        views = ["left.View", "right.View"]
         cases = (
             ('let caption (): String = "😀" let demo (x: Array[Shade]): Unit = ()\r\n',
              shades, shades),
@@ -1414,6 +1423,50 @@ def check_ambiguous_type_names(compiler):
             ("let align = NativeLayout.align_of[Header]()\n", headers, headers[:2]),
             ('let off = NativeLayout.offset_of[Header]("id")\n', headers, headers[:1]),
             ('let off = NativeLayout.offset_of[Header]("other")\n', headers, []),
+            ('let caption (): String = "😀" let demo () = Shade { value: 1 }\r\n', shades, shades[:1]),
+            ("use right as left;\nuse left as l;\nlet demo () = Shade { value: 1 }\n",
+             shades, ["l.Shade"]),
+            ("let demo () = Shade {}\n", shades, []),
+            ("let demo () = Shade { value: true }\n", shades, []),
+            ("let demo () = Header { value: 1 }\n", headers, []),
+            ('let demo (n: Int) = Pair { n, label: "ok" }\n', pairs, pairs),
+            ('let n: Int = 1\nlet demo () = Pair { n, label: "ok" }\n', pairs, pairs),
+            ('let demo (n: Int) = Pair { n: n + 1, label: "ok" }\n', pairs, pairs),
+            ('let base = left.Pair { n: 1, label: "ok" }\n'
+             'let demo () = Pair { n: 2, ..base }\n', pairs, pairs[:1]),
+            ('let demo () = |base| Pair { n: 2, ..base }\n', pairs, []),
+            ('let demo (): left.Pair = Pair { n: 1, label: "ok" }\n', pairs, pairs[:1]),
+            ('let demo (): Int = Pair { n: 1, label: "ok" }\n', pairs, []),
+            ('let demo (): left.Pair = { Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
+            ('let demo (): Array[left.Pair] = [Pair { n: 1, label: "ok" }]\n', pairs, pairs[:1]),
+            ('let convert (x: Int): Int = x\n'
+             'let demo () = |x| Pair { n: convert(x), label: x }\n', pairs, []),
+            ('let demo () = Pair { n: 1 }\n', pairs, []),
+            ('let demo () = Pair { n: 1, label: "ok", other: 2 }\n', pairs, []),
+            ('let demo (base: right.Pair) = Pair { n: 2, ..base }\n', pairs, pairs[1:]),
+            ('let demo (base: left.Pair) = Pair { ..base }\n', pairs, pairs[:1]),
+            ('let demo () = Pair { n: 2, ..left.Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
+            ('let demo (base: Int) = Pair { n: 2, ..base }\n', pairs, []),
+            ('let demo (base: left.Pair) = Pair { n: 1, n: 2, ..base }\n', pairs, []),
+            ('let demo () = Cell { x: 1, y: 2 }\n', cells, cells[:1]),
+            ('let demo (base: right.Cell) = Cell { y: 2, ..base }\n', cells, []),
+            ('let demo (base: left.View[Int]) = View { item.x: 2, item.y: 3, ..base }\n', views, views[:1]),
+            ('let demo (base: right.View[Int]) = View { item.x: 2, ..base }\n', views, views[1:]),
+            ('let demo (base: right.View[Int]) = View { item.y: 2, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { item.x: 2, item.x: 3, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { item: base.item, item.x: 3, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { item.z: 2, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { value.x: 2, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { value: "x", ..base }\n', views, []),
+            ('let demo () = View { item.x: 2 }\n', views, []),
+            ('let demo () = Box { value: 1 }\n', boxes, boxes[:1]),
+            ('let demo (base: left.Box[U8]) = Box { value: 2, ..base }\n', boxes, boxes[:1]),
+            ('let make (): left.Box[U8] = left.Box { value: 1 }\n'
+             'let demo () = Box { value: 2, ..make() }\n', boxes, []),
+            ('let demo (n: U8) = Box { value: n, ..left.Box { value: 2 } }\n', boxes, []),
+            ('let demo (n: U8) = Box { value: 1, ..left.Box { value: n } }\n', boxes, []),
+            ('let make (): left.Pair = left.Pair { n: 1, label: "ok" }\n'
+             'let demo () = Pair { n: 2, ..make() }\n', pairs, pairs[:1]),
         )
         clean = "struct Shade {}\nlet demo (x: Shade): Unit = ()\n"
         path.write_bytes(clean.encode())
@@ -1452,7 +1505,9 @@ def check_ambiguous_type_names(compiler):
             for index, (source, candidates, choices) in enumerate(cases):
                 version = 2 * index + 1
                 name = candidates[0].split(".")[1]
-                start = source.index(name)
+                start = source.index(name, source.rfind("let demo")) if "let demo" in source else source.index(name)
+                if source[start - 1] == ".":
+                    start = source.index(name, start + len(name))
                 end = start + len(name)
                 span = {"start": diagnostic_position(source, start),
                         "end": diagnostic_position(source, end)}
@@ -1485,7 +1540,7 @@ def check_ambiguous_type_names(compiler):
                 fixes = [{"title": f"Replace with `{choice}`",
                           "edits": [{"start": start, "end": end, "text": choice}]} for choice in choices]
                 if len(fixes) == 1:
-                    assert report["fix"] == fixes[0] and "fixes" not in report, report
+                    assert report.get("fix") == fixes[0] and "fixes" not in report, (source, report)
                 elif fixes:
                     assert report["fixes"] == fixes and "fix" not in report, report
                 else:

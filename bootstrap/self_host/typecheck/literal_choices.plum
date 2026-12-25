@@ -1,0 +1,324 @@
+use parser;
+
+// A failed candidate must leave inference and diagnostics untouched. Use the
+// current bindings and a private substitution to check each possible edit.
+struct LiteralCheck {
+    program: Program2,
+    env: TyEnv,
+    state: Ref[FreshState],
+    subst: Subst
+}
+
+let literal_choice
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (identity: String)
+    (fields: Array[parser.FieldInitNode])
+    (spread: Option[parser.PExpr])
+    (expected: Option[ITy]): Bool
+= {
+    let check = LiteralCheck {
+        program: p2,
+        state: ref(state),
+        env: env,
+        subst: acc
+    };
+    Option.is_some(check_literal_choice(check, identity, fields, spread, expected))
+}
+
+let check_literal_choice
+    (check: LiteralCheck)
+    (identity: String)
+    (fields: Array[parser.FieldInitNode])
+    (spread: Option[parser.PExpr])
+    (expected: Option[ITy]): Option[(ITy, Subst)]
+=
+    match find_struct(check.program.ctx, identity) {
+        Some(info) if !info.is_handle
+            && type_is_visible(check.program.current, info.module, info.is_pub)
+            && Result.is_ok(try_index_field_writes(fields, -1)) => {
+                let fresh = fresh_list(check.state.get(), info.generics.len());
+                check.state.set(fresh.state);
+                let ty = ITStruct(info.name, fresh.tys);
+                let initial = match expected {
+                    Some(want) => choice_unify(check.subst, ty, want),
+                    None => Some(check.subst),
+                };
+                let complete = Option.is_some(spread)
+                    || (
+                        fields.len() == info.fields.len()
+                            && Array.all(fields, |field| Array.is_empty(field.extra_path))
+                    );
+                if !complete { None }
+                else {
+                    Option.and_then(initial, |s| {
+                        let seeded = seed_struct_spread(check.env, s, ty, fresh.tys, spread);
+                        let writes = check_literal_writes(
+                            LiteralCheck { subst: seeded, ..check },
+                            info,
+                            fresh.tys,
+                            fields,
+                            spread
+                        );
+                        Option.map(writes, |result| (subst_apply(result, ty), result))
+                    })
+                }
+            },
+        _ => None,
+    }
+
+// Match inference order. Only a known local can seed the writes; a computed
+// base is inferred after the first dotted write, or after all flat writes.
+let check_literal_writes
+    (check: LiteralCheck)
+    (info: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldInitNode])
+    (spread: Option[parser.PExpr]): Option[Subst]
+= {
+    let ty = ITStruct(info.name, args);
+    let mut pending = spread;
+    let mut valid = Some(check.subst);
+    for field in fields {
+        match valid {
+            Some(s) => {
+                let current = Array.map(args, |arg| subst_apply(s, arg));
+                valid = match resolve_update_path(
+                    check.program,
+                    info,
+                    current,
+                    update_path(field),
+                    []
+                ) {
+                    UpdatePathResolved(steps) => check_literal_value(
+                        LiteralCheck { subst: s, ..check },
+                        field.value,
+                        steps[steps.len() - 1].ty
+                    ),
+                    _ => None,
+                };
+                if !Array.is_empty(field.extra_path) && Option.is_some(pending) {
+                    valid = check_literal_spread(check, valid, pending, ty);
+                    pending = None;
+                };
+            },
+            None => (),
+        };
+    };
+    check_literal_spread(check, valid, pending, ty)
+}
+
+let check_literal_spread
+    (check: LiteralCheck)
+    (valid: Option[Subst])
+    (spread: Option[parser.PExpr])
+    (ty: ITy): Option[Subst]
+=
+    match (valid, spread) {
+        (Some(s), Some(base)) => {
+            let context = LiteralCheck { subst: s, ..check };
+            match base {
+                EStructLit(path, fields, inner, _) => {
+                    match check_nested_literal(context, path, fields, inner, None) {
+                        Some((actual, result)) => choice_unify(result, actual, ty),
+                        None => None,
+                    }
+                },
+                ECall(EIdent(name, _), args, _, _) => check_literal_call(context, name, args, ty),
+                _ => match literal_value_type(context, base) {
+                    Some(actual) => match subst_apply(s, actual) {
+                        ITStruct(_, _) => choice_unify(s, actual, ty),
+                        _ => None,
+                    },
+                    None => None,
+                },
+            }
+        },
+        _ => valid,
+    }
+
+let check_nested_literal
+    (check: LiteralCheck)
+    (path: parser.TypeName)
+    (fields: Array[parser.FieldInitNode])
+    (spread: Option[parser.PExpr])
+    (expected: Option[ITy]): Option[(ITy, Subst)]
+= {
+    let name = rewrite_type_path_at(path.source_path, parser.join_dot(path.segments));
+    Option.and_then(
+        select_type_name(check.program.ctx, check.program.current, name, Speculative),
+        |identity| check_literal_choice(check, identity, fields, spread, expected)
+    )
+}
+
+let choice_unify (acc: Subst) (actual: ITy) (expected: ITy): Option[Subst] =
+    match unify(subst_apply(acc, actual), subst_apply(acc, expected)) {
+        Ok(s) => Some(subst_compose(s, acc)),
+        Err(_) => None,
+    }
+
+// Only use evidence that can be checked without invoking fatal inference.
+// In particular, an unknown spread cannot establish a nominal identity.
+let check_literal_value
+    (check: LiteralCheck)
+    (value: parser.PExpr)
+    (expected: ITy): Option[Subst]
+= {
+    let want = subst_apply(check.subst, expected);
+    match value {
+        EInt(text, _) => check_literal_integer(check.subst, text, want),
+        EUnary(UNeg, EInt(text, _)) => check_literal_integer(check.subst, "-".concat(text), want),
+        EStructLit(path, fields, spread, _) =>
+            match check_nested_literal(check, path, fields, spread, Some(want)) {
+                Some((_, result)) => Some(result),
+                None => None,
+            },
+        ECall(EIdent(name, _), args, _, _) => check_literal_call(check, name, args, want),
+        ETuple(values) if Array.is_empty(values) => choice_unify(check.subst, ITUnit, want),
+        ETuple(values) => match want {
+            ITTuple(types) => check_literal_values(check, values, types),
+            _ => None,
+        },
+        EArray(values) => match want {
+            ITStruct("Array", args) if args.len() == 1 =>
+                check_literal_values(check, values, Array.map(values, |_value| args[0])),
+            _ => None,
+        },
+        _ => Option.and_then(
+            literal_value_type(check, value),
+            |ty| choice_unify(check.subst, ty, want)
+        ),
+    }
+}
+
+let check_literal_call
+    (check: LiteralCheck)
+    (name: String)
+    (args: Array[parser.CallArgument])
+    (want: ITy): Option[Subst]
+=
+    if has_value_binding(check.program, check.env, name) { None }
+    else {
+        match find_sig(check.program, name) {
+            Some(sig) if Array.is_empty(sig.generics) && !sig.is_extern
+                && !is_explicit_unsafe_call(sig) => match sig.ret {
+                    KnownReturn(ret) if uses_unit_shorthand(sig.params, args.len()) =>
+                        choice_unify(check.subst, ret, want),
+                    KnownReturn(ret) => {
+                        let checked = check_literal_values(
+                            check,
+                            Array.map(args, |arg| arg.value),
+                            sig.params
+                        );
+                        Option.and_then(checked, |s| choice_unify(s, ret, want))
+                    },
+                    _ => None,
+                },
+            _ => None,
+        }
+    }
+
+let check_literal_integer (acc: Subst) (text: String) (want: ITy): Option[Subst] = {
+    let kind = Option.unwrap_or(integer_kind(want), IntegerI64);
+    let ty = if kind == IntegerI64 { ITInt } else { ITInteger(kind) };
+    if Option.is_some(integer_literal_bits(kind, text)) { choice_unify(acc, ty, want) }
+    else { None }
+}
+
+let check_literal_values
+    (check: LiteralCheck)
+    (values: Array[parser.PExpr])
+    (types: Array[ITy]): Option[Subst]
+= {
+    let mut result = if values.len() == types.len() { Some(check.subst) } else { None };
+    for i in 0..values.len() {
+        match result {
+            Some(s) => {
+                result = check_literal_value(
+                    LiteralCheck { subst: s, ..check },
+                    values[i],
+                    types[i]
+                );
+            },
+            None => (),
+        };
+    };
+    result
+}
+
+let literal_value_type (check: LiteralCheck) (value: parser.PExpr): Option[ITy] =
+    match value {
+        EInt(text, _) if Option.is_some(integer_literal_bits(IntegerI64, text)) => Some(ITInt),
+        EBool(_) => Some(ITBool),
+        EStr(_) => Some(ITStr),
+        EFloat(_) => Some(ITFloat),
+        EIdent(name, _) => match tyenv_lookup(check.env, name) {
+            Some(binding) => Some(subst_apply(check.subst, binding.ty)),
+            None => match find_global_def(check.program, name) {
+                Some(global) => literal_global_type(check, global),
+                None => None,
+            },
+        },
+        EBinary(op, lhs, rhs) if integer_arithmetic(op) => {
+            match (literal_value_type(check, lhs), literal_value_type(check, rhs)) {
+                (Some(ITInt), Some(ITInt)) => Some(ITInt),
+                (Some(ITFloat), Some(ITFloat)) => Some(ITFloat),
+                _ => None,
+            }
+        },
+        EField(base, name, _) => match literal_value_type(check, base) {
+            Some(ITStruct(owner, args)) => match find_struct(check.program.ctx, owner) {
+                Some(info) => match find_field_template(info.fields, name) {
+                    Some(field) if type_is_visible(check.program.current, info.module, field.is_pub) =>
+                        Some(instantiate_template(info.generics, args, field.ty)),
+                    _ => None,
+                },
+                None => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+
+// Only inspect simple global initializers in their own scope. An annotation
+// can change their inferred type, so require agreement for annotated values.
+let literal_global_type (check: LiteralCheck) (global: GlobalDef): Option[ITy] = {
+    let scope = declaration_scope(check.program, global.module, global.path, global.index);
+    let context = LiteralCheck {
+        program: scope,
+        env: tyenv_empty(()),
+        ..check
+    };
+    let actual = match global.def.body {
+        EStructLit(path, fields, spread, _) => match check_nested_literal(
+            context,
+            path,
+            fields,
+            spread,
+            None
+        ) {
+            Some((ty, _)) => Some(ty),
+            None => None,
+        },
+        EInt(_, _) | EBool(_) | EStr(_) | EFloat(_) => literal_value_type(context, global.def.body),
+        _ => None,
+    };
+    match (global.def.ret_ty, actual) {
+        (None, _) => actual,
+        (Some(TyPath(path)), Some(ty)) => {
+            let name = rewrite_type_path_at(global.path, parser.join_dot(path.segments));
+            match ty {
+                ITInt if canonical_primitive_name(name) == "Int" => actual,
+                ITFloat if name == "Float" => actual,
+                ITStr if name == "String" => actual,
+                ITBool if name == "Bool" => actual,
+                ITStruct(owner, _) if select_type_name(scope.ctx, global.module, name, Speculative)
+                    == Some(owner) => actual,
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}

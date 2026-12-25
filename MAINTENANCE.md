@@ -899,7 +899,9 @@ Worth knowing before you "fix" them:
   prelude precedence before collecting visible fallback candidates. Only
   positioned type uses report `AMBIGUOUS_TYPE_NAME`. Speculative lookups
   for spelling suggestions skip ambiguous names. Keep the candidate list
-  independent of which choices can be used as edits.
+  independent of which choices can be used as edits. Struct literals keep
+  their parsed type name span. Their fix checks reuse field path resolution
+  and the write index with a separate substitution for each candidate.
 - **Marking a `pub struct`'s fields is not automatic.** `Map`, `Set`
   and `MapEntry` keep private fields on purpose; every other prelude
   and compiler struct had its fields opened when this landed. If you
