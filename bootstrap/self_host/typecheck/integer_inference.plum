@@ -139,6 +139,7 @@ let infer_expected_with_context
                 Some(expected),
                 defer_mismatch
             ),
+            EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, Some(expected)),
             ESelect(arms, _) => infer_select(
                 p2,
                 state,
@@ -197,7 +198,7 @@ let infer_expected_with_context
                     infer_expected_closure(p2, state, env, acc, e, ptys, ret, defer_mismatch),
                 _ => infer_expr(p2, state, env, acc, e),
             },
-            ECall(callee, args, receiver, close) => {
+            ECall(callee, args, receiver, close, _) => {
                 let path = err_path(());
                 let r = infer_call_expected(
                     p2,

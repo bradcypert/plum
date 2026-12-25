@@ -1442,6 +1442,13 @@ def check_ambiguous_type_names(compiler):
              pairs, pairs[:1]),
             ('let demo (rx: Receiver[Int]): left.Pair = select { v = rx => Pair { n: 1, label: "ok" } }\n',
              pairs, pairs[:1]),
+            ('let demo (rx: Receiver[Int]) = select { v = rx => left.Pair { n: 1, label: "ok" }, '
+             'else => Pair { n: 2, label: "ok" } }\n', pairs, pairs[:1]),
+            ('let demo (): left.Pair = [Pair { n: 1, label: "ok" }][0]\n', pairs, pairs[:1]),
+            ('let take (p: left.Pair): Unit = ()\n'
+             'let demo () = take([Pair { n: 1, label: "ok" }][0])\n', pairs, pairs[:1]),
+            ('let demo (p: left.Pair): Array[left.Pair] = [Pair { n: 1, label: "ok" }].push(p).push(p)\n',
+             pairs, pairs[:1]),
             ('let demo (): Array[left.Pair] = if true { [] } else { [Pair { n: 1, label: "ok" }] }\n',
              pairs, pairs[:1]),
             ('let consume (f: (Bool) -> Array[left.Pair]): Array[left.Pair] = f(true)\n'

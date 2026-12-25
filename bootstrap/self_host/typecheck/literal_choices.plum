@@ -126,7 +126,12 @@ let check_literal_spread
                         None => None,
                     }
                 },
-                ECall(EIdent(name, _), args, _, _) => check_literal_call(context, name, args, ty),
+                ECall(EIdent(name, _), args, _, _, _) => check_literal_call(
+                    context,
+                    name,
+                    args,
+                    ty
+                ),
                 _ => match literal_value_type(context, base) {
                     Some(actual) => match subst_apply(s, actual) {
                         ITStruct(_, _) => choice_unify(s, actual, ty),
@@ -175,7 +180,7 @@ let check_literal_value
                 Some((_, result)) => Some(result),
                 None => None,
             },
-        ECall(EIdent(name, _), args, _, _) => check_literal_call(check, name, args, want),
+        ECall(EIdent(name, _), args, _, _, _) => check_literal_call(check, name, args, want),
         ETuple(values) if Array.is_empty(values) => choice_unify(check.subst, ITUnit, want),
         ETuple(values) => match want {
             ITTuple(types) => check_literal_values(check, values, types),

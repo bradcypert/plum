@@ -1860,7 +1860,7 @@ let infer_expr_inner
         ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, offset) => infer_field(p2, state, env, acc, base, name, offset),
-        ECall(callee, args, receiver, close) => infer_call(
+        ECall(callee, args, receiver, close, _) => infer_call(
             p2,
             state,
             env,
@@ -1921,7 +1921,7 @@ let infer_expr_inner
             fail_tc("type inference not yet implemented for this expression form");
             ir_unsupported(acc, state, "generic instantiation")
         },
-        EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx),
+        EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, None),
         EArray(elems) => infer_array_lit(p2, state, env, acc, elems),
         EClosure(params, body, scope) => {
             let fr = fresh_list(state, params.len());
@@ -1968,7 +1968,7 @@ let infer_expr_for_return
     (expected: ITy): InferResult
 =
     match e {
-        ECall(EField(EIdent("Array", _), "fold", _), args, _, _)
+        ECall(EField(EIdent("Array", _), "fold", _), args, _, _, _)
             if args.len() == 3 && !has_value_binding(p2, env, "Array") =>
             infer_array_fold_expected(
                 p2,
@@ -2353,9 +2353,11 @@ let infer_index
     (env: TyEnv)
     (acc: Subst)
     (base: parser.PExpr)
-    (idx: parser.PExpr): InferResult
+    (idx: parser.PExpr)
+    (expected: Option[ITy]): InferResult
 = {
-    let br = infer_expr(p2, state, env, acc, base);
+    let array_hint = Option.map(expected, |element| ITStruct("Array", [element]));
+    let br = infer_optional_expected_value(p2, state, env, acc, base, array_hint, true);
     let elem_fresh = fresh(br.state);
     let s1 = match unify(subst_apply(br.subst, br.ty), ITStruct("Array", [elem_fresh.ty])) {
         Ok(s) => subst_compose(s, br.subst),
@@ -6967,7 +6969,11 @@ let infer_select_arms
     else {
         // Same as `match`: an arm's errors belong to the arm.
         set_stmt_pos(arms[i].start);
-        let a = infer_select_arm(p2, state, env, acc, arms[i], expected, defer_mismatch);
+        let hint = match result_ty {
+            Some(ty) => Some(branch_hint(expected, ty, acc)),
+            None => expected,
+        };
+        let a = infer_select_arm(p2, state, env, acc, arms[i], hint, defer_mismatch);
         let result = unify_branch_result(result_ty, a.ty, a.subst, "`select` arms: ");
         infer_select_arms(
             p2,

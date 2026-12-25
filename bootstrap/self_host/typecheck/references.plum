@@ -163,7 +163,7 @@ let note_expression_reference
             if symbol != "" { add_reference(path, off, name, symbol, false) }
         },
         EField(_, _, _) => note_value_reference(path, source, typed),
-        ECall(callee, _, _, _) => match callee {
+        ECall(callee, _, _, _, _) => match callee {
             EIdent(name, _) => if Option.is_none(tyenv_lookup(env, name)) {
                 note_value_reference(path, callee, typed)
             },
@@ -321,7 +321,7 @@ let note_type_qualifier
 = {
     let base = match source {
         EField(base, _, _) => Some(base),
-        ECall(EField(base, _, _), _, _, _) => Some(base),
+        ECall(EField(base, _, _), _, _, _, _) => Some(base),
         _ => None,
     };
     match base {
