@@ -597,8 +597,6 @@ let width_range
             let tok = x.lexed.tokens[i];
             let chain = method_dot(x, i, end)
                 || (chain_operator(tok) && !operand_position(x, i, start));
-            let gap_len = x.lexed.byte_starts[i] - width_gap_start(x.lexed, i);
-            let has_lf = width_gap_has_lf(x.source, x.lexed, i);
             if chain && chain_indent < 0 {
                 chain_indent = x.indent.get() + 4;
             };
@@ -608,15 +606,22 @@ let width_range
                     + x.flat.suffix[x.lexed.tokens.len() - link]
             } else { 0 };
             let multiline_link = link > i && x.flat.hard[link] != x.flat.hard[i + 1];
+            let gap_len = if chain { x.lexed.byte_starts[i] - width_gap_start(x.lexed, i) } else {
+                0
+            };
             let break_chain = chain && i >= compact_until
-                && (has_lf || multiline_link || x.column.get() + gap_len + size > 100);
+                && (
+                    multiline_link || width_gap_has_lf(x.source, x.lexed, i)
+                        || x.column.get() + gap_len + size > 100
+                );
             width_gap(
                 x,
                 i,
                 if next_indent >= 0 { next_indent }
-                else if tok == TokElse && !if_indents.is_empty() && has_lf {
-                    if_indents[if_indents.len() - 1]
-                }
+                else if tok == TokElse && !if_indents.is_empty()
+                    && width_gap_has_lf(x.source, x.lexed, i) {
+                        if_indents[if_indents.len() - 1]
+                    }
                 else if break_chain { chain_indent } else { -1 },
                 false,
                 expression_shift,
