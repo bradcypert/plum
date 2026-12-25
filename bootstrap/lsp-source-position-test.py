@@ -1373,7 +1373,6 @@ def check_ambiguous_type_names(compiler):
         root = Path(directory)
         project, scratch = root / "project", root / "scratch"
         scratch.mkdir()
-        path = project / "main.plum"
         definitions = {
             "left": 'let caption (): String = "é😀" pub struct Shade { pub value: Int }\r\n'
                     'pub struct Box[T] { pub value: T }\r\n'
@@ -1486,105 +1485,113 @@ def check_ambiguous_type_names(compiler):
             ('let make (): left.Pair = left.Pair { n: 1, label: "ok" }\n'
              'let demo () = Pair { n: 2, ..make() }\n', pairs, pairs[:1]),
         )
-        clean = "struct Shade {}\nlet demo (x: Shade): Unit = ()\n"
-        path.write_bytes(clean.encode())
-        document = {"uri": uri(path)}
-        client = Client(compiler, scratch)
+        # The guarded compiler has a per-process deadline. Keep each live
+        # session short even on slower runners without relaxing that limit.
+        for start in range(0, len(cases), 16):
+            check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases[start:start + 16])
 
-        def change(source, version):
-            client.send("textDocument/didChange", {
-                "textDocument": {**document, "version": version},
-                "contentChanges": [{"text": source}],
-            })
-            client.request("textDocument/formatting")
-            notice = client.notifications[-1]["params"]
-            assert notice["uri"] == uri(path), notice
-            return notice["diagnostics"]
 
-        def actions(editor):
-            return client.request("textDocument/codeAction", {
-                "textDocument": document, "range": editor["range"],
-                "context": {"only": ["quickfix"], "diagnostics": [editor]},
-            })
+def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases):
+    path = project / "main.plum"
+    clean = "struct Shade {}\nlet demo (x: Shade): Unit = ()\n"
+    path.write_bytes(clean.encode())
+    document = {"uri": uri(path)}
+    client = Client(compiler, scratch)
 
-        def check_disk(source, status):
-            path.write_bytes(source.encode())
-            return cli_json_report(compiler, status, native_path(project), "--diagnostics=json")["diagnostics"]
+    def change(source, version):
+        client.send("textDocument/didChange", {
+            "textDocument": {**document, "version": version},
+            "contentChanges": [{"text": source}],
+        })
+        client.request("textDocument/formatting")
+        notice = client.notifications[-1]["params"]
+        assert notice["uri"] == uri(path), notice
+        return notice["diagnostics"]
 
-        try:
-            client.request("initialize", {"capabilities": {
-                "workspace": {"workspaceEdit": {"documentChanges": True}},
-                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
-            }})
-            client.send("textDocument/didOpen", {
-                "textDocument": {**document, "text": clean, "version": 0}
-            })
-            assert check_disk(clean, 0) == []
-            for index, (source, candidates, choices) in enumerate(cases):
-                version = 2 * index + 1
-                name = candidates[0].split(".")[1]
-                start = source.index(name, source.rfind("let demo")) if "let demo" in source else source.index(name)
-                if source[start - 1] == ".":
-                    start = source.index(name, start + len(name))
-                end = start + len(name)
-                span = {"start": diagnostic_position(source, start),
-                        "end": diagnostic_position(source, end)}
-                data = {"name": name, "candidates": candidates}
-                [report] = check_disk(source, 1)
-                assert report["code"] == "AMBIGUOUS_TYPE_NAME" and report["data"] == data, report
-                location = report["location"]
-                assert (location["start"], location["end"]) == (start, end), report
-                path.write_bytes(clean.encode())
-                [editor] = change(source, version)
-                assert editor["range"] == span, editor
-                assert (editor["code"], editor["message"]) == (report["code"], report["message"]), editor
-                assert {k: v for k, v in editor["data"].items() if k not in ("fix", "fixes")} == data
-                assert len(report["related"]) == len(editor["relatedInformation"]) == len(candidates)
-                for identity, note, link in zip(candidates, report["related"], editor["relatedInformation"]):
-                    module = identity.split(".")[0]
-                    text = definitions[module]
-                    first = text.index(name)
-                    last = first + len(name)
-                    loc = note["location"]
-                    file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
-                    assert file_bytes.endswith(f"/project/{module}/types.plum".encode()), note
-                    assert (loc["start"], loc["end"]) == (first, last), note
-                    assert link == {"message": f"{identity} declared here", "location": {
-                        "uri": uri(paths[module]), "range": {
-                            "start": diagnostic_position(text, first),
-                            "end": diagnostic_position(text, last),
-                        },
-                    }}, link
-                fixes = [{"title": f"Replace with `{choice}`",
-                          "edits": [{"start": start, "end": end, "text": choice}]} for choice in choices]
-                if len(fixes) == 1:
-                    assert report.get("fix") == fixes[0] and "fixes" not in report, (source, report)
-                elif fixes:
-                    assert report["fixes"] == fixes and "fix" not in report, report
-                else:
-                    assert "fix" not in report and "fixes" not in report, report
-                offered = actions(editor)
-                assert len(offered) == len(choices), offered
-                for choice, fix, action in zip(choices, fixes, offered):
-                    assert action["title"] == fix["title"] and action["kind"] == "quickfix", action
-                    assert action["edit"]["documentChanges"] == [{
-                        "textDocument": {**document, "version": version},
-                        "edits": [{"range": span, "newText": choice}],
-                    }], action
-                    assert check_disk(source[:start] + choice + source[end:], 0) == []
-                path.write_bytes(clean.encode())
-                assert change(clean, version + 1) == []
-                assert actions(editor) == []
-            [typo] = change("let demo (x: Shdae): Unit = ()\n", version + 2)
-            assert typo["code"] == "UNRESOLVED_NAME" and actions(typo) == [], typo
-            assert client.request("shutdown") is None
-            client.send("exit")
-            client.proc.wait(timeout=10)
-            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
-        finally:
-            if client.proc.poll() is None:
-                client.proc.kill()
-                client.proc.wait()
+    def actions(editor):
+        return client.request("textDocument/codeAction", {
+            "textDocument": document, "range": editor["range"],
+            "context": {"only": ["quickfix"], "diagnostics": [editor]},
+        })
+
+    def check_disk(source, status):
+        path.write_bytes(source.encode())
+        return cli_json_report(compiler, status, native_path(project), "--diagnostics=json")["diagnostics"]
+
+    try:
+        client.request("initialize", {"capabilities": {
+            "workspace": {"workspaceEdit": {"documentChanges": True}},
+            "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+        }})
+        client.send("textDocument/didOpen", {
+            "textDocument": {**document, "text": clean, "version": 0}
+        })
+        assert check_disk(clean, 0) == []
+        for index, (source, candidates, choices) in enumerate(cases):
+            version = 2 * index + 1
+            name = candidates[0].split(".")[1]
+            start = source.index(name, source.rfind("let demo")) if "let demo" in source else source.index(name)
+            if source[start - 1] == ".":
+                start = source.index(name, start + len(name))
+            end = start + len(name)
+            span = {"start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end)}
+            data = {"name": name, "candidates": candidates}
+            [report] = check_disk(source, 1)
+            assert report["code"] == "AMBIGUOUS_TYPE_NAME" and report["data"] == data, report
+            location = report["location"]
+            assert (location["start"], location["end"]) == (start, end), report
+            path.write_bytes(clean.encode())
+            [editor] = change(source, version)
+            assert editor["range"] == span, editor
+            assert (editor["code"], editor["message"]) == (report["code"], report["message"]), editor
+            assert {k: v for k, v in editor["data"].items() if k not in ("fix", "fixes")} == data
+            assert len(report["related"]) == len(editor["relatedInformation"]) == len(candidates)
+            for identity, note, link in zip(candidates, report["related"], editor["relatedInformation"]):
+                module = identity.split(".")[0]
+                text = definitions[module]
+                first = text.index(name)
+                last = first + len(name)
+                loc = note["location"]
+                file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
+                assert file_bytes.endswith(f"/project/{module}/types.plum".encode()), note
+                assert (loc["start"], loc["end"]) == (first, last), note
+                assert link == {"message": f"{identity} declared here", "location": {
+                    "uri": uri(paths[module]), "range": {
+                        "start": diagnostic_position(text, first),
+                        "end": diagnostic_position(text, last),
+                    },
+                }}, link
+            fixes = [{"title": f"Replace with `{choice}`",
+                      "edits": [{"start": start, "end": end, "text": choice}]} for choice in choices]
+            if len(fixes) == 1:
+                assert report.get("fix") == fixes[0] and "fixes" not in report, (source, report)
+            elif fixes:
+                assert report["fixes"] == fixes and "fix" not in report, report
+            else:
+                assert "fix" not in report and "fixes" not in report, report
+            offered = actions(editor)
+            assert len(offered) == len(choices), offered
+            for choice, fix, action in zip(choices, fixes, offered):
+                assert action["title"] == fix["title"] and action["kind"] == "quickfix", action
+                assert action["edit"]["documentChanges"] == [{
+                    "textDocument": {**document, "version": version},
+                    "edits": [{"range": span, "newText": choice}],
+                }], action
+                assert check_disk(source[:start] + choice + source[end:], 0) == []
+            path.write_bytes(clean.encode())
+            assert change(clean, version + 1) == []
+            assert actions(editor) == []
+        [typo] = change("let demo (x: Shdae): Unit = ()\n", version + 2)
+        assert typo["code"] == "UNRESOLVED_NAME" and actions(typo) == [], typo
+        assert client.request("shutdown") is None
+        client.send("exit")
+        client.proc.wait(timeout=10)
+        assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+    finally:
+        if client.proc.poll() is None:
+            client.proc.kill()
+            client.proc.wait()
 
 
 def check_private_type_diagnostics(compiler):
