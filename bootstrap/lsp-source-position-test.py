@@ -1434,6 +1434,12 @@ def check_ambiguous_type_names(compiler):
             ('let base = left.Pair { n: 1, label: "ok" }\n'
              'let demo () = Pair { n: 2, ..base }\n', pairs, pairs[:1]),
             ('let demo () = |base| Pair { n: 2, ..base }\n', pairs, []),
+            ('let choose[T] (first: T) (second: T): T = first\n'
+             'let demo (p: left.Pair) = choose(Pair { n: 1, label: "ok" }, p)\n', pairs, []),
+            ('let choose[T] (first: T) (second: T): T = first\n'
+             'let demo (p: left.Pair) = choose(p, Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
+            ('let choose[T] (first: T) (second: T): T = first\n'
+             'let demo (p: left.Pair) = choose(Pair { n: 2, ..p }, p)\n', pairs, []),
             ('let demo (): left.Pair = Pair { n: 1, label: "ok" }\n', pairs, pairs[:1]),
             ('let demo (): Int = Pair { n: 1, label: "ok" }\n', pairs, []),
             ('let demo (): left.Pair = { Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),

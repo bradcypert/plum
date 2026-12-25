@@ -19,13 +19,20 @@ let literal_choice
     (spread: Option[parser.PExpr])
     (expected: Option[ITy]): Bool
 = {
-    let check = LiteralCheck {
-        program: p2,
-        state: ref(state),
-        env: env,
-        subst: acc
-    };
-    Option.is_some(check_literal_choice(check, identity, fields, spread, expected))
+    // A later argument can still constrain an unbound parameter. Wait for
+    // a known receiver type before offering a qualification in that context.
+    match expected {
+        Some(ITVar(_)) => false,
+        _ => {
+            let check = LiteralCheck {
+                program: p2,
+                state: ref(state),
+                env: env,
+                subst: acc
+            };
+            Option.is_some(check_literal_choice(check, identity, fields, spread, expected))
+        },
+    }
 }
 
 let check_literal_choice
