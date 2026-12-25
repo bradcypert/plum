@@ -6,13 +6,13 @@ struct KeptRange { first: Int, after: Int }
 
 struct FmtDirective { kind: Int, token: Int }
 
-let format_exclusions (path: String) (src: String): String =
-    if !src.contains("fmt:") { format_layout(path, src) }
+let format_exclusions (path: String) (src: String): String = {
+    let lexed = lexer.tokenize_spanned_at(src, path);
+    if !src.contains("fmt:") { format_layout(path, src, lexed, []) }
     else {
-        let lexed = lexer.tokenize_spanned_at(src, path);
         let source = byte_line_source(src.as_bytes());
         let directives = source_directives(source, lexed, 0, 0, []);
-        if directives.is_empty() { format_layout(path, src) }
+        if directives.is_empty() { format_layout(path, src, lexed, []) }
         else {
             let ends: Map[Int, Int] = Map.new(());
             let regions = directive_ranges(directives, lexed, ends, 0, 0, 0, []);
@@ -32,10 +32,11 @@ let format_exclusions (path: String) (src: String): String =
                 };
                 if kept.len() == 1 && kept[0].first == 0
                     && kept[0].after == lexed.tokens.len() - 1 { src }
-                else { format_layout_kept(path, src, kept) }
+                else { format_layout(path, src, lexed, kept) }
             }
         }
     }
+}
 
 // Only lexer-owned trivia is inspected. A directive occupies its own line;
 // documentation comments, trailing comments and string contents are ordinary
@@ -294,16 +295,38 @@ let keep_end (source: lexer.ByteTokenRanges) (token: Int) (lines: Bool): Int =
 // Restore after each layout stage, so later stages see the preserved layout
 // rather than a temporary reformatted version of it. Width emission also keeps
 // protected gaps live, so subsequent columns/continuations use their real text.
-let restore_kept (path: String) (src: String) (out: String) (kept: Array[KeptRange]): String =
-    if kept.is_empty() || src == out { out }
+let restore_kept (path: String) (input: LayoutSource) (out: String): String =
+    if input.kept.is_empty() || input.text == out { out }
     else {
-        let original = lexer.token_byte_ranges(src, path);
+        let original = match input.ranges.get() {
+            Some(ranges) => ranges,
+            None => {
+                let ranges = lexer.token_byte_ranges(input.text, path);
+                input.ranges.set(Some(ranges));
+                ranges
+            },
+        };
         let formatted = lexer.token_byte_ranges(out, path);
         if original.starts.len() != formatted.starts.len() {
             panic_raw("formatter preservation requires an unchanged token stream");
-            src
-        } else { restore_ranges(original, formatted, kept, 0, 0, "") }
+            input.text
+        } else { restore_ranges(original, formatted, input.kept, 0, 0, "") }
     }
+
+pub let test_protected_layout_reuses_original_ranges (): Unit = {
+    let raw = Bytes.from_array([10, 128]);
+    let grouped = lexer.source_byte_text(raw, 0, raw.len());
+    let locked = "// fmt: off\nlet b=\"a${grouped}b\"\n// fmt: on\n";
+    let skipped = "// fmt: skip\nlet d=call(1,2)\n";
+    let src = "let a = call(1,2)\n".concat(locked).concat("let c=call(3,4)\n")
+        .concat(skipped).concat("let e=call(1,2)\n");
+    let expected = "let a = call(1, 2)\n".concat(locked).concat("let c=call(3, 4)\n")
+        .concat(skipped).concat("let e=call(1, 2)\n");
+    assert_eq(format("<test>", src), expected);
+    assert_eq(format("<test>", expected), expected);
+    let marker = "let a=\"fmt: off\"\nlet b=2\n";
+    assert_eq(format("<test>", marker), "let a=\"fmt: off\"\n\nlet b=2\n");
+}
 
 let restore_ranges
     (original: lexer.ByteTokenRanges)
