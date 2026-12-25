@@ -264,12 +264,7 @@ let reference_type_in_item
     if i < items.len() {
         let item = items[i];
         if item.path == site.path && site.offset >= item.start && site.offset < item.end {
-            let generics = match item.kind {
-                IKLet(def) => Array.map(def.generics, |g| g.name),
-                IKStruct(decl) => Array.map(decl.generics, |g| g.name),
-                IKEnum(decl) => Array.map(decl.generics, |g| g.name),
-                _ => [],
-            };
+            let generics = Array.map(item_generic_params(item), |g| g.name);
             let written = parser.join_dot(site.segments);
             set_err_pos(site.path, site.offset, "");
             let identity = match site.annotation {

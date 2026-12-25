@@ -250,7 +250,11 @@ pub enum PPattern {
     POr(Array[PPattern]),
 }
 
-pub struct GenericParamNode { pub name: String, pub bound: Array[String] }
+pub struct GenericParamNode {
+    pub name: String,
+    pub name_offset: Int,
+    pub bound: Array[String]
+}
 
 pub enum ParamNode {
     // Like PIdent, retain the binding offset even when its type is inferred.
@@ -281,6 +285,7 @@ pub struct StructFieldNode {
 
 pub struct StructDeclNode {
     pub name: String,
+    pub name_offset: Int,
     pub generics: Array[GenericParamNode],
     pub fields: Array[StructFieldNode]
 }
@@ -289,6 +294,7 @@ pub struct EnumVariantNode { pub name: String, pub payload: Array[Ty] }
 
 pub struct EnumDeclNode {
     pub name: String,
+    pub name_offset: Int,
     pub generics: Array[GenericParamNode],
     pub variants: Array[EnumVariantNode]
 }
@@ -315,7 +321,11 @@ pub struct ExternBlockNode { pub abi: String, pub fns: Array[ExternFnNode] }
 // the declarable form of what they already are -- see DESIGN.md's
 // "Handles that own something" and issue #9. A handle has NO fields on
 // purpose: if Plum needs to look inside it, it is a struct.
-pub struct HandleDeclNode { pub name: String, pub on_drop: String }
+pub struct HandleDeclNode {
+    pub name: String,
+    pub name_offset: Int,
+    pub on_drop: String
+}
 
 // `alias` is what the file calls this module, and is empty for a plain
 // `use`. `use parsec.json as pj;` binds `pj`; `use parsec.json;` binds
@@ -799,8 +809,8 @@ let record_definition_position (tokens: Array[lexer.Token]) (pos: Int) (item: It
             // for a qualified name whose spelling spans multiple tokens.
             if check(tokens, name + 1, TokDot) { item.end } else { offset_at(name) }
         },
-        IKStruct(_) | IKEnum(_) => offset_at(keyword + 1),
-        IKNativeStruct(_) => offset_at(keyword + 3),
+        IKStruct(decl) | IKNativeStruct(decl) => decl.name_offset,
+        IKEnum(decl) => decl.name_offset,
         _ => -1,
     };
     let location = if name_offset < 0 { lexer.LineCol { line: 1, col: 1 } }
@@ -1026,7 +1036,11 @@ let parse_generic_param (tokens: Array[lexer.Token]) (pos: Int): GenericParamRes
     let b = bump_if(tokens, name_tok.next_pos, TokColon);
     if !b.matched {
         GenericParamResult {
-            value: GenericParamNode { name: name_tok.name, bound: [] },
+            value: GenericParamNode {
+                name: name_tok.name,
+                name_offset: offset_at(pos),
+                bound: []
+            },
             next_pos: b.next_pos
         }
     }
@@ -1034,7 +1048,11 @@ let parse_generic_param (tokens: Array[lexer.Token]) (pos: Int): GenericParamRes
         let first = expect_ident(tokens, b.next_pos);
         let r = parse_bound_acc(tokens, first.next_pos, [first.name]);
         GenericParamResult {
-            value: GenericParamNode { name: name_tok.name, bound: r.value },
+            value: GenericParamNode {
+                name: name_tok.name,
+                name_offset: offset_at(pos),
+                bound: r.value
+            },
             next_pos: r.next_pos
         }
     }
@@ -1343,7 +1361,11 @@ let parse_handle_decl (tokens: Array[lexer.Token]) (pos: Int): HandleDeclResult 
     let fn_tok = expect_ident(tokens, p2);
     let p3 = bump_if(tokens, fn_tok.next_pos, TokComma);
     HandleDeclResult {
-        value: HandleDeclNode { name: name_tok.name, on_drop: fn_tok.name },
+        value: HandleDeclNode {
+            name: name_tok.name,
+            name_offset: offset_at(pos + 1),
+            on_drop: fn_tok.name
+        },
         next_pos: expect(tokens, p3.next_pos, TokRBrace, "'}'"),
     }
 }
@@ -1359,6 +1381,7 @@ let parse_struct_decl (tokens: Array[lexer.Token]) (pos: Int) (native: Bool): St
         StructDeclResult {
             value: StructDeclNode {
                 name: name_tok.name,
+                name_offset: offset_at(p1),
                 generics: generics_r.value,
                 fields: []
             },
@@ -1370,6 +1393,7 @@ let parse_struct_decl (tokens: Array[lexer.Token]) (pos: Int) (native: Bool): St
         StructDeclResult {
             value: StructDeclNode {
                 name: name_tok.name,
+                name_offset: offset_at(p1),
                 generics: generics_r.value,
                 fields: fields_r.value
             },
@@ -1481,6 +1505,7 @@ let parse_enum_decl (tokens: Array[lexer.Token]) (pos: Int): EnumDeclResult = {
         EnumDeclResult {
             value: EnumDeclNode {
                 name: name_tok.name,
+                name_offset: offset_at(p1),
                 generics: generics_r.value,
                 variants: []
             },
@@ -1492,6 +1517,7 @@ let parse_enum_decl (tokens: Array[lexer.Token]) (pos: Int): EnumDeclResult = {
         EnumDeclResult {
             value: EnumDeclNode {
                 name: name_tok.name,
+                name_offset: offset_at(p1),
                 generics: generics_r.value,
                 variants: variants_r.value
             },
