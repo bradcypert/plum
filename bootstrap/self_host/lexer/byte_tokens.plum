@@ -294,6 +294,23 @@ pub let test_byte_tokens_match_operator_spellings (): Unit = {
     assert_eq(tokenize_bytes_at(source, "operators.plum"), expected.tokens);
 }
 
+pub let test_sparse_token_range_gaps (): Unit = {
+    let source = "a // α\r\n b c  d // tail\n";
+    let index = token_range_gaps(
+        source,
+        "gaps.plum",
+        [TokenRange { first: 0, after: 1 }, TokenRange { first: 2, after: 4 }]
+    );
+    assert_eq(index.token_count, 5);
+    assert_eq(index.gaps.len(), 2);
+    assert_eq(index.gaps[0].first_byte, 0);
+    assert_eq(index.gaps[0].exit_start, 1);
+    assert_eq(index.gaps[0].exit_end, "a // α\r\n ".as_bytes().len());
+    assert_eq(index.gaps[1].first_byte, "a // α\r\n b".as_bytes().len());
+    assert_eq(index.gaps[1].exit_start, "a // α\r\n b c  d".as_bytes().len());
+    assert_eq(index.gaps[1].exit_end, source.as_bytes().len());
+}
+
 pub let test_byte_token_spans_match_character_ranges (): Unit = {
     let grouped = str_of_bytes_raw(Bytes.from_array([47, 47, 10, 128, 64, 13, 10]));
     for source in [
@@ -307,15 +324,22 @@ pub let test_byte_token_spans_match_character_ranges (): Unit = {
         let expected = tokenize_chars_at(source, "byte-spans.plum", chars);
         let actual = tokenize_byte_spans(source, "byte-spans.plum");
         assert_eq(actual.tokens, expected.tokens);
-        let ranges = token_byte_ranges(source, "byte-spans.plum");
-        assert_eq(ranges.starts, actual.byte_starts);
-        assert_eq(ranges.ends, actual.byte_ends);
+        let mut ranges: Array[TokenRange] = [];
+        for i in 0..actual.tokens.len() {
+            ranges = ranges.push(TokenRange { first: i, after: i });
+        };
+        let index = token_range_gaps(source, "byte-spans.plum", ranges);
+        assert_eq(index.token_count, actual.tokens.len());
+        assert_eq(index.gaps.len(), ranges.len());
         let bytes = source.as_bytes();
         let mut at = 0;
         let mut offset = 0;
         for i in 0..expected.tokens.len() {
             let start = advance_source_units(bytes, at, expected.starts[i] - offset);
             let end = advance_source_units(bytes, start, expected.ends[i] - expected.starts[i]);
+            assert_eq(index.gaps[i].first_byte, at);
+            assert_eq(index.gaps[i].exit_start, at);
+            assert_eq(index.gaps[i].exit_end, start);
             assert_eq(actual.byte_starts[i], start);
             assert_eq(actual.byte_ends[i], end);
             at = end;

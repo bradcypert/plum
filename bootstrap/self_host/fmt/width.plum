@@ -6,7 +6,7 @@ struct WidthLayout {
     closes: Map[Int, Int],
     headers: Map[Int, Int],
     flat: FlatLayout,
-    kept: Array[KeptRange],
+    kept: Array[lexer.TokenRange],
     newline: String,
     out: Ref[String],
     writing: Ref[Bool],
@@ -58,7 +58,7 @@ let width_token_columns (source: ByteLineSource) (lexed: lexer.ByteLexedSource) 
     }
 }
 
-let format_width_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
+let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange]): String = {
     let lexed = lexer.tokenize_byte_spans(src, path);
     let source = byte_line_source(src.as_bytes());
     let empty: Map[Int, Int] = Map.new(());

@@ -468,45 +468,60 @@ let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): 
         else { pos + operator_width(byte_operator(ctx, bytes, size, pos, c)) }
     }
 
-// Source ranges for callers that need token boundaries without payloads.
-// The empty EOF range follows all trailing trivia.
-pub struct ByteTokenRanges {
-    pub bytes: Bytes,
-    pub starts: Array[Int],
-    pub ends: Array[Int]
+// Half-open token ordinals. Only the trivia at each boundary is needed.
+pub struct TokenRange { pub first: Int, pub after: Int }
+
+pub struct ByteRangeGaps {
+    pub first_byte: Int,
+    pub exit_start: Int,
+    pub exit_end: Int
 }
 
-pub let token_byte_ranges (source: String) (path: String): ByteTokenRanges = {
-    let bytes = source.as_bytes();
-    let size = bytes.len();
+pub struct ByteGapIndex {
+    pub bytes: Bytes,
+    pub token_count: Int,
+    pub gaps: Array[ByteRangeGaps]
+}
+
+// Ranges are ordered and separated. Scan through EOF even after the last
+// requested gap so callers can check the token count and report later errors.
+pub let token_range_gaps (source: String) (path: String) (ranges: Array[TokenRange]): ByteGapIndex = {
     let ctx = LexContext {
         source: source,
         path: path,
         base: 0
     };
-    collect_byte_ranges(ctx, bytes, size, 0, [], [])
+    collect_range_gaps(ctx, source.as_bytes(), ranges, 0, 0, 0, [])
 }
 
-let collect_byte_ranges
+let collect_range_gaps
     (ctx: LexContext)
     (bytes: Bytes)
-    (size: Int)
+    (ranges: Array[TokenRange])
     (pos: Int)
-    (starts: Array[Int])
-    (ends: Array[Int]): ByteTokenRanges
+    (token: Int)
+    (first_byte: Int)
+    (gaps: Array[ByteRangeGaps]): ByteGapIndex
 = {
+    let size = bytes.len();
     let start = byte_skip_ws_and_comments(bytes, size, pos);
     let end = byte_lex_token_end(ctx, bytes, size, start);
-    let next_starts = starts.push(start);
-    let next_ends = ends.push(end);
+    let i = gaps.len();
+    let first = if i < ranges.len() && token == ranges[i].first { pos } else { first_byte };
+    let next = if i < ranges.len() && token == ranges[i].after {
+        gaps.push(ByteRangeGaps {
+            first_byte: first,
+            exit_start: pos,
+            exit_end: start
+        })
+    } else { gaps };
     if start == size {
-        ByteTokenRanges {
+        ByteGapIndex {
             bytes: bytes,
-            starts: next_starts,
-            ends: next_ends
+            token_count: token + 1,
+            gaps: next
         }
-    }
-    else { collect_byte_ranges(ctx, bytes, size, end, next_starts, next_ends) }
+    } else { collect_range_gaps(ctx, bytes, ranges, end, token + 1, first, next) }
 }
 
 let byte_keyword_code (bytes: Bytes) (pos: Int) (end: Int) (code: Int): Int =

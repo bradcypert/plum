@@ -21,11 +21,11 @@ struct Expansion {
 // and a changed layout can reuse the same original ranges across stages.
 struct LayoutSource {
     text: String,
-    kept: Array[KeptRange],
-    ranges: Ref[Option[lexer.ByteTokenRanges]]
+    kept: Array[lexer.TokenRange],
+    ranges: Ref[Option[lexer.ByteGapIndex]]
 }
 
-let layout_source (src: String) (kept: Array[KeptRange]): LayoutSource =
+let layout_source (src: String) (kept: Array[lexer.TokenRange]): LayoutSource =
     LayoutSource {
         text: src,
         kept: kept,
@@ -36,7 +36,7 @@ let format_layout
     (path: String)
     (src: String)
     (original: lexer.LexedSource)
-    (kept: Array[KeptRange]): String
+    (kept: Array[lexer.TokenRange]): String
 = {
     let input = layout_source(src, kept);
     let expanded = restore_kept(path, input, expand_layout(path, input, original));
