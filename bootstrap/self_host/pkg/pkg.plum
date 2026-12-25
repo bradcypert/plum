@@ -264,7 +264,7 @@ let unique_name
                         end: Some(offset + width),
                     }),
                     data: JsonNull,
-                    fix: None,
+                    fixes: [],
                     related: [
                         diagnostic.RelatedLocation {
                             location: diagnostic.Location {

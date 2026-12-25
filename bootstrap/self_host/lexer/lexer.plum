@@ -584,6 +584,17 @@ let scan_short_identifier
     }
 }
 
+// A module directory may have a name that cannot be written as a TokIdent.
+pub let is_source_identifier (name: String): Bool = {
+    let chars = chars_of(name);
+    if Array.is_empty(chars) || !ascii_ident_start(ascii_char_byte(chars[0])) { false }
+    else if scan_ident_chars(chars, 0) != chars.len() { false }
+    else {
+        let short = scan_short_identifier(chars, 0, 0, 0);
+        short == 0 || keyword_token(short / identifier_width_base) == TokEof
+    }
+}
+
 // `@name` -- a COMPILE-TIME builtin, and the sigil is the point.
 //
 // It marks the call as something the compiler performs while reading
@@ -1252,7 +1263,7 @@ pub let fail_source_with_fix
             message: message,
             location: if loc.path == "" { None } else { Some(loc) },
             data: JsonNull,
-            fix: fix,
+            fixes: diagnostic.single_fix(fix),
             related: [],
         },
         |_unit| render_at(source, loc.path, loc.start, message)

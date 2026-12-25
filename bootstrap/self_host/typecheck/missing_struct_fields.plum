@@ -25,7 +25,7 @@ let check_missing_struct_fields
                     value: JsonArray(Array.map(missing, |field| JsonString(field.name)))
                 }
             ]),
-            fix: None,
+            fixes: [],
             related: missing_field_notes(info.path, missing)
         });
     };

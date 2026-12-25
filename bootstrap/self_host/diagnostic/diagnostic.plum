@@ -25,7 +25,7 @@ pub struct Diagnostic {
     pub message: String,
     pub location: Option[Location],
     pub data: JsonValue,
-    pub fix: Option[Fix],
+    pub fixes: Array[Fix],
     pub related: Array[RelatedLocation]
 }
 
@@ -40,6 +40,18 @@ pub struct Fix {
     pub title: String,
     pub edits: Array[SourceEdit]
 }
+
+pub let single_fix[T] (fix: Option[T]): Array[T] = match fix {
+    None => [],
+    Some(value) => [value],
+}
+
+// Keep the schema 1 single-edit shape for existing clients. Alternatives
+// are independent actions, never a single edit containing all choices.
+pub let with_fixes (fields: Array[JsonEntry]) (fixes: Array[JsonValue]): Array[JsonEntry] =
+    if Array.is_empty(fixes) { fields }
+    else if fixes.len() == 1 { fields.push(JsonEntry { key: "fix", value: fixes[0] }) }
+    else { fields.push(JsonEntry { key: "fixes", value: JsonArray(fixes) }) }
 
 pub let insertion (at: Int) (text: String): SourceEdit = SourceEdit {
     start: at,
@@ -88,7 +100,7 @@ pub let fail_load (code: String) (path: String) (message: String): Unit =
                 })
             },
             data: JsonNull,
-            fix: None,
+            fixes: [],
             related: [],
         },
         |_unit| message
@@ -127,10 +139,7 @@ let encode (d: Diagnostic): JsonValue = {
         },
         JsonEntry { key: "data", value: d.data },
     ];
-    let fixed = match d.fix {
-        None => fields,
-        Some(fix) => fields.push(JsonEntry { key: "fix", value: encode_fix(fix) }),
-    };
+    let fixed = with_fixes(fields, Array.map(d.fixes, encode_fix));
     JsonObject(
         if Array.is_empty(d.related) { fixed } else {
             fixed.push(JsonEntry {
@@ -213,14 +222,18 @@ let diagnostic_decoder (): Json.Decoder[Diagnostic] = Json.map6(
     Json.field("message", Json.string(())),
     Json.field("location", Json.nullable(location_decoder(()))),
     Json.field("data", Json.value(())),
-    Json.optional_field("fix", fix_decoder(())),
+    Json.map2(
+        Json.optional_field("fix", fix_decoder(())),
+        Json.optional_field("fixes", Json.list(fix_decoder(()))),
+        |single, multiple| Option.unwrap_or(multiple, single_fix(single))
+    ),
     Json.optional_field("related", Json.list(related_decoder(()))),
-    |code, message, location, data, fix, related| Diagnostic {
+    |code, message, location, data, fixes, related| Diagnostic {
         code: code,
         message: message,
         location: location,
         data: data,
-        fix: fix,
+        fixes: fixes,
         related: Option.unwrap_or(related, [])
     }
 )

@@ -489,7 +489,7 @@ let fail (msg: String): Unit =
             message: msg,
             location: None,
             data: JsonNull,
-            fix: None,
+            fixes: [],
             related: [],
         },
         |_unit| msg
@@ -1464,7 +1464,7 @@ let fail_duplicate_field_declaration
                 JsonEntry { key: "field", value: JsonString(second.name) },
                 JsonEntry { key: "structName", value: JsonString(struct_name) },
             ]),
-            fix: None,
+            fixes: [],
             related: related,
         },
         |_unit| if ctx.source == "" || second.name_offset < 0 { message } else {

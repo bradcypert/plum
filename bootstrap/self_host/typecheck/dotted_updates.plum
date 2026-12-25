@@ -183,7 +183,7 @@ let fail_invalid_update_path
             JsonEntry { key: "segment", value: JsonString(segment.name) },
             JsonEntry { key: "declaredType", value: JsonString(declared_type) },
         ]),
-        fix: None,
+        fixes: [],
         related: field_declaration_note(owner, segment.name),
     })
 }

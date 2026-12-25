@@ -69,7 +69,7 @@ let fail_field_type
             JsonEntry { key: "expected", value: JsonString(expected) },
             JsonEntry { key: "actual", value: JsonString(actual) },
         ]),
-        fix: None,
+        fixes: [],
         related: field_declaration_note(owner, name),
     })
 }

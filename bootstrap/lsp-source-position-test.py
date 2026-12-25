@@ -192,6 +192,8 @@ def check(compiler):
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
     check_type_arity_diagnostics(compiler)
+    check_ambiguous_type_names(compiler)
+    check_ambiguous_type_choices(compiler)
     check_private_type_diagnostics(compiler)
     check_identifier_diagnostics(compiler)
     check_unresolved_type_annotations(compiler)
@@ -1307,6 +1309,201 @@ def check_field_update_conflicts(compiler):
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_ambiguous_type_choices(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-ambiguous-choices-") as directory:
+        root = Path(directory)
+        app, dep = root / "app", root / "dep"
+        for base, module in ((app, "bad-name"), (app, "let"), (app, "other"), (dep, "kit")):
+            path = base / module / "types.plum"
+            path.parent.mkdir(parents=True)
+            path.write_text("pub struct Shade {}\n")
+        (app / "plum.pkg").write_text('Package { name: "app", deps: [Dep { name: "kit", path: "../dep" }] }')
+        (dep / "plum.pkg").write_text('Package { name: "kit" }')
+        main = app / "main.plum"
+        source = "use other as kit;\nlet demo (x: Shade): Unit = ()\n"
+
+        def check(text, status=1):
+            main.write_text(text)
+            return cli_json_report(compiler, status, native_path(app), "--diagnostics=json")["diagnostics"]
+
+        [report] = check(source)
+        assert report["data"]["candidates"] == ["bad-name.Shade", "kit.Shade", "let.Shade", "other.Shade"]
+        assert [fix["edits"][0]["text"] for fix in report["fixes"]] == ["kit.kit.Shade", "other.Shade"]
+        for fix in report["fixes"]:
+            assert check(source.replace("Shade", fix["edits"][0]["text"]), 0) == []
+
+        (app / "other" / "duplicate.plum").write_text("pub struct Shade {}\n")
+        [duplicate] = check(source)
+        assert duplicate["data"] == report["data"]
+        assert duplicate["fix"] == report["fixes"][0] and "fixes" not in duplicate
+        assert len({note["location"]["pathHex"] for note in duplicate["related"]}) == 5
+
+        (app / "other" / "types.plum").write_text('pub extern "C" struct Header { outer: Outer }\n')
+        (dep / "kit" / "types.plum").write_text('pub extern "C" struct Header { id: U32 }\n')
+        inline = 'pub extern "C" struct Outer { field: Header }\n'
+        [cycle] = check(inline)
+        assert cycle["data"]["candidates"] == ["kit.Header", "other.Header"]
+        assert cycle["fix"]["edits"][0]["text"] == "kit.Header" and "fixes" not in cycle
+        assert check(inline.replace("Header", "kit.Header"), 0) == []
+
+        # Each layer shares both children. Check each record once, even in the
+        # diagnostic path where the regular layout cache may still be empty.
+        shared = 'extern "C" struct Pair0 { value: U8 }\n'
+        for i in range(1, 32):
+            shared += f'extern "C" struct Pair{i} {{ a: Pair{i-1}, b: Pair{i-1} }}\n'
+        shared += 'pub extern "C" struct Header { pair: Pair31 }\n'
+        (app / "other" / "types.plum").write_text(shared)
+        [graph] = check(inline)
+        assert [fix["edits"][0]["text"] for fix in graph["fixes"]] == ["kit.Header", "other.Header"]
+        assert check(inline.replace("Header", "other.Header"), 0) == []
+
+
+def check_ambiguous_type_names(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-ambiguous-types-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        scratch.mkdir()
+        path = project / "main.plum"
+        definitions = {
+            "left": 'let caption (): String = "é😀" pub struct Shade { pub value: Int }\r\n'
+                    'pub struct Box[T] { pub value: T }\r\n'
+                    'pub extern "C" struct Header { pub id: U32 }\r\n',
+            "right": 'pub enum Shade { Dark }\n'
+                     'pub enum Box { Empty }\n'
+                     'pub extern "C" struct Header { other: U32 }\n',
+            "third": 'pub handle Shade { on_drop: release }\n'
+                     'extern "C" { fn release(raw: Int); }\n'
+                     'pub struct Header { value: Int }\n',
+            "hidden": 'struct Shade { value: Int }\nstruct Box { value: Int }\n'
+                      'extern "C" struct Header { value: U8 }\n',
+        }
+        paths = {}
+        for module, text in definitions.items():
+            declaration = project / module / "types.plum"
+            declaration.parent.mkdir(parents=True)
+            declaration.write_bytes(text.encode())
+            paths[module] = declaration
+
+        shades = ["left.Shade", "right.Shade", "third.Shade"]
+        headers = ["left.Header", "right.Header", "third.Header"]
+        boxes = ["left.Box", "right.Box"]
+        cases = (
+            ('let caption (): String = "😀" let demo (x: Array[Shade]): Unit = ()\r\n',
+             shades, shades),
+            ("use right as left;\nuse left as l;\nlet demo (x: Shade): Unit = ()\n",
+             shades, ["l.Shade", "right.Shade", "third.Shade"]),
+            ("use right as left;\nlet demo (x: Shade): Unit = ()\n", shades, shades[1:]),
+            ("struct Wrapper { field: Box[Int] }\n", boxes, ["left.Box"]),
+            ("let demo (x: Box[Int, String]): Unit = ()\n", boxes, []),
+            ("let demo (x: Header): Unit = ()\n", headers, ["third.Header"]),
+            ("let demo (x: RawPtr[Header]): Unit = ()\n", headers, headers[:2]),
+            ("let demo (x: RawPtr[Header[]]): Unit = ()\n", headers, []),
+            ("let demo () = unsafe { RawPtr.from_address[Header](0) }\n", headers, headers[:2]),
+            ('extern "C" struct Wrapper { field: Header }\n', headers, headers[:2]),
+            ("let size = NativeLayout.size_of[Header]()\n", headers, headers[:2]),
+            ("let align = NativeLayout.align_of[Header]()\n", headers, headers[:2]),
+            ('let off = NativeLayout.offset_of[Header]("id")\n', headers, headers[:1]),
+            ('let off = NativeLayout.offset_of[Header]("other")\n', headers, []),
+        )
+        clean = "struct Shade {}\nlet demo (x: Shade): Unit = ()\n"
+        path.write_bytes(clean.encode())
+        document = {"uri": uri(path)}
+        client = Client(compiler, scratch)
+
+        def change(source, version):
+            client.send("textDocument/didChange", {
+                "textDocument": {**document, "version": version},
+                "contentChanges": [{"text": source}],
+            })
+            client.request("textDocument/formatting")
+            notice = client.notifications[-1]["params"]
+            assert notice["uri"] == uri(path), notice
+            return notice["diagnostics"]
+
+        def actions(editor):
+            return client.request("textDocument/codeAction", {
+                "textDocument": document, "range": editor["range"],
+                "context": {"only": ["quickfix"], "diagnostics": [editor]},
+            })
+
+        def check_disk(source, status):
+            path.write_bytes(source.encode())
+            return cli_json_report(compiler, status, native_path(project), "--diagnostics=json")["diagnostics"]
+
+        try:
+            client.request("initialize", {"capabilities": {
+                "workspace": {"workspaceEdit": {"documentChanges": True}},
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.send("textDocument/didOpen", {
+                "textDocument": {**document, "text": clean, "version": 0}
+            })
+            assert check_disk(clean, 0) == []
+            for index, (source, candidates, choices) in enumerate(cases):
+                version = 2 * index + 1
+                name = candidates[0].split(".")[1]
+                start = source.index(name)
+                end = start + len(name)
+                span = {"start": diagnostic_position(source, start),
+                        "end": diagnostic_position(source, end)}
+                data = {"name": name, "candidates": candidates}
+                [report] = check_disk(source, 1)
+                assert report["code"] == "AMBIGUOUS_TYPE_NAME" and report["data"] == data, report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), report
+                path.write_bytes(clean.encode())
+                [editor] = change(source, version)
+                assert editor["range"] == span, editor
+                assert (editor["code"], editor["message"]) == (report["code"], report["message"]), editor
+                assert {k: v for k, v in editor["data"].items() if k not in ("fix", "fixes")} == data
+                assert len(report["related"]) == len(editor["relatedInformation"]) == len(candidates)
+                for identity, note, link in zip(candidates, report["related"], editor["relatedInformation"]):
+                    module = identity.split(".")[0]
+                    text = definitions[module]
+                    first = text.index(name)
+                    last = first + len(name)
+                    loc = note["location"]
+                    file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
+                    assert file_bytes.endswith(f"/project/{module}/types.plum".encode()), note
+                    assert (loc["start"], loc["end"]) == (first, last), note
+                    assert link == {"message": f"{identity} declared here", "location": {
+                        "uri": uri(paths[module]), "range": {
+                            "start": diagnostic_position(text, first),
+                            "end": diagnostic_position(text, last),
+                        },
+                    }}, link
+                fixes = [{"title": f"Replace with `{choice}`",
+                          "edits": [{"start": start, "end": end, "text": choice}]} for choice in choices]
+                if len(fixes) == 1:
+                    assert report["fix"] == fixes[0] and "fixes" not in report, report
+                elif fixes:
+                    assert report["fixes"] == fixes and "fix" not in report, report
+                else:
+                    assert "fix" not in report and "fixes" not in report, report
+                offered = actions(editor)
+                assert len(offered) == len(choices), offered
+                for choice, fix, action in zip(choices, fixes, offered):
+                    assert action["title"] == fix["title"] and action["kind"] == "quickfix", action
+                    assert action["edit"]["documentChanges"] == [{
+                        "textDocument": {**document, "version": version},
+                        "edits": [{"range": span, "newText": choice}],
+                    }], action
+                    assert check_disk(source[:start] + choice + source[end:], 0) == []
+                path.write_bytes(clean.encode())
+                assert change(clean, version + 1) == []
+                assert actions(editor) == []
+            [typo] = change("let demo (x: Shdae): Unit = ()\n", version + 2)
+            assert typo["code"] == "UNRESOLVED_NAME" and actions(typo) == [], typo
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)
