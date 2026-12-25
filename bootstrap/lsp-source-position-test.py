@@ -1439,6 +1439,17 @@ def check_ambiguous_type_names(compiler):
             ('let demo (): Int = Pair { n: 1, label: "ok" }\n', pairs, []),
             ('let demo (): left.Pair = { Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
             ('let demo (): Array[left.Pair] = [Pair { n: 1, label: "ok" }]\n', pairs, pairs[:1]),
+            ('let demo (): Ref[left.Pair] = ref(Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
+            ('let use_pair (f: (Unit) -> left.Pair): left.Pair = f(())\n'
+             'let demo () = use_pair(|u| Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
+            ('let demo (): (Unit) -> left.Pair = |u| Pair { n: 1, label: "ok" }\n', pairs, pairs[:1]),
+            ('let demo (): Array[left.Pair] = Array.map([1], |n| Pair { n, label: "ok" })\n', pairs, pairs[:1]),
+            ('let demo () = Array.fold([1], left.Pair { n: 1, label: "ok" }, '
+             '|p, n| Pair { n, label: "ok" })\n', pairs, pairs[:1]),
+            ('let demo (): left.Pair = { { { Pair { n: 1, label: "ok" } } } }\n', pairs, pairs[:1]),
+            ('let demo (): Ref[left.Pair] = Pair { n: 1, label: "ok" } |> ref\n', pairs, pairs[:1]),
+            ('let println (x: Int): Int = x\n'
+             'let demo () = Pair { n: println(1), label: "ok" }\n', pairs, []),
             ('let convert (x: Int): Int = x\n'
              'let demo () = |x| Pair { n: convert(x), label: x }\n', pairs, []),
             ('let demo () = Pair { n: 1 }\n', pairs, []),

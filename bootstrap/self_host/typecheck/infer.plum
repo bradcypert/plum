@@ -4215,7 +4215,7 @@ let infer_array_fold_expected
     };
     let callback_params = [subst_apply(s_init, ir.ty), subst_apply(s_init, elem_fresh.ty)];
     let callback_ty = ITFunction(callback_params, subst_apply(s_init, ir.ty));
-    let fr = if has_fixed_ty(callback_ty) {
+    let fr = if has_fixed_ty(callback_ty) || has_contextual_literal(callback.value) {
         infer_expected(p2, ir.state, env, s_init, callback.value, callback_ty)
     }
     else { infer_closure_seeded(p2, ir.state, env, s_init, callback.value, callback_params) };
@@ -5098,9 +5098,10 @@ let infer_call_args
             ContextualElements(_) =>
                 infer_deferred_value(p2, state, env, acc, arg, param_tys[i]),
             _ => match subst_apply(acc, param_tys[i]) {
-                ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
-                    infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
-                } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
+                ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
+                    || has_contextual_literal(arg) {
+                        infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
+                    } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
                 want => infer_expected_value(p2, state, env, acc, arg, want, defer_mismatch),
             },
         };
@@ -6397,7 +6398,16 @@ let infer_if_expected
         }
     };
     let tr = match expected {
-        Some(t) => infer_expected_block(p2, cr.state, env, s1, then_branch, t, defer_mismatch),
+        Some(t) => infer_expected_block(
+            p2,
+            cr.state,
+            env,
+            s1,
+            then_branch,
+            t,
+            defer_mismatch,
+            false
+        ),
         None => infer_block(p2, cr.state, env, s1, then_branch)
     };
     match else_branch {

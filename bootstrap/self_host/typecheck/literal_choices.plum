@@ -199,7 +199,8 @@ let check_literal_call
     (args: Array[parser.CallArgument])
     (want: ITy): Option[Subst]
 =
-    if has_value_binding(check.program, check.env, name) { None }
+    // infer_named_call dispatches println before consulting user signatures.
+    if name == "println" || has_value_binding(check.program, check.env, name) { None }
     else {
         match find_sig(check.program, name) {
             Some(sig) if Array.is_empty(sig.generics) && !sig.is_extern
