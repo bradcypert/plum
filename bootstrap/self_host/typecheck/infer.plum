@@ -5183,7 +5183,7 @@ let fail_callback_return
         message: "${requirement} a callback that returns ${want}, but this callback returns `${actual}`",
         location: argument_location(arg),
         data: argument_type_data(index, expected, actual),
-        fix: None,
+        fixes: [],
         related: [],
     })
 }

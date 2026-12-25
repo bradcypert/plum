@@ -2263,9 +2263,9 @@ let lsp_compiler_diagnostic (d: diagnostic.Diagnostic) (snapshot: LspSnapshot): 
                     |path| if path == loc.path { Ok(src) } else { snapshot_read(snapshot, path) },
                     |path| snapshot_restore(snapshot, path)
                 );
-                lsp_bind_fix(
+                lsp_bind_fixes(
                     lsp.Diagnostic { related: related, ..positioned },
-                    d.fix,
+                    d.fixes,
                     src,
                     lsp.path_to_uri(original)
                 )

@@ -166,7 +166,7 @@ let fail_type_at_current (code: String) (msg: String) (data: JsonValue): Unit =
         message: msg,
         location: type_error_location(current_err_offset(()), None),
         data: data,
-        fix: None,
+        fixes: [],
         related: [],
     })
 
@@ -200,7 +200,7 @@ let fail_type_in_range
             message: msg,
             location: location,
             data: data,
-            fix: fix,
+            fixes: diagnostic.single_fix(fix),
             related: related
         },
         terminal
@@ -291,8 +291,9 @@ let needs_decl_path (ctx: TyContext): Bool =
 
 // Resolve a namespace before looking up any member. An alias or a
 // package-local module still wins when it lacks the requested member.
-let resolve_module (ns: String): String = {
-    let file = err_path(());
+let resolve_module (ns: String): String = resolve_module_at(err_path(()), ns)
+
+let resolve_module_at (file: String) (ns: String): String = {
     let written = Option.unwrap_or(use_target_at(USES.get(), file, ns, 0), ns);
     let scope = PACKAGES.get();
     let local = match Map.get(scope.owners, file) {
@@ -320,12 +321,14 @@ let use_target_at (uses: Array[UseBinding]) (file: String) (ns: String) (i: Int)
 // touched.
 // The shared qualified-name scanner returns a character index, matching
 // String.slice even when the module name contains non-ASCII bytes.
-pub let rewrite_type_path (name: String): String = {
+pub let rewrite_type_path (name: String): String = rewrite_type_path_at(err_path(()), name)
+
+let rewrite_type_path_at (file: String) (name: String): String = {
     let i = last_dot_index(name);
     if i < 0 { name }
     else {
         let ns = String.slice(name, 0, i);
-        let target = resolve_module(ns);
+        let target = resolve_module_at(file, ns);
         if target == ns { name }
         else { target.concat(String.slice(name, i, String.char_len(name))) }
     }
@@ -696,14 +699,23 @@ let has_type_name (ctx: TyContext) (name: String): Bool =
         || (has_native_records(ctx) && Option.is_some(find_native_record(ctx.native_records, name)))
 
 let best_type_name (ctx: TyContext) (viewer: String) (name: String): Option[String] =
-    select_type_name(ctx, viewer, name, true)
+    select_type_name(ctx, viewer, name, Unpositioned)
+
+// None means the name has no brackets. Native records require that form.
+struct TypeUseSite {
+    source: parser.TypeName,
+    usage: TypeUse,
+    arity: Option[Int]
+}
+
+enum TypeLookup { Unpositioned, Speculative, AtType(TypeUseSite) }
 
 // Speculative lookup skips ambiguous candidates and preserves the original error.
 let select_type_name
     (ctx: TyContext)
     (viewer: String)
     (name: String)
-    (report_ambiguity: Bool): Option[String]
+    (lookup: TypeLookup): Option[String]
 = {
     // A qualified name is exact, even if a relative path could also exist.
     if String.contains(name, ".") {
@@ -718,53 +730,54 @@ let select_type_name
         else {
             let suffix = ".".concat(name);
             let structs = bare_struct_names(ctx.structs, viewer, suffix, 0, BareTypeNames {
-                visible: None,
-                hidden: None,
-                ambiguous: false
+                visible: [],
+                hidden: None
             });
             let enums = bare_enum_names(ctx.enums, viewer, suffix, 0, structs);
             let found = bare_native_names(ctx.native_records, viewer, suffix, enums);
             // Preserve a visibility diagnostic for a private-only name. A private
             // sibling does not compete with a public declaration for fallback.
-            if found.ambiguous {
-                if report_ambiguity {
-                    fail_ctx("ambiguous type name: ${name}; use a module-qualified type name");
+            if found.visible.len() > 1 {
+                let message = "ambiguous type name: ${name}; use a module-qualified type name";
+                match lookup {
+                    Speculative => (),
+                    Unpositioned => fail_ctx(message),
+                    AtType(site) => fail_ambiguous_type(ctx, viewer, site, found.visible, message),
                 };
                 None
-            } else {
-                match found.visible {
-                    Some(qname) => Some(qname),
-                    None => found.hidden
-                }
-            }
+            } else if Array.is_empty(found.visible) { found.hidden }
+            else { Some(found.visible[0].name) }
         }
     }
 }
 
-// Only two candidate identities are retained; no candidate list or index
-// lives in TyContext. Ambiguity diagnostics are independent of scan order.
+// Collect candidates only for the bare-name fallback. No index lives in TyContext.
+struct TypeCandidate {
+    name: String,
+    module: String,
+    is_pub: Bool,
+    path: String,
+    offset: Int
+}
+
 struct BareTypeNames {
-    visible: Option[String],
-    hidden: Option[String],
-    ambiguous: Bool
+    visible: Array[TypeCandidate],
+    hidden: Option[String]
 }
 
 let add_bare_type
     (found: BareTypeNames)
     (viewer: String)
-    (qname: String)
-    (owner: String)
-    (is_pub: Bool): BareTypeNames
+    (candidate: TypeCandidate): BareTypeNames
 =
-    if is_pub || viewer == owner || viewer == ANY_MODULE() {
-        if Option.is_some(found.visible) { BareTypeNames { ambiguous: true, ..found } }
-        else { BareTypeNames { visible: Some(qname), ..found } }
+    if type_is_visible(viewer, candidate.module, candidate.is_pub) {
+        BareTypeNames { visible: found.visible.push(candidate), ..found }
     }
     else {
         // Stable even when several inaccessible declarations share a name.
         let hidden = match found.hidden {
-            None => qname,
-            Some(old) => if qname < old { qname } else { old }
+            None => candidate.name,
+            Some(old) => if candidate.name < old { candidate.name } else { old }
         };
         BareTypeNames { hidden: Some(hidden), ..found }
     }
@@ -780,7 +793,13 @@ let bare_struct_names
     else {
         let info = structs[i];
         let next = if String.ends_with(info.name, suffix) {
-            add_bare_type(found, viewer, info.name, info.module, info.is_pub)
+            add_bare_type(found, viewer, TypeCandidate {
+                name: info.name,
+                module: info.module,
+                is_pub: info.is_pub,
+                path: info.path,
+                offset: info.name_offset
+            })
         } else { found };
         bare_struct_names(structs, viewer, suffix, i + 1, next)
     }
@@ -796,7 +815,13 @@ let bare_enum_names
     else {
         let info = enums[i];
         let next = if String.ends_with(info.name, suffix) {
-            add_bare_type(found, viewer, info.name, info.module, info.is_pub)
+            add_bare_type(found, viewer, TypeCandidate {
+                name: info.name,
+                module: info.module,
+                is_pub: info.is_pub,
+                path: info.path,
+                offset: info.name_offset
+            })
         } else { found };
         bare_enum_names(enums, viewer, suffix, i + 1, next)
     }
@@ -937,7 +962,13 @@ pub let check_type_visible
     if type_is_visible(viewer, owner, is_pub) { () }
     else { fail_ctx(private_type_message(viewer, owner, kind, name)) }
 
-enum TypeUse { OrdinaryType, NativeField, PointerTarget }
+enum TypeUse {
+    OrdinaryType,
+    NativeField(Array[String]),
+    PointerTarget,
+    LayoutType,
+    LayoutOffset(Option[String])
+}
 
 let scalar_type_names (): Array[String] =
     ["Bool", "Float", "String", "CStr", "RawCStr", "Bytes", "Unit"]
@@ -1097,8 +1128,12 @@ let resolve_named
     // Resolved through the VIEWER's own module first, so a name means
     // what it means where it was written.
     else {
-        let resolved = rewrite_type_path(name);
-        match best_struct(ctx, viewer, resolved) {
+        let identity = select_type_name(ctx, viewer, rewrite_type_path(name), AtType(TypeUseSite {
+            source: source,
+            usage: usage,
+            arity: if bare { None } else { Some(args.len()) }
+        }));
+        match Option.and_then(identity, |qname| find_struct(ctx, qname)) {
             Some(info) => {
                 if !type_is_visible(viewer, info.module, info.is_pub) {
                     let kind = if info.is_handle { "handle" } else { "struct" };
@@ -1122,7 +1157,7 @@ let resolve_named
                 );
                 ITStruct(info.name, args)
             },
-            None => match best_enum(ctx, viewer, resolved) {
+            None => match Option.and_then(identity, |qname| find_enum(ctx, qname)) {
                 Some(info) => {
                     if !type_is_visible(viewer, info.module, info.is_pub) {
                         fail_private_type(
@@ -1146,7 +1181,10 @@ let resolve_named
                     ITEnum(info.name, args)
                 },
                 None => {
-                    match best_native_record(ctx, viewer, name) {
+                    match Option.and_then(
+                        identity,
+                        |qname| find_native_record(ctx.native_records, qname)
+                    ) {
                         Some(record) => {
                             let _ = visible_native_record(record, viewer, source);
                             fail_ctx(

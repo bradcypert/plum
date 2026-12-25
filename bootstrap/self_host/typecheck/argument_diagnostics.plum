@@ -106,7 +106,7 @@ let fail_argument_type
         message: "${want}, but this argument is `${actual}`",
         location: call_argument_location(arg),
         data: argument_type_data(index, expected, actual),
-        fix: None,
+        fixes: [],
         related: parameter_note(declaration)
     })
 }
@@ -136,7 +136,7 @@ let fail_call_arity
             JsonEntry { key: "expected", value: JsonNumber(expected.to_float()) },
             JsonEntry { key: "actual", value: JsonNumber(actual.to_float()) },
         ]),
-        fix: None,
+        fixes: [],
         related: if missing { parameter_note(parameter_declaration(source, actual)) } else { [] }
     })
 }

@@ -18,49 +18,50 @@ let lsp_configure_quick_fixes (params: JsonValue): Unit =
 
 // The worker's offsets refer to the checked snapshot. An editor edit
 // needs both positions in that text and the version it may be applied to.
-let lsp_bind_fix
+let lsp_bind_fixes
     (d: lsp.Diagnostic)
-    (fix: Option[diagnostic.Fix])
+    (fixes: Array[diagnostic.Fix])
     (src: String)
     (uri: String): lsp.Diagnostic
 =
-    match (fix, Map.get(BUFFERS.get(), uri)) {
-        (Some(fix), Some(buffer)) if LSP_VERSIONED_EDITS.get() && buffer.text == src => {
-            let size = String.char_len(src);
-            let valid = fix.title != "" && !Array.is_empty(fix.edits)
-                && Array.all(
-                    fix.edits,
-                    |edit| edit.start >= 0 && edit.end >= edit.start && edit.end <= size
-                );
-            let fields = match d.data {
-                JsonObject(entries) => entries,
-                _ => [],
-            };
-            match buffer.version {
-                Some(version) if valid => lsp.Diagnostic {
-                    data: JsonObject(fields.push(JsonEntry {
-                        key: "fix",
-                        value: JsonObject([
+    if Array.is_empty(fixes) || !LSP_VERSIONED_EDITS.get() { d }
+    else {
+        match Map.get(BUFFERS.get(), uri) {
+            Some(buffer) if buffer.text == src => match buffer.version {
+                Some(version) => {
+                    let size = String.char_len(src);
+                    let valid = Array.filter(
+                        fixes,
+                        |fix| fix.title != "" && !Array.is_empty(fix.edits)
+                            && Array.all(
+                                fix.edits,
+                                |edit|
+                                    edit.start >= 0 && edit.end >= edit.start && edit.end <= size
+                            )
+                    );
+                    let fields = match d.data {
+                        JsonObject(entries) => entries,
+                        _ => [],
+                    };
+                    let hash = snapshot_digest(src);
+                    let bound = Array.map(valid, |fix|
+                        JsonObject([
                             JsonEntry { key: "title", value: JsonString(fix.title) },
                             JsonEntry { key: "version", value: JsonNumber(version.to_float()) },
-                            JsonEntry {
-                                key: "sourceHash",
-                                value: JsonString(snapshot_digest(src))
-                            },
+                            JsonEntry { key: "sourceHash", value: JsonString(hash) },
                             JsonEntry {
                                 key: "edits",
                                 value: JsonArray(
                                     Array.map(fix.edits, |edit| lsp_source_edit(src, edit))
                                 )
                             },
-                        ])
-                    })),
-                    ..d
+                        ]));
+                    lsp.Diagnostic { data: JsonObject(diagnostic.with_fixes(fields, bound)), ..d }
                 },
-                _ => d,
-            }
-        },
-        _ => d,
+                None => d,
+            },
+            _ => d,
+        }
     }
 
 let lsp_source_edit (src: String) (edit: diagnostic.SourceEdit): JsonValue = {
@@ -125,13 +126,21 @@ let lsp_actions_for
                         Array.is_empty(reported)
                             || Array.any(reported, |diag| same_action_diagnostic(diag, item))
                     ) {
-                        match bound_fix_action(uri, text, version, item) {
-                            Some(action) if !Array.contains(actions, action) => {
-                                actions = actions.push(action);
-                                ()
-                            },
-                            _ => (),
-                        }
+                        let data = Option.unwrap_or(lsp.json_field(item, "data"), JsonNull);
+                        let fixes = match lsp.json_field(data, "fixes") {
+                            Some(JsonArray(values)) => values,
+                            _ => diagnostic.single_fix(lsp.json_field(data, "fix")),
+                        };
+                        let hash = snapshot_digest(text);
+                        for fix in fixes {
+                            match bound_fix_action(uri, hash, version, item, fix) {
+                                Some(action) if !Array.contains(actions, action) => {
+                                    actions = actions.push(action);
+                                    ()
+                                },
+                                _ => (),
+                            };
+                        };
                     };
             },
             _ => (),
@@ -169,15 +178,14 @@ let position_before (a: lsp.Position) (b: lsp.Position): Bool =
 
 let bound_fix_action
     (uri: String)
-    (text: String)
+    (hash: String)
     (version: Int)
-    (item: JsonValue): Option[JsonValue]
+    (item: JsonValue)
+    (fix: JsonValue): Option[JsonValue]
 = {
-    let data = Option.unwrap_or(lsp.json_field(item, "data"), JsonNull);
-    let fix = Option.unwrap_or(lsp.json_field(data, "fix"), JsonNull);
     let revision = JsonNumber(version.to_float());
     if lsp.json_field(fix, "version") != Some(revision)
-        || lsp.json_field_str(fix, "sourceHash") != snapshot_digest(text) { None }
+        || lsp.json_field_str(fix, "sourceHash") != hash { None }
     else {
         match lsp.json_field(fix, "edits") {
             Some(JsonArray(edits)) => Some(JsonObject([

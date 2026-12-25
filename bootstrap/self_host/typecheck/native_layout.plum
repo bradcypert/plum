@@ -69,13 +69,13 @@ let bare_native_names
     let mut matches = found;
     for record in records {
         if record.name.ends_with(suffix) {
-            matches = add_bare_type(
-                matches,
-                viewer,
-                record.name,
-                record.item.module,
-                record.item.is_pub
-            );
+            matches = add_bare_type(matches, viewer, TypeCandidate {
+                name: record.name,
+                module: record.item.module,
+                is_pub: record.item.is_pub,
+                path: record.item.path,
+                offset: record.name_offset
+            });
         };
     };
     matches
@@ -125,7 +125,8 @@ let resolve_native_name
     (ctx: TyContext)
     (viewer: String)
     (generics: Array[String])
-    (ann: parser.Ty): Option[String]
+    (ann: parser.Ty)
+    (usage: TypeUse): Option[String]
 =
     match ann {
         TyPath(name) => {
@@ -133,10 +134,19 @@ let resolve_native_name
             if Option.is_some(named_integer_kind(written)) || Array.contains(generics, written) {
                 None
             } else {
+                let identity = select_type_name(ctx, viewer, rewrite_type_path(written), AtType(
+                    TypeUseSite {
+                        source: name,
+                        usage: usage,
+                        arity: None
+                    }
+                ));
                 Option.map(
-                    best_native_record(ctx, viewer, written),
-                    |record|
-                        visible_native_record(record, viewer, name)
+                    Option.and_then(
+                        identity,
+                        |qname| find_native_record(ctx.native_records, qname)
+                    ),
+                    |record| visible_native_record(record, viewer, name)
                 )
             }
         },
@@ -149,7 +159,7 @@ let resolve_raw_pointee
     (generics: Array[String])
     (ann: parser.Ty): RawPointee
 =
-    match resolve_native_name(ctx, viewer, generics, ann) {
+    match resolve_native_name(ctx, viewer, generics, ann, PointerTarget) {
         Some(name) => RecordPointee(name),
         None => {
             let ty = resolve_annotation(ctx, viewer, generics, ann, PointerTarget);
@@ -165,21 +175,64 @@ let resolve_raw_pointee
         },
     }
 
+// Check inline choices only on the diagnostic path. A candidate can lead
+// back to an active record through another module's field or alias.
+let inline_native_choice
+    (ctx: TyContext)
+    (record: NativeRecordDecl)
+    (active: Array[String])
+    (checked: Ref[Set[String]]): Bool
+=
+    if Array.contains(active, record.name) { false }
+    else if Set.contains(checked.get(), record.name) { true }
+    else {
+        let path = active.push(record.name);
+        let valid = Array.all(
+            record.fields,
+            |field| match field.ty {
+                TyPath(source) => {
+                    let written = parser.join_dot(source.segments);
+                    if Option.is_some(named_integer_kind(written)) { true }
+                    else {
+                        let name = rewrite_type_path_at(record.item.path, written);
+                        match select_type_name(ctx, record.item.module, name, Speculative) {
+                            Some(identity) => match find_native_record(ctx.native_records, identity) {
+                                Some(nested) => type_is_visible(
+                                    record.item.module,
+                                    nested.item.module,
+                                    nested.item.is_pub
+                                ) && inline_native_choice(ctx, nested, path, checked),
+                                None => false,
+                            },
+                            None => false,
+                        }
+                    }
+                },
+                _ => false,
+            }
+        );
+        if valid {
+            checked.set(Set.insert(checked.get(), record.name));
+        };
+        valid
+    }
+
 let native_field_pointee
     (ctx: TyContext)
     (decl: NativeRecordDecl)
-    (field: parser.StructFieldNode): RawPointee
+    (field: parser.StructFieldNode)
+    (active: Array[String]): RawPointee
 = {
     let viewer = decl.item.module;
+    let usage = NativeField(active);
     let pointee = match field.ty {
         TyPath(name) => {
             let written = parser.join_dot(name.segments);
             match named_integer_kind(written) {
                 Some(kind) => Some(ScalarPointee(kind)),
                 None => Option.map(
-                    best_native_record(ctx, viewer, written),
-                    |record|
-                        RecordPointee(visible_native_record(record, viewer, name))
+                    resolve_native_name(ctx, viewer, [], field.ty, usage),
+                    |record| RecordPointee(record)
                 ),
             }
         },
@@ -189,7 +242,7 @@ let native_field_pointee
         Some(ty) => ty,
         None => {
             // Report annotation lookup errors before checking the native field ABI.
-            let _ = resolve_annotation(ctx, viewer, [], field.ty, NativeField);
+            let _ = resolve_annotation(ctx, viewer, [], field.ty, usage);
             fail_ctx(
                 "native field ${decl.name}.${field.name} requires a concrete integer or native record"
             );
@@ -252,7 +305,7 @@ let compute_native_layout
             if Array.any(fields, |f| f.name == field.name) {
                 fail_ctx("duplicate native field ${name}.${field.name}");
             };
-            let pointee = native_field_pointee(ctx, decl, field);
+            let pointee = native_field_pointee(ctx, decl, field, path);
             let (width, natural) = match pointee {
                 ScalarPointee(kind) => {
                     let bytes = integer_spec(kind).bits / 8;
@@ -360,7 +413,15 @@ let infer_native_layout_query
         fail_tc("${full} requires one explicit native record type argument")
     };
     require_call_arity(full, if method == "offset_of" { 1 } else { 0 }, args);
-    let candidate = resolve_native_name(p2.ctx, p2.current, p2.generics, query.targs[0]);
+    let usage = if method == "offset_of" {
+        LayoutOffset(
+            match args.values[0].value {
+                EStr(name) => Some(name),
+                _ => None,
+            }
+        )
+    } else { LayoutType };
+    let candidate = resolve_native_name(p2.ctx, p2.current, p2.generics, query.targs[0], usage);
     let value = match candidate {
         Some(name) => {
             if method == "offset_of" {

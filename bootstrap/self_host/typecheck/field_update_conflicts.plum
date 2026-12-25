@@ -107,7 +107,7 @@ let fail_conflicting_field_update
             JsonEntry { key: "path", value: JsonString(path) },
             JsonEntry { key: "previousPath", value: JsonString(previous) },
         ]),
-        fix: None,
+        fixes: [],
         related: related,
     })
 }

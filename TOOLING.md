@@ -45,6 +45,13 @@ count when the method is checked against a signature that includes it.
 It includes the written name in `data.name` and the required and supplied
 type argument counts in `data.expected` and `data.actual`. It links to the
 declaration when source is available.
+`AMBIGUOUS_TYPE_NAME` underlines the bare type name in an annotation or
+native record type argument. It includes the spelling in `data.name` and
+the visible qualified names in sorted order in `data.candidates`. Each
+navigable declaration has a related location. The editor offers a separate
+replacement for each candidate that resolves in this file and fits the
+type arguments and use site. A file-local alias can supply the qualifier
+when the canonical path is shadowed.
 `UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
 `function` for a bare call. A type lookup uses `type` and underlines the
@@ -97,7 +104,10 @@ Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
 and replacement `text` for the diagnostic's source file. An insertion has
-equal `start` and `end` offsets.
+equal `start` and `end` offsets. When there are multiple choices, `fixes`
+contains an array of these objects in place of `fix`. Apply just one choice.
+The language server puts the versioned edits in `data.fix` or `data.fixes`
+for clients that support versioned document changes.
 
 Exit status `0` means the check passed and `1` means it reported an
 error. If the check cannot produce a report or the invocation is

@@ -66,7 +66,7 @@ let check_type_arity
                 JsonEntry { key: "expected", value: JsonNumber(expected.to_float()) },
                 JsonEntry { key: "actual", value: JsonNumber(actual.to_float()) },
             ]),
-            fix: None,
+            fixes: [],
             related: type_declaration_note(ctx.generic_scopes, source, name, declaration)
         });
     }
@@ -137,7 +137,7 @@ let fail_private_type
             },
             JsonEntry { key: "declaringModule", value: JsonString(owner) },
         ]),
-        fix: None,
+        fixes: [],
         related: type_declaration_link(declaration)
     })
 }
@@ -155,6 +155,87 @@ let type_declaration_location
             end: Some(offset + String.char_len(name))
         })
     }
+
+let fail_ambiguous_type
+    (ctx: TyContext)
+    (viewer: String)
+    (site: TypeUseSite)
+    (candidates: Array[TypeCandidate])
+    (message: String): Unit
+= {
+    let source = site.source;
+    let name = parser.join_dot(source.segments);
+    let sorted = Array.sort_by(candidates, |a: TypeCandidate, b: TypeCandidate| a.name <= b.name);
+    let mut names = [];
+    let mut related = [];
+    let mut fixes = [];
+    for i in 0..sorted.len() {
+        let candidate = sorted[i];
+        let identity = candidate.name;
+        match type_declaration_location(candidate.path, name, candidate.offset) {
+            Some(loc) => {
+                related = related.push(diagnostic.RelatedLocation {
+                    location: loc,
+                    message: "${identity} declared here"
+                });
+            },
+            None => (),
+        };
+        // Repeated declarations have separate locations but no unique spelling.
+        if i == 0 || sorted[i - 1].name != identity {
+            names = names.push(JsonString(identity));
+            let unique = i + 1 == sorted.len() || sorted[i + 1].name != identity;
+            if unique && diagnostic.navigable_source_path(source.source_path) && source.start >= 0
+                && source.end > source.start
+                && candidate_fits(ctx, viewer, identity, site.arity, site.usage) {
+                    match candidate_spelling(source.source_path, identity, name) {
+                        Some(written) => {
+                            fixes = fixes.push(replacement_fix(source.start, source.end, written));
+                        },
+                        None => (),
+                    };
+                };
+        };
+    };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "AMBIGUOUS_TYPE_NAME",
+        message: message,
+        location: type_name_location(source),
+        data: JsonObject([
+            JsonEntry { key: "name", value: JsonString(name) },
+            JsonEntry { key: "candidates", value: JsonArray(names) },
+        ]),
+        fixes: fixes,
+        related: related
+    })
+}
+
+// Prefer the canonical spelling. A local alias can redirect it, in which
+// case an imported alias or explicit package path can still name the type.
+let candidate_spelling (file: String) (identity: String) (name: String): Option[String] = {
+    let valid = |written| Array.all(written.split("."), lexer.is_source_identifier)
+        && rewrite_type_path_at(file, written) == identity;
+    if valid(identity) { Some(identity) }
+    else {
+        let mut choices = [];
+        for binding in USES.get() {
+            if binding.path == file {
+                let written = parser.qualify_type(binding.local, name);
+                if valid(written) {
+                    choices = choices.push(written);
+                };
+            };
+        };
+        let scope = PACKAGES.get();
+        for module_name in Map.keys(scope.qualified) {
+            let written = parser.qualify_type(module_name, name);
+            if valid(written) {
+                choices = choices.push(written);
+            };
+        };
+        Array.first(Array.sort_string(choices))
+    }
+}
 
 let fail_unresolved_type
     (ctx: TyContext)
@@ -236,7 +317,7 @@ let type_suggestions
     };
     identifier_suggestions(leaf, names, |candidate| {
         let written = parser.qualify_type(qualifier, candidate);
-        type_can_replace(ctx, viewer, in_scope, written, args, usage)
+        type_can_replace(ctx, viewer, in_scope, written, args, usage, bare)
     })
 }
 
@@ -247,7 +328,8 @@ let type_can_replace
     (in_scope: Array[String])
     (written: String)
     (args: Array[ITy])
-    (usage: TypeUse): Bool
+    (usage: TypeUse)
+    (bare: Bool): Bool
 = {
     let arity = args.len();
     if Option.is_some(integer_named(written)) { arity == 0 }
@@ -260,27 +342,58 @@ let type_can_replace
     }
     else if Array.contains(in_scope, written) { usage == OrdinaryType && arity == 0 }
     else {
-        match select_type_name(ctx, viewer, rewrite_type_path(written), false) {
+        match select_type_name(ctx, viewer, rewrite_type_path(written), Speculative) {
             None => false,
-            Some(identity) => if usage != OrdinaryType {
-                match find_native_record(ctx.native_records, identity) {
-                    Some(record) => type_is_visible(viewer, record.item.module, record.item.is_pub),
-                    None => false,
-                }
-            } else {
-                match find_struct(ctx, identity) {
-                    Some(info) => type_is_visible(viewer, info.module, info.is_pub)
-                        && info.generics.len() == arity,
-                    None => match find_enum(ctx, identity) {
-                        Some(info) => type_is_visible(viewer, info.module, info.is_pub)
-                            && info.generics.len() == arity,
-                        None => false,
-                    },
-                }
-            },
+            Some(identity) => candidate_fits(
+                ctx,
+                viewer,
+                identity,
+                if bare { None } else { Some(arity) },
+                usage
+            ),
         }
     }
 }
+
+let candidate_fits
+    (ctx: TyContext)
+    (viewer: String)
+    (identity: String)
+    (arity: Option[Int])
+    (usage: TypeUse): Bool
+=
+    if usage == OrdinaryType {
+        match find_struct(ctx, identity) {
+            Some(info) => type_is_visible(viewer, info.module, info.is_pub)
+                && info.generics.len() == Option.unwrap_or(arity, 0),
+            None => match find_enum(ctx, identity) {
+                Some(info) => type_is_visible(viewer, info.module, info.is_pub)
+                    && info.generics.len() == Option.unwrap_or(arity, 0),
+                None => false,
+            },
+        }
+    } else if Option.is_some(arity) { false }
+    else {
+        match find_native_record(ctx.native_records, identity) {
+            Some(record) => type_is_visible(viewer, record.item.module, record.item.is_pub)
+                && match usage {
+                    NativeField(active) => inline_native_choice(
+                        ctx,
+                        record,
+                        active,
+                        ref(Set.new(()))
+                    ),
+                    LayoutOffset(None) => false,
+                    LayoutOffset(Some(field)) => Array.any(
+                        record.fields,
+                        |f| f.name == field
+                            && type_is_visible(viewer, record.item.module, f.is_pub)
+                    ),
+                    _ => true,
+                },
+            None => false,
+        }
+    }
 
 // The parser gives a shorthand EIdent or PIdent the same offset as its label.
 enum FieldNameEdit { RenameField, ExpandShorthand, NoFieldEdit }
@@ -348,7 +461,7 @@ let fail_private_field
                 None => data,
             }
         ),
-        fix: None,
+        fixes: [],
         related: match field_name_declaration_note(info.path, field) {
             Some(note) => [note],
             None => [],
@@ -435,18 +548,21 @@ let identifier_fix
     match (location, replacement_suffix) {
         (Some(loc), Some(suffix)) if suggestions.len() == 1 => {
             let replacement = suggestions[0].concat(suffix);
-            Option.map(loc.end, |end| diagnostic.Fix {
-                title: "Replace with `${replacement}`",
-                edits: [
-                    diagnostic.SourceEdit {
-                        start: loc.start,
-                        end: end,
-                        text: replacement
-                    }
-                ]
-            })
+            Option.map(loc.end, |end| replacement_fix(loc.start, end, replacement))
         },
         _ => None,
+    }
+
+let replacement_fix (start: Int) (end: Int) (replacement: String): diagnostic.Fix =
+    diagnostic.Fix {
+        title: "Replace with `${replacement}`",
+        edits: [
+            diagnostic.SourceEdit {
+                start: start,
+                end: end,
+                text: replacement
+            }
+        ]
     }
 
 let fail_suggested_name
@@ -471,7 +587,7 @@ let fail_suggested_name
                 })
             }
         ),
-        fix: fix,
+        fixes: diagnostic.single_fix(fix),
         related: [],
     })
 

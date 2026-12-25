@@ -895,6 +895,11 @@ Worth knowing before you "fix" them:
   use `type_is_visible` and `fail_private_field` to enforce field privacy.
   Keep coverage for every path. A positional pattern reaches every
   field and points at the constructor when one is private.
+- **Ambiguous type names.** `select_type_name` applies local, root and
+  prelude precedence before collecting visible fallback candidates. Only
+  positioned type uses report `AMBIGUOUS_TYPE_NAME`. Speculative lookups
+  for spelling suggestions skip ambiguous names. Keep the candidate list
+  independent of which choices can be used as edits.
 - **Marking a `pub struct`'s fields is not automatic.** `Map`, `Set`
   and `MapEntry` keep private fields on purpose; every other prelude
   and compiler struct had its fields opened when this landed. If you
