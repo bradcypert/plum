@@ -139,6 +139,15 @@ let infer_expected_with_context
                 Some(expected),
                 defer_mismatch
             ),
+            ESelect(arms, _) => infer_select(
+                p2,
+                state,
+                env,
+                acc,
+                arms,
+                Some(expected),
+                defer_mismatch
+            ),
             EArray(elems) => match expected {
                 ITStruct("Array", _) if defer_mismatch && Array.is_empty(elems) =>
                     infer_expr(p2, state, env, acc, e),

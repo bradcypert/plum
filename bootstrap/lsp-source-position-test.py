@@ -1438,6 +1438,10 @@ def check_ambiguous_type_names(compiler):
             ('let demo (): Int = Pair { n: 1, label: "ok" }\n', pairs, []),
             ('let demo (): left.Pair = { Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
             ('let demo (): Array[left.Pair] = [Pair { n: 1, label: "ok" }]\n', pairs, pairs[:1]),
+            ('let demo (p: left.Pair): Array[left.Pair] = [Pair { n: 1, label: "ok" }].push(p)\n',
+             pairs, pairs[:1]),
+            ('let demo (rx: Receiver[Int]): left.Pair = select { v = rx => Pair { n: 1, label: "ok" } }\n',
+             pairs, pairs[:1]),
             ('let demo (): Array[left.Pair] = if true { [] } else { [Pair { n: 1, label: "ok" }] }\n',
              pairs, pairs[:1]),
             ('let consume (f: (Bool) -> Array[left.Pair]): Array[left.Pair] = f(true)\n'
@@ -1493,7 +1497,7 @@ def check_ambiguous_type_names(compiler):
 
 def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases):
     path = project / "main.plum"
-    clean = "struct Shade {}\nlet demo (x: Shade): Unit = ()\n"
+    clean = "struct Shade {}\nlet demo (x: Shade): Shade = Shade {}\n"
     path.write_bytes(clean.encode())
     document = {"uri": uri(path)}
     client = Client(compiler, scratch)
@@ -1527,12 +1531,15 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
             "textDocument": {**document, "text": clean, "version": 0}
         })
         assert check_disk(clean, 0) == []
+        [handle] = check_disk("let demo () = third.Shade {}\n", 1)
+        assert "handle Shade cannot be built" in handle["message"], handle
+        path.write_bytes(clean.encode())
         for index, (source, candidates, choices) in enumerate(cases):
             version = 2 * index + 1
             name = candidates[0].split(".")[1]
-            start = source.index(name, source.rfind("let demo")) if "let demo" in source else source.index(name)
-            if source[start - 1] == ".":
-                start = source.index(name, start + len(name))
+            # A qualified annotation or spread may mention the same type.
+            [occurrence] = re.finditer(r"(?<![.\w])" + re.escape(name) + r"\b", source)
+            start = occurrence.start()
             end = start + len(name)
             span = {"start": diagnostic_position(source, start),
                     "end": diagnostic_position(source, end)}

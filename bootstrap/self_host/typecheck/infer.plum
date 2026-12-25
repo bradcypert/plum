@@ -1956,7 +1956,7 @@ let infer_expr_inner
         // Channels ARE supported -- `channel[T]()`, `send`, `recv`. Only
         // `select` is not, and saying "select/channels" sent people
         // looking for a channel bug that was not there.
-        ESelect(arms, _) => infer_select(p2, state, env, acc, arms),
+        ESelect(arms, _) => infer_select(p2, state, env, acc, arms, None, false),
     }
 
 let infer_expr_for_return
@@ -6536,7 +6536,7 @@ let infer_struct_lit_expected
     // allocate a cell with no native handle in it, which every later
     // use would read as garbage. `from_raw` is the only way to build
     // one, so this is where the other way is closed off.
-    if ctx_is_handle(p2.ctx, name) {
+    if Option.unwrap_or(Option.map(selected, |info| info.is_handle), false) {
         fail_tc(
             "handle ${parser.bare_type_name(name)} cannot be built with a struct literal -- use "
                 .concat(parser.bare_type_name(name))
@@ -6900,7 +6900,9 @@ let infer_select
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (arms: Array[parser.SelectArmNode]): InferResult
+    (arms: Array[parser.SelectArmNode])
+    (expected: Option[ITy])
+    (defer_mismatch: Bool): InferResult
 =
     if Array.is_empty(arms) {
         fail_tc("`select` needs at least one arm; a select with none can never proceed");
@@ -6930,7 +6932,7 @@ let infer_select
         if shape.other > 1 { fail_tc("`select` can have only one `else` arm") } else { () };
         if shape.after > 1 { fail_tc("`select` can have only one timeout arm") } else { () };
         let here = current_err_offset(());
-        let r = infer_select_arms(p2, state, env, acc, arms, 0, None, []);
+        let r = infer_select_arms(p2, state, env, acc, arms, 0, None, expected, defer_mismatch, []);
         set_stmt_pos(here);
         ir_leaf(Option.unwrap_or(r.ty, ITUnit), r.subst, r.state, TSelect(r.tarms))
     }
@@ -6950,6 +6952,8 @@ let infer_select_arms
     (arms: Array[parser.SelectArmNode])
     (i: Int)
     (result_ty: Option[ITy])
+    (expected: Option[ITy])
+    (defer_mismatch: Bool)
     (tarms: Array[TSelectArm]): SelectArmsResult
 =
     if i >= arms.len() {
@@ -6963,7 +6967,7 @@ let infer_select_arms
     else {
         // Same as `match`: an arm's errors belong to the arm.
         set_stmt_pos(arms[i].start);
-        let a = infer_select_arm(p2, state, env, acc, arms[i]);
+        let a = infer_select_arm(p2, state, env, acc, arms[i], expected, defer_mismatch);
         let result = unify_branch_result(result_ty, a.ty, a.subst, "`select` arms: ");
         infer_select_arms(
             p2,
@@ -6973,6 +6977,8 @@ let infer_select_arms
             arms,
             i + 1,
             Some(result.ty),
+            expected,
+            defer_mismatch,
             tarms.push(a.tarm)
         )
     }
@@ -6989,7 +6995,9 @@ let infer_select_arm
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (arm: parser.SelectArmNode): SelectOneArm
+    (arm: parser.SelectArmNode)
+    (expected: Option[ITy])
+    (defer_mismatch: Bool): SelectOneArm
 =
     match arm.kind {
         SARecv(pattern, chan) => {
@@ -7023,7 +7031,15 @@ let infer_select_arm
                 )
             );
             note_scope(br.env, arm.scope.start, arm.scope.end);
-            let bodyr = infer_expr(p2, br.state, br.env, br.subst, arm.body);
+            let bodyr = infer_optional_expected_value(
+                p2,
+                br.state,
+                br.env,
+                br.subst,
+                arm.body,
+                expected,
+                defer_mismatch
+            );
             SelectOneArm {
                 ty: bodyr.ty,
                 subst: bodyr.subst,
@@ -7043,7 +7059,15 @@ let infer_select_arm
                     dr.subst
                 },
             };
-            let bodyr = infer_expr(p2, dr.state, env, s1, arm.body);
+            let bodyr = infer_optional_expected_value(
+                p2,
+                dr.state,
+                env,
+                s1,
+                arm.body,
+                expected,
+                defer_mismatch
+            );
             SelectOneArm {
                 ty: bodyr.ty,
                 subst: bodyr.subst,
@@ -7052,7 +7076,15 @@ let infer_select_arm
             }
         },
         SAElse => {
-            let bodyr = infer_expr(p2, state, env, acc, arm.body);
+            let bodyr = infer_optional_expected_value(
+                p2,
+                state,
+                env,
+                acc,
+                arm.body,
+                expected,
+                defer_mismatch
+            );
             SelectOneArm {
                 ty: bodyr.ty,
                 subst: bodyr.subst,

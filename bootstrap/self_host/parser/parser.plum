@@ -152,12 +152,14 @@ pub let has_contextual_literal (e: PExpr): Bool = match e {
         false
     ),
     EArray(items) | ETuple(items) => Array.any(items, has_contextual_literal),
+    EField(receiver, _, _) => has_contextual_literal(receiver),
     ECall(callee, args, _, _) => has_contextual_literal(callee)
         || Array.any(args, |arg| arg.contextual_literal),
     EPipe(lhs, rhs, _) => lhs.contextual_literal || has_contextual_literal(rhs),
     EIf(_, yes, no) => has_contextual_literal(EBlock(yes))
         || Option.unwrap_or(Option.map(no, has_contextual_literal), false),
     EMatch(_, arms, _, _) => Array.any(arms, |arm| has_contextual_literal(arm.body)),
+    ESelect(arms, _) => Array.any(arms, |arm| has_contextual_literal(arm.body)),
     _ => false,
 }
 
