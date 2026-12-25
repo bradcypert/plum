@@ -17,19 +17,38 @@ struct Expansion {
     generation: Ref[Int],
 }
 
-let format_layout (path: String) (src: String): String = format_layout_kept(path, src, [])
+// Keep the original token ranges lazy. Most sources need no restoration,
+// and a changed layout can reuse the same original ranges across stages.
+struct LayoutSource {
+    text: String,
+    kept: Array[KeptRange],
+    ranges: Ref[Option[lexer.ByteTokenRanges]]
+}
 
-let format_layout_kept (path: String) (src: String) (kept: Array[KeptRange]): String = {
-    let expanded = restore_kept(path, src, expand_layout(path, src, kept), kept);
-    let indented = restore_kept(path, src, format_once(path, expanded), kept);
-    restore_kept(path, src, format_width_kept(path, indented, kept), kept)
+let layout_source (src: String) (kept: Array[KeptRange]): LayoutSource =
+    LayoutSource {
+        text: src,
+        kept: kept,
+        ranges: ref(None)
+    }
+
+let format_layout
+    (path: String)
+    (src: String)
+    (original: lexer.LexedSource)
+    (kept: Array[KeptRange]): String
+= {
+    let input = layout_source(src, kept);
+    let expanded = restore_kept(path, input, expand_layout(path, input, original));
+    let indented = restore_kept(path, input, format_once(path, expanded));
+    restore_kept(path, input, format_width_kept(path, indented, kept))
 }
 
 // Finish with the parser and its structural working set before indentation
 // or width layout starts allocating its own token stream.
-let expand_layout (path: String) (src: String) (kept: Array[KeptRange]): String = {
-    let original = lexer.tokenize_spanned_at(src, path);
-    let normalized = restore_kept(path, src, normalize_gaps(src, original), kept);
+let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSource): String = {
+    let src = input.text;
+    let normalized = restore_kept(path, input, normalize_gaps(src, original));
     // Restoring protected gaps can also recover the original byte positions.
     let lexed = if normalized == src { original } else {
         lexer.tokenize_spanned_at(normalized, path)
@@ -365,8 +384,10 @@ pub let test_expansion_preserves_runs_and_nested_anchors (): Unit = {
     let expected = prefix.concat("\r\n        ").concat(literal)
         .concat("        {\r\n            let y = 2;\r\n            y + x\r\n        }\r\n    },")
         .concat("\r\n    {\r\n        let z = 3;\r\n        z\r\n    }").concat(tail);
-    assert_eq(expand_layout("<test>", src, []), expected);
-    assert_eq(expand_layout("<test>", expected, []), expected);
+    for text in [src, expected] {
+        let input = layout_source(text, []);
+        assert_eq(expand_layout("<test>", input, lexer.tokenize_spanned(text)), expected);
+    };
 }
 
 let trailing_indent (gap: String): Int = {
