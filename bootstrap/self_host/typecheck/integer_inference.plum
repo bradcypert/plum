@@ -32,13 +32,25 @@ let infer_expected_value
     (expected0: ITy)
     (defer_mismatch: Bool): InferResult
 = {
+    infer_expected_with_context(p2, state, env, acc, e, expected0, defer_mismatch, false)
+}
+
+// A block tail reached through the guard below already has context. Reuse
+// that decision down a chain of blocks instead of scanning each tail again.
+let infer_expected_with_context
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (e: parser.PExpr)
+    (expected0: ITy)
+    (defer_mismatch: Bool)
+    (contextual: Bool): InferResult
+= {
     let expected = subst_apply(acc, expected0);
-    let contextual_struct = match (e, expected) {
-        (EStructLit(_, _, _, _), ITStruct(_, args)) => !Array.is_empty(args),
-        _ => false,
-    };
-    if !contextual_struct && !has_fixed_ty(expected) { infer_expr(p2, state, env, acc, e) }
-    else {
+    if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
+        infer_expr(p2, state, env, acc, e)
+    } else {
         match e {
             EInt(text, offset) => match expected {
                 ITInteger(k) => infer_integer_literal(k, text, offset, acc, state),
@@ -58,7 +70,16 @@ let infer_expected_value
             EUnsafe(block) => {
                 let was = UNSAFE.get();
                 UNSAFE.set(true);
-                let r = infer_expected_block(p2, state, env, acc, block, expected, defer_mismatch);
+                let r = infer_expected_block(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    block,
+                    expected,
+                    defer_mismatch,
+                    true
+                );
                 UNSAFE.set(was);
                 r
             },
@@ -92,7 +113,8 @@ let infer_expected_value
                 acc,
                 block,
                 expected,
-                defer_mismatch
+                defer_mismatch,
+                true
             ),
             EIf(cond, yes, no) => infer_if_expected(
                 p2,
@@ -114,6 +136,16 @@ let infer_expected_value
                 arms,
                 start,
                 close,
+                Some(expected),
+                defer_mismatch
+            ),
+            EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, Some(expected)),
+            ESelect(arms, _) => infer_select(
+                p2,
+                state,
+                env,
+                acc,
+                arms,
                 Some(expected),
                 defer_mismatch
             ),
@@ -166,7 +198,7 @@ let infer_expected_value
                     infer_expected_closure(p2, state, env, acc, e, ptys, ret, defer_mismatch),
                 _ => infer_expr(p2, state, env, acc, e),
             },
-            ECall(callee, args, receiver, close) => {
+            ECall(callee, args, receiver, close, _) => {
                 let path = err_path(());
                 let r = infer_call_expected(
                     p2,
@@ -216,7 +248,10 @@ let infer_expected_closure
         EClosure(params, _, _) if defer_mismatch && params.len() != ptys.len() =>
             infer_expr(p2, state, env, acc, value),
         EClosure(params, body, scope) => {
-            let expected_ret = if has_fixed_ty(ITFunction(ptys, ret)) { Some(ret) } else { None };
+            let fixed = has_fixed_ty(ITFunction(ptys, ret));
+            let expected_ret = if fixed || parser.has_contextual_literal(body) { Some(ret) } else {
+                None
+            };
             infer_closure(
                 p2,
                 state,
@@ -227,7 +262,7 @@ let infer_expected_closure
                 scope,
                 ptys,
                 expected_ret,
-                defer_mismatch
+                defer_mismatch || !fixed
             )
         },
         _ => infer_expected_value(
@@ -248,13 +283,23 @@ let infer_expected_block
     (acc: Subst)
     (block: parser.PBlock)
     (expected: ITy)
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (contextual_tail: Bool): InferResult
 = {
     let r = infer_stmts(p2, state, env, acc, block, 0, []);
     match block.tail {
         Some(t) => {
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
-            let tr = infer_expected_value(p2, r.state, r.env, r.subst, t, expected, defer_mismatch);
+            let tr = infer_expected_with_context(
+                p2,
+                r.state,
+                r.env,
+                r.subst,
+                t,
+                expected,
+                defer_mismatch,
+                contextual_tail
+            );
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
                 tail: Some(tr.texpr),

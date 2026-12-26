@@ -1860,7 +1860,7 @@ let infer_expr_inner
         ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, offset) => infer_field(p2, state, env, acc, base, name, offset),
-        ECall(callee, args, receiver, close) => infer_call(
+        ECall(callee, args, receiver, close, _) => infer_call(
             p2,
             state,
             env,
@@ -1893,7 +1893,7 @@ let infer_expr_inner
             close
         ),
         EFor(pattern, iter, body) => infer_for(p2, state, env, acc, pattern, iter, body),
-        EStructLit(path, fields, spread, close) => infer_struct_lit(
+        EStructLit(path, fields, spread, close) => infer_struct_lit_expected(
             p2,
             state,
             env,
@@ -1901,7 +1901,8 @@ let infer_expr_inner
             path,
             fields,
             spread,
-            close
+            close,
+            None
         ),
         // Explicit type arguments are supported by dedicated direct calls
         // such as channel[T]() and RawPtr.from_address[T](address). The
@@ -1920,7 +1921,7 @@ let infer_expr_inner
             fail_tc("type inference not yet implemented for this expression form");
             ir_unsupported(acc, state, "generic instantiation")
         },
-        EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx),
+        EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, None),
         EArray(elems) => infer_array_lit(p2, state, env, acc, elems),
         EClosure(params, body, scope) => {
             let fr = fresh_list(state, params.len());
@@ -1955,7 +1956,7 @@ let infer_expr_inner
         // Channels ARE supported -- `channel[T]()`, `send`, `recv`. Only
         // `select` is not, and saying "select/channels" sent people
         // looking for a channel bug that was not there.
-        ESelect(arms, _) => infer_select(p2, state, env, acc, arms),
+        ESelect(arms, _) => infer_select(p2, state, env, acc, arms, None, false),
     }
 
 let infer_expr_for_return
@@ -1967,7 +1968,7 @@ let infer_expr_for_return
     (expected: ITy): InferResult
 =
     match e {
-        ECall(EField(EIdent("Array", _), "fold", _), args, _, _)
+        ECall(EField(EIdent("Array", _), "fold", _), args, _, _, _)
             if args.len() == 3 && !has_value_binding(p2, env, "Array") =>
             infer_array_fold_expected(
                 p2,
@@ -2352,9 +2353,11 @@ let infer_index
     (env: TyEnv)
     (acc: Subst)
     (base: parser.PExpr)
-    (idx: parser.PExpr): InferResult
+    (idx: parser.PExpr)
+    (expected: Option[ITy]): InferResult
 = {
-    let br = infer_expr(p2, state, env, acc, base);
+    let array_hint = Option.map(expected, |element| ITStruct("Array", [element]));
+    let br = infer_optional_expected_value(p2, state, env, acc, base, array_hint, true);
     let elem_fresh = fresh(br.state);
     let s1 = match unify(subst_apply(br.subst, br.ty), ITStruct("Array", [elem_fresh.ty])) {
         Ok(s) => subst_compose(s, br.subst),
@@ -3718,7 +3721,7 @@ let infer_call_shapes
                         state,
                         env,
                         acc,
-                        parser.CallArgument { value: base, span: args.receiver },
+                        parser.call_argument(base, args.receiver),
                         method_name,
                         member_offset,
                         args,
@@ -3905,10 +3908,7 @@ let infer_call_shapes
                                                         state,
                                                         env,
                                                         acc,
-                                                        parser.CallArgument {
-                                                            value: base,
-                                                            span: args.receiver
-                                                        },
+                                                        parser.call_argument(base, args.receiver),
                                                         method_name,
                                                         member_offset,
                                                         args,
@@ -3951,7 +3951,7 @@ let infer_call_shapes
                                 state,
                                 env,
                                 acc,
-                                parser.CallArgument { value: base, span: args.receiver },
+                                parser.call_argument(base, args.receiver),
                                 method_name,
                                 member_offset,
                                 args,
@@ -3965,7 +3965,7 @@ let infer_call_shapes
                     state,
                     env,
                     acc,
-                    parser.CallArgument { value: base, span: args.receiver },
+                    parser.call_argument(base, args.receiver),
                     method_name,
                     member_offset,
                     args,
@@ -4214,7 +4214,7 @@ let infer_array_fold_expected
     };
     let callback_params = [subst_apply(s_init, ir.ty), subst_apply(s_init, elem_fresh.ty)];
     let callback_ty = ITFunction(callback_params, subst_apply(s_init, ir.ty));
-    let fr = if has_fixed_ty(callback_ty) {
+    let fr = if has_fixed_ty(callback_ty) || parser.has_contextual_literal(callback.value) {
         infer_expected(p2, ir.state, env, s_init, callback.value, callback_ty)
     }
     else { infer_closure_seeded(p2, ir.state, env, s_init, callback.value, callback_params) };
@@ -5097,9 +5097,10 @@ let infer_call_args
             ContextualElements(_) =>
                 infer_deferred_value(p2, state, env, acc, arg, param_tys[i]),
             _ => match subst_apply(acc, param_tys[i]) {
-                ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret)) {
-                    infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
-                } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
+                ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
+                    || parser.has_contextual_literal(arg) {
+                        infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
+                    } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
                 want => infer_expected_value(p2, state, env, acc, arg, want, defer_mismatch),
             },
         };
@@ -6352,6 +6353,13 @@ let infer_stmts
 // expressions and code generation all see the same constraints.
 struct BranchResult { ty: ITy, subst: Subst }
 
+// An empty branch leaves fresh variables in its actual type. Refine only
+// the hint for the next branch, keeping actual results for unification.
+let branch_hint (expected: Option[ITy]) (actual: ITy) (acc: Subst): ITy = {
+    let hinted = seed_expected_result(acc, actual, expected);
+    subst_apply(hinted, actual)
+}
+
 let unify_branch_result
     (previous: Option[ITy])
     (ty: ITy)
@@ -6396,12 +6404,22 @@ let infer_if_expected
         }
     };
     let tr = match expected {
-        Some(t) => infer_expected_block(p2, cr.state, env, s1, then_branch, t, defer_mismatch),
+        Some(t) => infer_expected_block(
+            p2,
+            cr.state,
+            env,
+            s1,
+            then_branch,
+            t,
+            defer_mismatch,
+            false
+        ),
         None => infer_block(p2, cr.state, env, s1, then_branch)
     };
     match else_branch {
         Some(e) => {
-            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, tr.ty, defer_mismatch);
+            let hint = branch_hint(expected, tr.ty, tr.subst);
+            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, hint, defer_mismatch);
             let result = unify_branch_result(
                 Some(tr.ty),
                 er.ty,
@@ -6487,55 +6505,58 @@ let infer_for
 let check_loop_pattern (pattern: TPattern): Unit =
     if pattern_is_binding(pattern) { () } else { fail_tc("for-loop pattern must be a binding") }
 
-let infer_struct_lit
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (path: Array[String])
-    (fields0: Array[parser.FieldInitNode])
-    (spread: Option[parser.PExpr])
-    (close: Int): InferResult
-=
-    infer_struct_lit_expected(p2, state, env, acc, path, fields0, spread, close, None)
-
 let infer_struct_lit_expected
     (p2: Program2)
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (path: Array[String])
+    (path: parser.TypeName)
     (fields0: Array[parser.FieldInitNode])
     (spread: Option[parser.PExpr])
     (close: Int)
     (expected: Option[ITy]): InferResult
 = {
-    let name = if path.len() == 1 { path[0] } else { rewrite_type_path(parser.join_dot(path)) };
-    if Option.is_some(best_native_record_named(p2.ctx, p2.current, name)) {
+    let name = rewrite_type_path(parser.join_dot(path.segments));
+    let identity = select_type_name(p2.ctx, p2.current, name, AtLiteral(
+        path,
+        |candidate|
+            literal_choice(p2, state, env, acc, candidate, fields0, spread, expected)
+    ));
+    if Option.is_some(
+        Option.and_then(identity, |qname| find_native_record(p2.ctx.native_records, qname))
+    ) {
         fail_tc("native record ${name} cannot be built with a struct literal");
     };
-    check_struct_named(p2.ctx, p2.current, name);
+    let selected = Option.and_then(identity, |qname| find_struct(p2.ctx, qname));
+    match selected {
+        Some(info) => check_type_visible(p2.current, info.module, info.is_pub, "struct", name),
+        None => (),
+    };
     // A handle is registered as a zero-field struct so that every
     // existing name-resolution path works on it. That makes `File {}`
     // parse and check as an empty struct literal -- and it would
     // allocate a cell with no native handle in it, which every later
     // use would read as garbage. `from_raw` is the only way to build
     // one, so this is where the other way is closed off.
-    if ctx_is_handle(p2.ctx, name) {
+    if Option.unwrap_or(Option.map(selected, |info| info.is_handle), false) {
         fail_tc(
             "handle ${parser.bare_type_name(name)} cannot be built with a struct literal -- use "
                 .concat(parser.bare_type_name(name))
                 .concat(".from_raw(n) inside an `unsafe` block")
         )
     } else { () };
-    match best_struct(p2.ctx, p2.current, name) {
+    match selected {
         Some(info) => {
             let dotted = Array.any(fields0, |field| !Array.is_empty(field.extra_path));
             check_field_update_conflicts(fields0, dotted);
             let fr = fresh_list(state, info.generics.len());
             let lit_ty = ITStruct(info.name, fr.tys);
-            let contextual = seed_expected_result(acc, lit_ty, expected);
-            let seeded = seed_struct_spread(env, contextual, lit_ty, fr.tys, spread);
+            let contextual = match expected {
+                Some(ITStruct(_, _)) => seed_expected_result(acc, lit_ty, expected),
+                _ => acc,
+            };
+            let base_ty = local_spread_type(env, contextual, fr.tys, spread);
+            let seeded = seed_expected_result(contextual, lit_ty, base_ty);
             match spread {
                 Some(base) if dotted =>
                     infer_dotted_struct_update(
@@ -6614,26 +6635,21 @@ let infer_flat_struct_lit
 
 // Use an already known local spread type as context for generic writes.
 // Initializers may constrain the spread, so leave its inference in source order.
-let seed_struct_spread
+let local_spread_type
     (env: TyEnv)
     (acc: Subst)
-    (lit_ty: ITy)
     (args: Array[ITy])
-    (spread: Option[parser.PExpr]): Subst
+    (spread: Option[parser.PExpr]): Option[ITy]
 =
     match spread {
         Some(EIdent(name, _)) if !Array.is_empty(args) => match tyenv_lookup(env, name) {
             Some(binding) => match subst_apply(acc, binding.ty) {
-                ITStruct(owner, types) => seed_expected_result(
-                    acc,
-                    lit_ty,
-                    Some(ITStruct(owner, types))
-                ),
-                _ => acc,
+                ITStruct(owner, types) => Some(ITStruct(owner, types)),
+                _ => None,
             },
-            None => acc,
+            None => None,
         },
-        _ => acc,
+        _ => None,
     }
 
 let unify_struct_spread
@@ -6818,6 +6834,7 @@ let infer_match_expected
             arms,
             0,
             expected,
+            expected,
             defer_mismatch,
             []
         );
@@ -6881,7 +6898,9 @@ let infer_select
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (arms: Array[parser.SelectArmNode]): InferResult
+    (arms: Array[parser.SelectArmNode])
+    (expected: Option[ITy])
+    (defer_mismatch: Bool): InferResult
 =
     if Array.is_empty(arms) {
         fail_tc("`select` needs at least one arm; a select with none can never proceed");
@@ -6911,7 +6930,7 @@ let infer_select
         if shape.other > 1 { fail_tc("`select` can have only one `else` arm") } else { () };
         if shape.after > 1 { fail_tc("`select` can have only one timeout arm") } else { () };
         let here = current_err_offset(());
-        let r = infer_select_arms(p2, state, env, acc, arms, 0, None, []);
+        let r = infer_select_arms(p2, state, env, acc, arms, 0, None, expected, defer_mismatch, []);
         set_stmt_pos(here);
         ir_leaf(Option.unwrap_or(r.ty, ITUnit), r.subst, r.state, TSelect(r.tarms))
     }
@@ -6931,6 +6950,8 @@ let infer_select_arms
     (arms: Array[parser.SelectArmNode])
     (i: Int)
     (result_ty: Option[ITy])
+    (expected: Option[ITy])
+    (defer_mismatch: Bool)
     (tarms: Array[TSelectArm]): SelectArmsResult
 =
     if i >= arms.len() {
@@ -6944,7 +6965,11 @@ let infer_select_arms
     else {
         // Same as `match`: an arm's errors belong to the arm.
         set_stmt_pos(arms[i].start);
-        let a = infer_select_arm(p2, state, env, acc, arms[i]);
+        let hint = match result_ty {
+            Some(ty) => Some(branch_hint(expected, ty, acc)),
+            None => expected,
+        };
+        let a = infer_select_arm(p2, state, env, acc, arms[i], hint, defer_mismatch);
         let result = unify_branch_result(result_ty, a.ty, a.subst, "`select` arms: ");
         infer_select_arms(
             p2,
@@ -6954,6 +6979,8 @@ let infer_select_arms
             arms,
             i + 1,
             Some(result.ty),
+            expected,
+            defer_mismatch,
             tarms.push(a.tarm)
         )
     }
@@ -6970,7 +6997,9 @@ let infer_select_arm
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (arm: parser.SelectArmNode): SelectOneArm
+    (arm: parser.SelectArmNode)
+    (expected: Option[ITy])
+    (defer_mismatch: Bool): SelectOneArm
 =
     match arm.kind {
         SARecv(pattern, chan) => {
@@ -7004,7 +7033,15 @@ let infer_select_arm
                 )
             );
             note_scope(br.env, arm.scope.start, arm.scope.end);
-            let bodyr = infer_expr(p2, br.state, br.env, br.subst, arm.body);
+            let bodyr = infer_optional_expected_value(
+                p2,
+                br.state,
+                br.env,
+                br.subst,
+                arm.body,
+                expected,
+                defer_mismatch
+            );
             SelectOneArm {
                 ty: bodyr.ty,
                 subst: bodyr.subst,
@@ -7024,7 +7061,15 @@ let infer_select_arm
                     dr.subst
                 },
             };
-            let bodyr = infer_expr(p2, dr.state, env, s1, arm.body);
+            let bodyr = infer_optional_expected_value(
+                p2,
+                dr.state,
+                env,
+                s1,
+                arm.body,
+                expected,
+                defer_mismatch
+            );
             SelectOneArm {
                 ty: bodyr.ty,
                 subst: bodyr.subst,
@@ -7033,7 +7078,15 @@ let infer_select_arm
             }
         },
         SAElse => {
-            let bodyr = infer_expr(p2, state, env, acc, arm.body);
+            let bodyr = infer_optional_expected_value(
+                p2,
+                state,
+                env,
+                acc,
+                arm.body,
+                expected,
+                defer_mismatch
+            );
             SelectOneArm {
                 ty: bodyr.ty,
                 subst: bodyr.subst,
@@ -7151,6 +7204,7 @@ let infer_match_arms
     (arms: Array[parser.MatchArmNode])
     (i: Int)
     (result_ty: Option[ITy])
+    (expected: Option[ITy])
     (defer_mismatch: Bool)
     (tarms: Array[TArm]): ArmsResult
 =
@@ -7210,13 +7264,14 @@ let infer_match_arms
                 tguard: None
             },
         };
+        let hint = Option.map(result_ty, |ty| branch_hint(expected, ty, gr.subst));
         let bodyr = infer_optional_expected_value(
             p2,
             gr.state,
             br.env,
             gr.subst,
             arms[i].body,
-            result_ty,
+            hint,
             defer_mismatch
         );
         let previous = if defer_mismatch && i == 0 { None } else { result_ty };
@@ -7230,6 +7285,7 @@ let infer_match_arms
             arms,
             i + 1,
             Some(result.ty),
+            expected,
             defer_mismatch,
             tarms.push(TArm {
                 pattern: br.pattern,

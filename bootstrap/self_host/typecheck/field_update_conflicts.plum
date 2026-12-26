@@ -30,20 +30,39 @@ let check_field_update_conflicts (fields: Array[parser.FieldInitNode]) (dotted: 
 let index_field_writes
     (fields: Array[parser.FieldInitNode])
     (skip: Int): Map[String, WrittenFieldPath]
+=
+    match try_index_field_writes(fields, skip) {
+        Ok(writes) => writes,
+        Err(pair) => {
+            let (first, later) = pair;
+            fail_conflicting_field_update(fields[first], fields[later]);
+            Map.new(())
+        },
+    }
+
+let try_index_field_writes
+    (fields: Array[parser.FieldInitNode])
+    (skip: Int): Result[Map[String, WrittenFieldPath], (Int, Int)]
 = {
     let mut seen: Map[String, WrittenFieldPath] = Map.new(());
+    let mut conflict = None;
     for i in 0..fields.len() {
-        if i != skip {
+        if i != skip && Option.is_none(conflict) {
             let field = fields[i];
             match record_field_path(field, i, field.name, 0, seen) {
                 Ok(next) => {
                     seen = next;
                 },
-                Err(first) => fail_conflicting_field_update(fields[first], field),
+                Err(first) => {
+                    conflict = Some((first, i));
+                },
             };
         };
     };
-    seen
+    match conflict {
+        Some(pair) => Err(pair),
+        None => Ok(seen),
+    }
 }
 
 let record_field_path

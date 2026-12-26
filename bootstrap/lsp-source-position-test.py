@@ -1373,13 +1373,18 @@ def check_ambiguous_type_names(compiler):
         root = Path(directory)
         project, scratch = root / "project", root / "scratch"
         scratch.mkdir()
-        path = project / "main.plum"
         definitions = {
             "left": 'let caption (): String = "é😀" pub struct Shade { pub value: Int }\r\n'
                     'pub struct Box[T] { pub value: T }\r\n'
+                    'pub struct Pair { pub n: Int, pub label: String }\r\n'
+                    'pub struct Cell { pub x: Int, pub y: Int }\r\n'
+                    'pub struct View[T] { pub item: Cell, pub value: T }\r\n'
                     'pub extern "C" struct Header { pub id: U32 }\r\n',
             "right": 'pub enum Shade { Dark }\n'
                      'pub enum Box { Empty }\n'
+                     'pub struct Pair { pub n: Int, pub label: String }\n'
+                     'pub struct Cell { pub x: Int, y: Int }\n'
+                     'pub struct View[T] { pub item: Cell, pub value: T }\n'
                      'pub extern "C" struct Header { other: U32 }\n',
             "third": 'pub handle Shade { on_drop: release }\n'
                      'extern "C" { fn release(raw: Int); }\n'
@@ -1397,6 +1402,9 @@ def check_ambiguous_type_names(compiler):
         shades = ["left.Shade", "right.Shade", "third.Shade"]
         headers = ["left.Header", "right.Header", "third.Header"]
         boxes = ["left.Box", "right.Box"]
+        pairs = ["left.Pair", "right.Pair"]
+        cells = ["left.Cell", "right.Cell"]
+        views = ["left.View", "right.View"]
         cases = (
             ('let caption (): String = "😀" let demo (x: Array[Shade]): Unit = ()\r\n',
              shades, shades),
@@ -1414,104 +1422,215 @@ def check_ambiguous_type_names(compiler):
             ("let align = NativeLayout.align_of[Header]()\n", headers, headers[:2]),
             ('let off = NativeLayout.offset_of[Header]("id")\n', headers, headers[:1]),
             ('let off = NativeLayout.offset_of[Header]("other")\n', headers, []),
+            ('let caption (): String = "😀" let demo () = Shade { value: 1 }\r\n', shades, shades[:1]),
+            ("use right as left;\nuse left as l;\nlet demo () = Shade { value: 1 }\n",
+             shades, ["l.Shade"]),
+            ("let demo () = Shade {}\n", shades, []),
+            ("let demo () = Shade { value: true }\n", shades, []),
+            ("let demo () = Header { value: 1 }\n", headers, []),
+            ('let demo (n: Int) = Pair { n, label: "ok" }\n', pairs, pairs),
+            ('let n: Int = 1\nlet demo () = Pair { n, label: "ok" }\n', pairs, pairs),
+            ('let demo (n: Int) = Pair { n: n + 1, label: "ok" }\n', pairs, pairs),
+            ('let base = left.Pair { n: 1, label: "ok" }\n'
+             'let demo () = Pair { n: 2, ..base }\n', pairs, pairs[:1]),
+            ('let demo () = |base| Pair { n: 2, ..base }\n', pairs, []),
+            ('let choose[T] (first: T) (second: T): T = first\n'
+             'let demo (p: left.Pair) = choose(Pair { n: 1, label: "ok" }, p)\n', pairs, []),
+            ('let choose[T] (first: T) (second: T): T = first\n'
+             'let demo (p: left.Pair) = choose(p, Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
+            ('let choose[T] (first: T) (second: T): T = first\n'
+             'let demo (p: left.Pair) = choose(Pair { n: 2, ..p }, p)\n', pairs, []),
+            ('let demo (): left.Pair = Pair { n: 1, label: "ok" }\n', pairs, pairs[:1]),
+            ('let demo (): Int = Pair { n: 1, label: "ok" }\n', pairs, []),
+            ('let demo (): left.Pair = { Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
+            ('let demo (): Array[left.Pair] = [Pair { n: 1, label: "ok" }]\n', pairs, pairs[:1]),
+            ('let demo (p: left.Pair): Array[left.Pair] = [Pair { n: 1, label: "ok" }].push(p)\n',
+             pairs, pairs[:1]),
+            ('let demo (rx: Receiver[Int]): left.Pair = select { v = rx => Pair { n: 1, label: "ok" } }\n',
+             pairs, pairs[:1]),
+            ('let demo (rx: Receiver[Int]) = select { v = rx => left.Pair { n: 1, label: "ok" }, '
+             'else => Pair { n: 2, label: "ok" } }\n', pairs, pairs[:1]),
+            ('let demo (): left.Pair = [Pair { n: 1, label: "ok" }][0]\n', pairs, pairs[:1]),
+            ('let take (p: left.Pair): Unit = ()\n'
+             'let demo () = take([Pair { n: 1, label: "ok" }][0])\n', pairs, pairs[:1]),
+            ('let demo (p: left.Pair): Array[left.Pair] = [Pair { n: 1, label: "ok" }].push(p).push(p)\n',
+             pairs, pairs[:1]),
+            ('let demo (): Array[left.Pair] = if true { [] } else { [Pair { n: 1, label: "ok" }] }\n',
+             pairs, pairs[:1]),
+            ('let consume (f: (Bool) -> Array[left.Pair]): Array[left.Pair] = f(true)\n'
+             'let demo () = consume(|flag| match flag { true => [], false => [Pair { n: 1, label: "ok" }], })\n',
+             pairs, pairs[:1]),
+            ('let demo (): Ref[Ref[left.Pair]] = ref(ref(Pair { n: 1, label: "ok" }))\n', pairs, pairs[:1]),
+            ('let demo (): Ref[Ref[left.Pair]] = Pair { n: 1, label: "ok" } |> ref |> ref\n', pairs, pairs[:1]),
+            ('let demo (): Ref[left.Pair] = ref(Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
+            ('let use_pair (f: (Unit) -> left.Pair): left.Pair = f(())\n'
+             'let demo () = use_pair(|u| Pair { n: 1, label: "ok" })\n', pairs, pairs[:1]),
+            ('let demo (): (Unit) -> left.Pair = |u| Pair { n: 1, label: "ok" }\n', pairs, pairs[:1]),
+            ('let demo (): Array[left.Pair] = Array.map([1], |n| Pair { n, label: "ok" })\n', pairs, pairs[:1]),
+            ('let demo () = Array.fold([1], left.Pair { n: 1, label: "ok" }, '
+             '|p, n| Pair { n, label: "ok" })\n', pairs, pairs[:1]),
+            ('let demo (): left.Pair = { { { Pair { n: 1, label: "ok" } } } }\n', pairs, pairs[:1]),
+            ('let demo (): Ref[left.Pair] = Pair { n: 1, label: "ok" } |> ref\n', pairs, pairs[:1]),
+            ('let println (x: Int): Int = x\n'
+             'let demo () = Pair { n: println(1), label: "ok" }\n', pairs, []),
+            ('let convert (x: Int): Int = x\n'
+             'let demo () = |x| Pair { n: convert(x), label: x }\n', pairs, []),
+            ('let consume[T] (p: left.Pair) (a: T) (b: T): Unit = ()\n'
+             'let demo () = |x| consume(Pair { n: x, label: "ok" }, x, "text")\n', pairs, []),
+            ('let consume[T] (p: left.Pair) (a: T) (b: T): Unit = ()\n'
+             'let demo () = |x| consume(Pair { n: x, label: "ok" }, x, 1)\n', pairs, []),
+            ('let convert (x: Int): Int = x\n'
+             'let demo () = |x| Pair { n: convert(x), label: "ok" }\n', pairs, []),
+            ('let convert (x: Int): Int = x\n'
+             'let demo (x: Int) = Pair { n: convert(x), label: "ok" }\n', pairs, pairs),
+            ('let demo () = |n| Pair { n, label: "ok" }\n', pairs, []),
+            ('let demo () = Pair { n: 1 }\n', pairs, []),
+            ('let demo () = Pair { n: 1, label: "ok", other: 2 }\n', pairs, []),
+            ('let demo (base: right.Pair) = Pair { n: 2, ..base }\n', pairs, pairs[1:]),
+            ('let demo (base: left.Pair) = Pair { ..base }\n', pairs, pairs[:1]),
+            ('let demo () = Pair { n: 2, ..left.Pair { n: 1, label: "ok" } }\n', pairs, pairs[:1]),
+            ('let demo (base: Int) = Pair { n: 2, ..base }\n', pairs, []),
+            ('let demo (base: left.Pair) = Pair { n: 1, n: 2, ..base }\n', pairs, []),
+            ('let demo () = Cell { x: 1, y: 2 }\n', cells, cells[:1]),
+            ('let demo (base: right.Cell) = Cell { y: 2, ..base }\n', cells, []),
+            ('let demo (base: left.View[Int]) = View { item.x: 2, item.y: 3, ..base }\n', views, views[:1]),
+            ('let demo (base: right.View[Int]) = View { item.x: 2, ..base }\n', views, views[1:]),
+            ('let demo (base: right.View[Int]) = View { item.y: 2, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { item.x: 2, item.x: 3, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { item: base.item, item.x: 3, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { item.z: 2, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { value.x: 2, ..base }\n', views, []),
+            ('let demo (base: left.View[Int]) = View { value: "x", ..base }\n', views, []),
+            ('let demo () = View { item.x: 2 }\n', views, []),
+            ('let choose[T] (first: left.Box[T]) (second: T): Unit = ()\n'
+             'let demo () = choose(Box { value: 1 }, "text")\n', boxes, []),
+            ('let choose[T] (first: T) (second: left.Box[T]): Unit = ()\n'
+             'let demo () = choose(1, Box { value: 2 })\n', boxes, boxes[:1]),
+            ('let demo (): left.Box[Int] = Box { value: 1 }\n', boxes, boxes[:1]),
+            ('let consume[T] (p: left.Box[Int]) (a: T) (b: T): Unit = ()\n'
+             'let demo () = |x| { let base = left.Box { value: x }; '
+             'consume(Box { value: 1, ..base }, x, "text") }\n', boxes, []),
+            ('let demo () = |x| { let base = left.Box { value: x }; '
+             'Pair { n: base.value, label: "ok" } }\n', pairs, []),
+            ('let demo () = Box { value: 1 }\n', boxes, boxes[:1]),
+            ('let demo (base: left.Box[U8]) = Box { value: 2, ..base }\n', boxes, boxes[:1]),
+            ('let make (): left.Box[U8] = left.Box { value: 1 }\n'
+             'let demo () = Box { value: 2, ..make() }\n', boxes, []),
+            ('let demo (n: U8) = Box { value: n, ..left.Box { value: 2 } }\n', boxes, []),
+            ('let demo (n: U8) = Box { value: 1, ..left.Box { value: n } }\n', boxes, []),
+            ('let make (): left.Pair = left.Pair { n: 1, label: "ok" }\n'
+             'let demo () = Pair { n: 2, ..make() }\n', pairs, pairs[:1]),
         )
-        clean = "struct Shade {}\nlet demo (x: Shade): Unit = ()\n"
+        # The guarded compiler has a per-process deadline. Keep each live
+        # session short even on slower runners without relaxing that limit.
+        for start in range(0, len(cases), 16):
+            check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases[start:start + 16])
+
+
+def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases):
+    path = project / "main.plum"
+    clean = "struct Shade {}\nlet demo (x: Shade): Shade = Shade {}\n"
+    path.write_bytes(clean.encode())
+    document = {"uri": uri(path)}
+    client = Client(compiler, scratch)
+
+    def change(source, version):
+        client.send("textDocument/didChange", {
+            "textDocument": {**document, "version": version},
+            "contentChanges": [{"text": source}],
+        })
+        client.request("textDocument/formatting")
+        notice = client.notifications[-1]["params"]
+        assert notice["uri"] == uri(path), notice
+        return notice["diagnostics"]
+
+    def actions(editor):
+        return client.request("textDocument/codeAction", {
+            "textDocument": document, "range": editor["range"],
+            "context": {"only": ["quickfix"], "diagnostics": [editor]},
+        })
+
+    def check_disk(source, status):
+        path.write_bytes(source.encode())
+        return cli_json_report(compiler, status, native_path(project), "--diagnostics=json")["diagnostics"]
+
+    try:
+        client.request("initialize", {"capabilities": {
+            "workspace": {"workspaceEdit": {"documentChanges": True}},
+            "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+        }})
+        client.send("textDocument/didOpen", {
+            "textDocument": {**document, "text": clean, "version": 0}
+        })
+        assert check_disk(clean, 0) == []
+        [handle] = check_disk("let demo () = third.Shade {}\n", 1)
+        assert "handle Shade cannot be built" in handle["message"], handle
         path.write_bytes(clean.encode())
-        document = {"uri": uri(path)}
-        client = Client(compiler, scratch)
-
-        def change(source, version):
-            client.send("textDocument/didChange", {
-                "textDocument": {**document, "version": version},
-                "contentChanges": [{"text": source}],
-            })
-            client.request("textDocument/formatting")
-            notice = client.notifications[-1]["params"]
-            assert notice["uri"] == uri(path), notice
-            return notice["diagnostics"]
-
-        def actions(editor):
-            return client.request("textDocument/codeAction", {
-                "textDocument": document, "range": editor["range"],
-                "context": {"only": ["quickfix"], "diagnostics": [editor]},
-            })
-
-        def check_disk(source, status):
-            path.write_bytes(source.encode())
-            return cli_json_report(compiler, status, native_path(project), "--diagnostics=json")["diagnostics"]
-
-        try:
-            client.request("initialize", {"capabilities": {
-                "workspace": {"workspaceEdit": {"documentChanges": True}},
-                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
-            }})
-            client.send("textDocument/didOpen", {
-                "textDocument": {**document, "text": clean, "version": 0}
-            })
-            assert check_disk(clean, 0) == []
-            for index, (source, candidates, choices) in enumerate(cases):
-                version = 2 * index + 1
-                name = candidates[0].split(".")[1]
-                start = source.index(name)
-                end = start + len(name)
-                span = {"start": diagnostic_position(source, start),
-                        "end": diagnostic_position(source, end)}
-                data = {"name": name, "candidates": candidates}
-                [report] = check_disk(source, 1)
-                assert report["code"] == "AMBIGUOUS_TYPE_NAME" and report["data"] == data, report
-                location = report["location"]
-                assert (location["start"], location["end"]) == (start, end), report
-                path.write_bytes(clean.encode())
-                [editor] = change(source, version)
-                assert editor["range"] == span, editor
-                assert (editor["code"], editor["message"]) == (report["code"], report["message"]), editor
-                assert {k: v for k, v in editor["data"].items() if k not in ("fix", "fixes")} == data
-                assert len(report["related"]) == len(editor["relatedInformation"]) == len(candidates)
-                for identity, note, link in zip(candidates, report["related"], editor["relatedInformation"]):
-                    module = identity.split(".")[0]
-                    text = definitions[module]
-                    first = text.index(name)
-                    last = first + len(name)
-                    loc = note["location"]
-                    file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
-                    assert file_bytes.endswith(f"/project/{module}/types.plum".encode()), note
-                    assert (loc["start"], loc["end"]) == (first, last), note
-                    assert link == {"message": f"{identity} declared here", "location": {
-                        "uri": uri(paths[module]), "range": {
-                            "start": diagnostic_position(text, first),
-                            "end": diagnostic_position(text, last),
-                        },
-                    }}, link
-                fixes = [{"title": f"Replace with `{choice}`",
-                          "edits": [{"start": start, "end": end, "text": choice}]} for choice in choices]
-                if len(fixes) == 1:
-                    assert report["fix"] == fixes[0] and "fixes" not in report, report
-                elif fixes:
-                    assert report["fixes"] == fixes and "fix" not in report, report
-                else:
-                    assert "fix" not in report and "fixes" not in report, report
-                offered = actions(editor)
-                assert len(offered) == len(choices), offered
-                for choice, fix, action in zip(choices, fixes, offered):
-                    assert action["title"] == fix["title"] and action["kind"] == "quickfix", action
-                    assert action["edit"]["documentChanges"] == [{
-                        "textDocument": {**document, "version": version},
-                        "edits": [{"range": span, "newText": choice}],
-                    }], action
-                    assert check_disk(source[:start] + choice + source[end:], 0) == []
-                path.write_bytes(clean.encode())
-                assert change(clean, version + 1) == []
-                assert actions(editor) == []
-            [typo] = change("let demo (x: Shdae): Unit = ()\n", version + 2)
-            assert typo["code"] == "UNRESOLVED_NAME" and actions(typo) == [], typo
-            assert client.request("shutdown") is None
-            client.send("exit")
-            client.proc.wait(timeout=10)
-            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
-        finally:
-            if client.proc.poll() is None:
-                client.proc.kill()
-                client.proc.wait()
+        for index, (source, candidates, choices) in enumerate(cases):
+            version = 2 * index + 1
+            name = candidates[0].split(".")[1]
+            # A qualified annotation or spread may mention the same type.
+            [occurrence] = re.finditer(r"(?<![.\w])" + re.escape(name) + r"\b", source)
+            start = occurrence.start()
+            end = start + len(name)
+            span = {"start": diagnostic_position(source, start),
+                    "end": diagnostic_position(source, end)}
+            data = {"name": name, "candidates": candidates}
+            [report] = check_disk(source, 1)
+            assert report["code"] == "AMBIGUOUS_TYPE_NAME" and report["data"] == data, report
+            location = report["location"]
+            assert (location["start"], location["end"]) == (start, end), report
+            path.write_bytes(clean.encode())
+            [editor] = change(source, version)
+            assert editor["range"] == span, editor
+            assert (editor["code"], editor["message"]) == (report["code"], report["message"]), editor
+            assert {k: v for k, v in editor["data"].items() if k not in ("fix", "fixes")} == data
+            assert len(report["related"]) == len(editor["relatedInformation"]) == len(candidates)
+            for identity, note, link in zip(candidates, report["related"], editor["relatedInformation"]):
+                module = identity.split(".")[0]
+                text = definitions[module]
+                first = text.index(name)
+                last = first + len(name)
+                loc = note["location"]
+                file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
+                assert file_bytes.endswith(f"/project/{module}/types.plum".encode()), note
+                assert (loc["start"], loc["end"]) == (first, last), note
+                assert link == {"message": f"{identity} declared here", "location": {
+                    "uri": uri(paths[module]), "range": {
+                        "start": diagnostic_position(text, first),
+                        "end": diagnostic_position(text, last),
+                    },
+                }}, link
+            fixes = [{"title": f"Replace with `{choice}`",
+                      "edits": [{"start": start, "end": end, "text": choice}]} for choice in choices]
+            if len(fixes) == 1:
+                assert report.get("fix") == fixes[0] and "fixes" not in report, (source, report)
+            elif fixes:
+                assert report["fixes"] == fixes and "fix" not in report, report
+            else:
+                assert "fix" not in report and "fixes" not in report, report
+            offered = actions(editor)
+            assert len(offered) == len(choices), offered
+            for choice, fix, action in zip(choices, fixes, offered):
+                assert action["title"] == fix["title"] and action["kind"] == "quickfix", action
+                assert action["edit"]["documentChanges"] == [{
+                    "textDocument": {**document, "version": version},
+                    "edits": [{"range": span, "newText": choice}],
+                }], action
+                assert check_disk(source[:start] + choice + source[end:], 0) == []
+            path.write_bytes(clean.encode())
+            assert change(clean, version + 1) == []
+            assert actions(editor) == []
+        [typo] = change("let demo (x: Shdae): Unit = ()\n", version + 2)
+        assert typo["code"] == "UNRESOLVED_NAME" and actions(typo) == [], typo
+        assert client.request("shutdown") is None
+        client.send("exit")
+        client.proc.wait(timeout=10)
+        assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+    finally:
+        if client.proc.poll() is None:
+            client.proc.kill()
+            client.proc.wait()
 
 
 def check_private_type_diagnostics(compiler):
