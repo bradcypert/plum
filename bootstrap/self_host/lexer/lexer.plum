@@ -121,6 +121,16 @@ pub enum InterpPiece {
     PieceExpr(String, Int),
 }
 
+// A gap edit shifts the entire literal without changing its spelling.
+pub let shift_interpolation (pieces: Array[InterpPiece]) (delta: Int): Token =
+    TokInterpStr(Array.map(
+        pieces,
+        |piece| match piece {
+            PieceExpr(src, start) => PieceExpr(src, start + delta),
+            PieceLiteral(_) => piece,
+        }
+    ))
+
 // --- Character classification ---
 
 let bytes_at_raw (bytes: Bytes) (i: Int): Int = 0

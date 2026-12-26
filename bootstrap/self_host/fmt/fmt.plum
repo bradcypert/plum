@@ -583,14 +583,26 @@ pub let format (path: String) (src: String): String =
 // trailing `// ...` sets its own distance from the code.
 enum GapRule { KeepGap, RemoveGap, SpaceGap }
 
-// Spans are in source units. Copy each run of unchanged bytes only when
-// a spacing edit splits it. The EOF gap includes trailing trivia.
-let normalize_gaps (src: String) (lexed: lexer.LexedSource): String = {
+struct Normalized {
+    text: String,
+    lexed: lexer.LexedSource
+}
+
+// Copy unchanged byte runs between spacing edits. Only gaps change, so
+// the same source-unit shift applies to each token and its interpolation
+// offsets. The EOF gap includes trailing trivia.
+let normalize_gaps (path: String) (input: LayoutSource) (lexed: lexer.LexedSource): Normalized = {
+    let src = input.text;
     let bytes = src.as_bytes();
+    let reuse = input.kept.is_empty();
     let mut unit_at = 0;
     let mut gap_byte = 0;
     let mut run_start = 0;
     let mut out = "";
+    let mut shift = 0;
+    let mut starts = lexed.starts;
+    let mut ends = lexed.ends;
+    let mut tokens = lexed.tokens;
     for i in 0..lexed.tokens.len() {
         let start_unit = lexed.starts[i];
         let token_byte = lexer.advance_source_units(bytes, gap_byte, start_unit - unit_at);
@@ -606,12 +618,36 @@ let normalize_gaps (src: String) (lexed: lexer.LexedSource): String = {
                 out = out.concat(" ");
             };
             run_start = token_byte;
+            shift = shift - (start_unit - unit_at) + (if rule == SpaceGap { 1 } else { 0 });
         };
         unit_at = lexed.ends[i];
+        if reuse && shift != 0 {
+            starts = starts.set(i, start_unit + shift);
+            ends = ends.set(i, unit_at + shift);
+            match lexed.tokens[i] {
+                TokInterpStr(pieces) => {
+                    tokens = tokens.set(i, lexer.shift_interpolation(pieces, shift));
+                },
+                _ => (),
+            };
+        };
         gap_byte = lexer.advance_source_units(bytes, token_byte, unit_at - start_unit);
     };
-    if run_start == 0 && out.is_empty() { src } else {
-        out.concat(lexer.source_byte_text(bytes, run_start, bytes.len()))
+    if run_start == 0 && out.is_empty() { Normalized { text: src, lexed: lexed } }
+    else {
+        let text = out.concat(lexer.source_byte_text(bytes, run_start, bytes.len()));
+        // Restoration can change protected gaps again, invalidating the shift.
+        let normalized = restore_kept(path, input, text);
+        let updated = if normalized == src { lexed }
+        else if reuse {
+            lexer.LexedSource {
+                tokens: tokens,
+                starts: starts,
+                ends: ends
+            }
+        }
+        else { lexer.tokenize_spanned_at(normalized, path) };
+        Normalized { text: normalized, lexed: updated }
     }
 }
 
@@ -673,16 +709,26 @@ let ends_an_operand (tok: lexer.Token): Bool =
             && tok != TokColon && tok != TokPipe && tok != TokMinus && !always_binary(tok),
     }
 
+let check_spacing (src: String) (expected: String): Unit = {
+    let original = lexer.tokenize_spanned(src);
+    let result = normalize_gaps("<test>", layout_source(src, []), original);
+    assert_eq(result.text, expected);
+    assert_eq(result.lexed, lexer.tokenize_spanned(expected));
+}
+
 pub let test_spacing_preserves_source_runs (): Unit = {
     let raw = Bytes.from_array([10, 128]);
     let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
     let literal = "\"λ + ${grouped_lf}x\"";
     let src = "  f( ${literal},return -1,@value-2,3.0  -  4 ) // +\r\n  a+\r\n b + // c\n  d  ";
     let expected = "  f(${literal}, return -1, @value - 2, 3.0 - 4) // +\r\n  a +\r\n b + // c\n  d  ";
-    assert_eq(normalize_gaps(src, lexer.tokenize_spanned(src)), expected);
-    assert_eq(normalize_gaps(expected, lexer.tokenize_spanned(expected)), expected);
-    assert_eq(normalize_gaps("+a", lexer.tokenize_spanned("+a")), " + a");
-    assert_eq(normalize_gaps("a+", lexer.tokenize_spanned("a+")), "a + ");
+    check_spacing(src, expected);
+    check_spacing(expected, expected);
+    check_spacing("+a", " + a");
+    check_spacing("a+", "a + ");
+    let interp = "\"λ".concat("$").concat("{x} / $").concat("{f(y)}\"");
+    check_spacing("f(  ${interp},${interp}  )", "f(${interp}, ${interp})");
+    check_spacing("a+\tb  + c", "a + b + c");
 }
 
 let format_once (path: String) (src: String): String = {
