@@ -31,10 +31,12 @@ let format_exclusions (path: String) (src: String): String =
         if covers_source(regions, scan.eof) { src }
         else {
             let lexed = lexer.tokenize_spanned_at(src, path);
-            let kept = if !has_skip(scan.directives, 0, 0) { regions } else {
+            let starts = skip_starts(scan, lexed.starts);
+            let kept = if starts.is_empty() { regions } else {
+                parser.set_source_context(path, src, lexed.starts, lexed.ends);
                 let targets = SkipTargets {
                     starts: lexed.starts,
-                    ends: skipped_constructs(path, src, lexed)
+                    ends: parser.parse_span_ends(lexed.tokens, starts)
                 };
                 directive_ranges(scan, Some(targets), 0, 0, 0, [])
             };
@@ -111,47 +113,25 @@ pub let test_directive_scan_visits_only_trivia_through_eof (): Unit = {
     assert_eq(format("<test>", text), text);
 }
 
-let has_skip (directives: Array[FmtDirective]) (i: Int) (depth: Int): Bool =
-    if i >= directives.len() { false }
-    else {
-        let kind = directives[i].kind;
-        if kind == 3 && depth == 0 { true }
-        else {
-            has_skip(
-                directives,
-                i + 1,
-                if kind == 1 { depth + 1 }
-                else if kind == 2 { Int.max(0, depth - 1) } else { depth }
-            )
+// Only active skips with a following token need a parser extent.
+let skip_starts (scan: DirectiveScan) (offsets: Array[Int]): Array[Int] = {
+    let mut starts: Array[Int] = [];
+    let mut depth = 0;
+    for d in scan.directives {
+        if d.kind == 1 {
+            depth = depth + 1;
         }
-    }
-
-let skipped_constructs
-    (path: String)
-    (src: String)
-    (lexed: lexer.LexedSource): Map[Int, Int]
-= {
-    parser.set_source_context(path, src, lexed.starts, lexed.ends);
-    parser.record_spans(true);
-    let items = parser.parse_program(lexed.tokens).items;
-    let spans = parser.recorded_spans();
-    parser.record_spans(false);
-    let ends: Map[Int, Int] = Map.new(());
-    for span in spans {
-        ends = Map.insert(
-            ends,
-            span.start,
-            Int.max(span.end, Map.get(ends, span.start).unwrap_or(-1))
-        );
+        else if d.kind == 2 {
+            depth = Int.max(0, depth - 1);
+        }
+        else if depth == 0 && d.token < scan.eof {
+            let start = offsets[d.token];
+            if starts.is_empty() || starts[starts.len() - 1] != start {
+                starts = starts.push(start);
+            };
+        };
     };
-    for item in items {
-        ends = Map.insert(
-            ends,
-            item.start,
-            Int.max(item.end, Map.get(ends, item.start).unwrap_or(-1))
-        );
-    };
-    ends
+    starts
 }
 
 let append_kept (kept: Array[lexer.TokenRange]) (next: lexer.TokenRange): Array[lexer.TokenRange] =
