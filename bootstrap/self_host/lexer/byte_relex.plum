@@ -468,6 +468,38 @@ let byte_lex_token_end (ctx: LexContext) (bytes: Bytes) (size: Int) (pos: Int): 
         else { pos + operator_width(byte_operator(ctx, bytes, size, pos, c)) }
     }
 
+// Visit nonempty trivia gaps in token order, including trailing trivia before
+// EOF. Validate the entire source and return the token count including EOF.
+pub let visit_token_gaps
+    (source: String)
+    (path: String)
+    (visit: (Int, Int, Int) -> Unit): Int
+= {
+    let ctx = LexContext {
+        source: source,
+        path: path,
+        base: 0
+    };
+    walk_token_gaps(ctx, source.as_bytes(), 0, 0, visit)
+}
+
+let walk_token_gaps
+    (ctx: LexContext)
+    (bytes: Bytes)
+    (pos: Int)
+    (token: Int)
+    (visit: (Int, Int, Int) -> Unit): Int
+= {
+    let size = bytes.len();
+    let start = byte_skip_ws_and_comments(bytes, size, pos);
+    if start > pos { visit(pos, start, token) };
+    if start == size { token + 1 }
+    else {
+        let end = byte_lex_token_end(ctx, bytes, size, start);
+        walk_token_gaps(ctx, bytes, end, token + 1, visit)
+    }
+}
+
 // Half-open token ordinals. Only the trivia at each boundary is needed.
 pub struct TokenRange { pub first: Int, pub after: Int }
 
