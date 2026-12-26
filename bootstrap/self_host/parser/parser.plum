@@ -2089,7 +2089,14 @@ let source_span (first: Int) (next: Int): Option[ExprSpan] = {
 let scope_between (first: Int) (next: Int): ExprSpan =
     ExprSpan { start: end_offset_at(first - 1), end: end_offset_at(next - 1) }
 
-let SPANS_ON: Ref[Bool] = ref(false)
+enum SpanMode {
+    NoSpans,
+    AllSpans,
+    FilteredSpans((Int, Int) -> Bool),
+    TargetEnds(Map[Int, Int])
+}
+
+let SPAN_MODE: Ref[SpanMode] = ref(NoSpans)
 
 // `ref([])` cannot pin the element type from the annotation alone --
 // same gap `no_tail` and `infer.plum`'s `no_nodes` work around.
@@ -2098,29 +2105,33 @@ let no_spans (unit: Unit): Array[ExprSpan] = []
 let SPANS: Ref[Array[ExprSpan]] = ref(no_spans(()))
 
 pub let record_spans (on: Bool): Unit = {
-    SPANS_ON.set(on);
+    SPAN_MODE.set(if on { AllSpans } else { NoSpans });
     SPANS.set(no_spans(()))
+}
+
+// Test offsets before allocating an ExprSpan or growing the recorder.
+pub let record_spans_where (keep: (Int, Int) -> Bool): Unit = {
+    SPANS.set(no_spans(()));
+    SPAN_MODE.set(FilteredSpans(keep))
 }
 
 pub let recorded_spans (): Array[ExprSpan] = SPANS.get()
 
 // A skip only needs the widest construct starting at each requested offset.
 // Items already pass through note_offsets, so this parse can discard them.
-let SPAN_ENDS: Ref[Option[Map[Int, Int]]] = ref(None)
-
 pub let parse_span_ends (tokens: Array[lexer.Token]) (starts: Array[Int]): Map[Int, Int] = {
     let ends: Map[Int, Int] = Map.new(());
     for start in starts {
         ends = Map.insert(ends, start, -1);
     };
-    let saved = SPANS_ON.get();
-    let previous = SPAN_ENDS.get();
-    SPANS_ON.set(true);
-    SPAN_ENDS.set(Some(ends));
+    let previous = SPAN_MODE.get();
+    SPAN_MODE.set(TargetEnds(ends));
     let _ = parse_items_acc(tokens, 0, [], false);
-    let result = SPAN_ENDS.get().unwrap_or(ends);
-    SPAN_ENDS.set(previous);
-    SPANS_ON.set(saved);
+    let result = match SPAN_MODE.get() {
+        TargetEnds(found) => found,
+        _ => ends,
+    };
+    SPAN_MODE.set(previous);
     result
 }
 
@@ -2137,24 +2148,31 @@ pub let parse_span_ends (tokens: Array[lexer.Token]) (starts: Array[Int]): Map[I
 // construct is this line inside?" wants one table to ask, and the
 // alternative was a second traversal in `fmt` that mirrored the first
 // and would drift from it.
-let record_extent (start: Int) (end: Int): Unit =
+let record_extent (mode: SpanMode) (start: Int) (end: Int): Unit =
     if valid_span(start, end) {
-        match SPAN_ENDS.get() {
-            None => push_span(ExprSpan { start: start, end: end }),
-            Some(ends) => match Map.get(ends, start) {
+        match mode {
+            NoSpans => (),
+            AllSpans => push_span(start, end),
+            FilteredSpans(keep) => if keep(start, end) {
+                push_span(start, end)
+            },
+            TargetEnds(ends) => match Map.get(ends, start) {
                 None => (),
                 Some(previous) => if end > previous {
-                    SPAN_ENDS.set(Some(Map.insert(ends, start, end)))
+                    SPAN_MODE.set(TargetEnds(Map.insert(ends, start, end)))
                 },
             },
         }
     }
 
 let note_offsets (s: Int) (e: Int): Unit =
-    if SPANS_ON.get() { record_extent(s, e) }
+    record_extent(SPAN_MODE.get(), s, e)
 
 let note_span (pos: Int) (next_pos: Int): Unit =
-    if SPANS_ON.get() { record_extent(offset_at(pos), end_offset_at(next_pos - 1)) }
+    match SPAN_MODE.get() {
+        NoSpans => (),
+        mode => record_extent(mode, offset_at(pos), end_offset_at(next_pos - 1)),
+    }
 
 // A level of the chain that combined nothing returns its operand
 // untouched, and records the extent that operand already recorded --
@@ -2162,16 +2180,36 @@ let note_span (pos: Int) (next_pos: Int): Unit =
 // passed through. They arrive CONSECUTIVELY, innermost first, because a
 // child level returns before its parent records, so dropping a repeat
 // of the last entry removes all of them and costs one comparison.
-let push_span (sp: ExprSpan): Unit = {
+let push_span (start: Int) (end: Int): Unit = {
     let cur = SPANS.get();
     let n = cur.len();
-    if n > 0 && cur[n - 1].start == sp.start && cur[n - 1].end == sp.end { () }
+    if n > 0 && cur[n - 1].start == start && cur[n - 1].end == end { () }
     else {
         // Release the recorder's reference before growing the array. Retained
         // snapshots still force copy-on-write; an unshared recorder can reuse.
         SPANS.set(no_spans(()));
-        SPANS.set(cur.push(sp))
+        SPANS.set(cur.push(ExprSpan { start: start, end: end }))
     }
+}
+
+pub let test_filtered_span_recording (): Unit = {
+    record_spans_where(|start, end| start < 5 && end >= 5);
+    note_offsets(1, 4);
+    note_offsets(2, 5);
+    note_offsets(2, 5);
+    note_offsets(5, 9);
+    note_offsets(-1, 6);
+    let selected = recorded_spans();
+    assert_eq(selected.len(), 1);
+    assert_eq(selected[0].start, 2);
+    assert_eq(selected[0].end, 5);
+    record_spans(false);
+    note_offsets(2, 5);
+    assert(recorded_spans().is_empty());
+    record_spans(true);
+    note_offsets(1, 4);
+    assert_eq(recorded_spans().len(), 1);
+    record_spans(false);
 }
 
 pub let test_targeted_span_ends_preserve_recording (): Unit = {
