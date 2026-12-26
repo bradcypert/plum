@@ -1513,6 +1513,17 @@ def check_ambiguous_type_names(compiler):
              choices, []),
             ('let demo (k: Int) = |s| match k { 0 => 0, 1 => match s { Choice { n } => n }, '
              '_ => { let b: String = s; 0 } }\n', choices, []),
+            ('let demo () = |s| { let mut a = 0; a = match s { Pair { n } => n }; '
+             'let b: right.Pair = s; a }\n', pairs, []),
+            ('let accept[T] (f: (T) -> Int): Unit = ()\n'
+             'let demo () = accept(|s| if true { match s { Pair { n } => n } } '
+             'else { let b: right.Pair = s; 0 })\n', pairs, []),
+            ('let accept[T] (f: (T) -> Int): Unit = ()\n'
+             'let demo (rx: Receiver[Int]) = accept(|s| select { v = rx => match s { Pair { n } => n }, '
+             'else => { let b: right.Pair = s; 0 } })\n', pairs, []),
+            ('let demo () = |s| { let a = s << 1; match s { Pair { n } => n } }\n', pairs, []),
+            ('let demo () = |s| { let a = s << 1; let Pair { n } = s; n }\n', pairs, []),
+            ('let demo () = |s| { let a = 1; match s { Pair { n } => n } }\n', pairs, pairs),
             ('let demo () = |s| { let x = match s { Choice { n } => n }; x == x }\n', choices, choices),
             ('let demo (x: Bool) = |s| { let x = match s { Choice { n } => n }; x == x }\n',
              choices, choices),

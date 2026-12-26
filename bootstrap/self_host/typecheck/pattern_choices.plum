@@ -18,6 +18,10 @@ enum PatternSite {
     NoPatternEdits
 }
 
+// Keep an unchecked enclosing scope even when a child gets its own expected type.
+let unchecked_patterns (program: Program2): Program2 =
+    Program2 { pattern_edits: false, ..program }
+
 struct PatternScope {
     program: Program2,
     env: TyEnv,

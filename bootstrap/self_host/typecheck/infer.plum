@@ -6242,7 +6242,7 @@ let infer_block
         Some(t) => {
             // The tail's own position is the last entry in `starts`.
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
-            let tr = infer_expr_with_use(p2, r.state, r.env, r.subst, t, consumer);
+            let tr = infer_expr_with_use(r.program, r.state, r.env, r.subst, t, consumer);
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
                 tail: Some(tr.texpr),
@@ -6258,6 +6258,7 @@ let infer_block
 }
 
 struct StmtsResult {
+    program: Program2,
     env: TyEnv,
     subst: Subst,
     state: FreshState,
@@ -6308,6 +6309,7 @@ let infer_stmts
     };
     if i >= block.stmts.len() {
         StmtsResult {
+            program: p2,
             env: env,
             subst: acc,
             state: state,
@@ -6336,9 +6338,8 @@ let infer_stmts
                 let use_site = if i + 1 == block.stmts.len() {
                     match_initializer_use(pattern, block.tail, env, consumer)
                 } else { UnverifiedResult };
-                let initializer = if use_site == UnverifiedResult {
-                    Program2 { pattern_edits: false, ..p2 }
-                } else { p2 };
+                let initializer = if use_site == UnverifiedResult { unchecked_patterns(p2) }
+                else { p2 };
                 let r = match ann {
                     Some(t) => infer_expected_with_context(
                         initializer,
@@ -6396,8 +6397,14 @@ let infer_stmts
                     );
                     ()
                 };
+                // Only a plain literal binding is known to be independent
+                // of a candidate's specialization in a subsequent statement.
+                let remaining = match (pattern, value) {
+                    (PIdent(_, _), EInt(_, _) | EBool(_) | EStr(_) | EFloat(_)) => p2,
+                    _ => unchecked_patterns(p2),
+                };
                 infer_stmts(
-                    p2,
+                    remaining,
                     br.state,
                     br.env,
                     br.subst,
@@ -6408,13 +6415,14 @@ let infer_stmts
                 )
             },
             SAssign(name, value) => {
+                let unchecked = unchecked_patterns(p2);
                 let target = tyenv_lookup(env, name);
                 let r = match target {
                     Some(b) => {
                         note_at(name, block_start_at(block.starts, i), b.ty, b.def_offset);
-                        infer_expected(p2, state, env, acc, value, b.ty)
+                        infer_expected(unchecked, state, env, acc, value, b.ty)
                     },
-                    None => infer_expr(p2, state, env, acc, value)
+                    None => infer_expr(unchecked, state, env, acc, value)
                 };
                 // `match`, NOT `Option.unwrap_or` — a real mistake
                 // caught immediately by an actual test failure, not
@@ -6441,7 +6449,7 @@ let infer_stmts
                     }
                 };
                 infer_stmts(
-                    p2,
+                    unchecked,
                     r.state,
                     env,
                     s2,
@@ -6452,9 +6460,10 @@ let infer_stmts
                 )
             },
             SExpr(e) => {
-                let r = infer_expr(p2, state, env, acc, e);
+                let unchecked = unchecked_patterns(p2);
+                let r = infer_expr(unchecked, state, env, acc, e);
                 infer_stmts(
-                    p2,
+                    unchecked,
                     r.state,
                     env,
                     r.subst,
@@ -6515,7 +6524,8 @@ let infer_if_expected
     (expected: Option[ITy])
     (defer_mismatch: Bool): InferResult
 = {
-    let cr = infer_expr(p2, state, env, acc, cond);
+    let branches = unchecked_patterns(p2);
+    let cr = infer_expr(branches, state, env, acc, cond);
     let s1 = match unify(subst_apply(cr.subst, cr.ty), ITBool) {
         Ok(s) => subst_compose(s, cr.subst),
         Err(e) => {
@@ -6525,7 +6535,7 @@ let infer_if_expected
     };
     let tr = match expected {
         Some(t) => infer_expected_block(
-            p2,
+            branches,
             cr.state,
             env,
             s1,
@@ -6535,12 +6545,20 @@ let infer_if_expected
             false,
             ExpectedResult(t)
         ),
-        None => infer_block(p2, cr.state, env, s1, then_branch, UnverifiedResult)
+        None => infer_block(branches, cr.state, env, s1, then_branch, UnverifiedResult)
     };
     match else_branch {
         Some(e) => {
             let hint = branch_hint(expected, tr.ty, tr.subst);
-            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, hint, defer_mismatch);
+            let er = infer_expected_value(
+                branches,
+                tr.state,
+                env,
+                tr.subst,
+                e,
+                hint,
+                defer_mismatch
+            );
             let result = unify_branch_result(
                 Some(tr.ty),
                 er.ty,
@@ -7064,7 +7082,18 @@ let infer_select
         if shape.other > 1 { fail_tc("`select` can have only one `else` arm") } else { () };
         if shape.after > 1 { fail_tc("`select` can have only one timeout arm") } else { () };
         let here = current_err_offset(());
-        let r = infer_select_arms(p2, state, env, acc, arms, 0, None, expected, defer_mismatch, []);
+        let r = infer_select_arms(
+            unchecked_patterns(p2),
+            state,
+            env,
+            acc,
+            arms,
+            0,
+            None,
+            expected,
+            defer_mismatch,
+            []
+        );
         set_stmt_pos(here);
         ir_leaf(Option.unwrap_or(r.ty, ITUnit), r.subst, r.state, TSelect(r.tarms))
     }
@@ -7389,7 +7418,7 @@ let infer_match_arms
         // The pattern probe checks every arm of this match. A nested match
         // in a guard or body cannot verify the enclosing arms or guard.
         let nested = if arms.len() == 1 && Option.is_none(arms[i].guard) { p2 }
-        else { Program2 { pattern_edits: false, ..p2 } };
+        else { unchecked_patterns(p2) };
         let gr = match arms[i].guard {
             Some(g) => {
                 let r = infer_expr(nested, br.state, br.env, br.subst, g);

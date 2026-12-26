@@ -325,7 +325,7 @@ let infer_expected_block
         Some(t) => {
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
             let tr = infer_expected_with_context(
-                p2,
+                r.program,
                 r.state,
                 r.env,
                 r.subst,
