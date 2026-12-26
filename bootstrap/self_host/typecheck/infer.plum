@@ -2322,7 +2322,8 @@ let infer_tuple
 =
     if Array.is_empty(elems) { ir_leaf(ITUnit, acc, state, TUnitLit) }
     else {
-        let r = infer_list(p2, state, env, acc, elems, 0, [], []);
+        let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
+        let r = infer_list(scoped, state, env, acc, elems, 0, [], []);
         ir_leaf(ITTuple(r.tys), r.subst, r.state, TTupleLit(r.texprs))
     }
 
@@ -2372,9 +2373,10 @@ let infer_array_lit
         ir_leaf(ITStruct("Array", [f.ty]), acc, f.state, TArrayLit([]))
     } else {
         let anchor = integer_array_anchor(elems, 0);
-        let seed = infer_expr(p2, state, env, acc, elems[anchor]);
+        let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
+        let seed = infer_expr(scoped, state, env, acc, elems[anchor]);
         let r = infer_integer_array_elems(
-            p2,
+            scoped,
             seed.state,
             env,
             seed.subst,
@@ -5165,6 +5167,7 @@ let infer_call_args
                 };
                 Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
             },
+            LiteralElements(_) | ContextualElements(_) if count > 1 => unchecked_patterns(p2),
             _ => p2,
         };
         let r = match args {
@@ -5177,7 +5180,7 @@ let infer_call_args
                     ..receiver
                 },
             ContextualElements(_) =>
-                infer_deferred_value(p2, state, env, acc, arg, param_tys[i]),
+                infer_deferred_value(scoped, state, env, acc, arg, param_tys[i]),
             _ => match subst_apply(acc, param_tys[i]) {
                 ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
                     || parser.has_contextual_literal(arg) {
@@ -5194,7 +5197,10 @@ let infer_call_args
             },
             _ => check_inferred_argument(args, param_tys[i], i, arg, r),
         };
-        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
+        // Earlier arguments can still contain deferred checks on captures.
+        // Only carry forward the caller's scope, never this argument's probe.
+        let remaining = if independent_pattern_value(arg) { p2 } else { unchecked_patterns(p2) };
+        infer_call_args(remaining, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
     }
 }
 
@@ -6397,10 +6403,9 @@ let infer_stmts
                     );
                     ()
                 };
-                // Only a plain literal binding is known to be independent
-                // of a candidate's specialization in a subsequent statement.
-                let remaining = match (pattern, value) {
-                    (PIdent(_, _), EInt(_, _) | EBool(_) | EStr(_) | EFloat(_)) => p2,
+                // A later candidate must not invalidate an earlier binding.
+                let remaining = match pattern {
+                    PIdent(_, _) if independent_pattern_value(value) => p2,
                     _ => unchecked_patterns(p2),
                 };
                 infer_stmts(

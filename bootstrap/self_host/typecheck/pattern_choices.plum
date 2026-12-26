@@ -22,6 +22,14 @@ enum PatternSite {
 let unchecked_patterns (program: Program2): Program2 =
     Program2 { pattern_edits: false, ..program }
 
+// A literal cannot constrain a captured variable. A callback returning
+// one also has no deferred operations on its captures.
+let independent_pattern_value (value: parser.PExpr): Bool = match value {
+    EInt(_, _) | EBool(_) | EStr(_) | EFloat(_) => true,
+    EClosure(_, body, _) => independent_pattern_value(body),
+    _ => false,
+}
+
 struct PatternScope {
     program: Program2,
     env: TyEnv,

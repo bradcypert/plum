@@ -1489,6 +1489,24 @@ def check_ambiguous_type_names(compiler):
              choices, []),
             ('let demo (flag: Bool) = |s| match s { _ if flag => 0, Choice { n } => 0 }\n',
              choices, choices),
+            ('let apply_two (first: (Int) -> Int) (second: (Int) -> Int): Int = 0\n'
+             'let demo () = |s| apply_two(|u| { s << 1; 0 }, |u| match s { Choice { n } => n })\n',
+             choices, []),
+            ('let apply_two (first: (Int) -> Int) (second: (Int) -> Int): Int = 0\n'
+             'let demo () = |s| apply_two(|u| 0, |u| match s { Choice { n } => n })\n',
+             choices, choices[:1]),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| (apply(|u| match s { Choice { n } => n }), require_string(s))\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| [apply(|u| match s { Choice { n } => n }), require_string(s)]\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| { let t: (Int, Int) = '
+             '(apply(|u| match s { Choice { n } => n }), require_string(s)); t }\n', choices, []),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| { let t: Array[Int] = '
+             '[apply(|u| match s { Choice { n } => n }), require_string(s)]; t }\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n }\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
             ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),
