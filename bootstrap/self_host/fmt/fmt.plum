@@ -688,11 +688,11 @@ pub let test_spacing_preserves_source_runs (): Unit = {
 let format_once (path: String) (src: String): String = {
     let lexed = lexer.tokenize_spanned_at(src, path);
     parser.set_source_context(path, src, lexed.starts, lexed.ends);
-    parser.record_spans(true);
+    let source = indent_source(src, lexed);
+    parser.record_spans_where(|start, end| crosses_line(source, start, end));
     let items = parser.parse_program(lexed.tokens).items;
     let spans = parser.recorded_spans();
     parser.record_spans(false);
-    let source = indent_source(src, lexed);
     // Structural edits FIRST, continuation edits after, because
     // resolution takes the first applicable edit for a line. A line that
     // a block or an arm can place is placed by that, and the
@@ -700,7 +700,7 @@ let format_once (path: String) (src: String): String = {
     let toks = spanning_tokens(source, lexed, 0, []);
     apply_edits(
         source,
-        continuation_edits(source, toks, spans, all_item_edits(source, items, 0, [])),
+        cont_acc(source, spans, toks, 0, all_item_edits(source, items, 0, [])),
         toks
     )
 }
@@ -769,14 +769,6 @@ pub let test_indent_runs_preserve_blank_line_boundaries (): Unit = {
 //     aligned line, and `resolve_candidate` already refuses those for the
 //     same reason. Whatever a construct is doing under such a line, it
 //     was not put there by counting.
-let continuation_edits
-    (source: IndentSource)
-    (toks: Array[parser.ExprSpan])
-    (spans: Array[parser.ExprSpan])
-    (acc: Array[Edit]): Array[Edit]
-=
-    cont_acc(source, multiline_only(source, spans, 0, []), toks, 0, acc)
-
 // Tokens that themselves cross a line -- which in Plum means one thing,
 // a string literal with a real newline in it:
 //
@@ -815,26 +807,25 @@ let inside_token (toks: Array[parser.ExprSpan]) (i: Int) (ls: Int): Bool =
     else if toks[i].start < ls && toks[i].end > ls { true }
     else { inside_token(toks, i + 1, ls) }
 
-// Only extents that CROSS a line can anchor a continuation line -- a
-// span that opens and closes on one line has nothing below it. Almost
-// every recorded span is single-line, so dropping them here is what
-// keeps the per-line scan short.
-let multiline_only
-    (source: IndentSource)
-    (spans: Array[parser.ExprSpan])
-    (i: Int)
-    (acc: Array[parser.ExprSpan]): Array[parser.ExprSpan]
-=
-    if i >= spans.len() { acc }
-    else {
-        let last = if spans[i].end >= source.unit_len { source.unit_len - 1 } else {
-            spans[i].end
-        };
-        if last <= spans[i].start || indent_line_at(source, spans[i].start)
-            == indent_line_at(source, last) {
-                multiline_only(source, spans, i + 1, acc)
-            } else { multiline_only(source, spans, i + 1, acc.push(spans[i])) }
-    }
+// Only extents that cross a line can anchor a continuation. Keep the
+// existing end-offset rule, excluding the empty line after a final LF.
+let crosses_line (source: IndentSource) (start: Int) (end: Int): Bool = {
+    let last = Int.min(end, source.unit_len - 1);
+    let next = indent_line_at(source, start) + 1;
+    next < source.unit_lines.len() && source.unit_lines[next] <= last
+}
+
+pub let test_continuation_span_line_boundaries (): Unit = {
+    let text = "let a=1\r\nlet b=2\n";
+    let source = indent_source(text, lexer.tokenize_spanned(text));
+    assert(!crosses_line(source, 0, 8));
+    assert(crosses_line(source, 0, 9));
+    assert(!crosses_line(source, 9, source.unit_len));
+    let grouped = lexer.source_byte_text(Bytes.from_array([10, 128]), 0, 2);
+    let literal = "let a=\"x${grouped}y\"\n";
+    let raw = indent_source(literal, lexer.tokenize_spanned(literal));
+    assert(!crosses_line(raw, 0, raw.unit_len));
+}
 
 let cont_acc
     (source: IndentSource)
