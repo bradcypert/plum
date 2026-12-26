@@ -63,21 +63,30 @@ let pattern_choice
     (scrutinee: ITy)
     (identity: String): Bool
 =
-    match find_struct(scope.program.ctx, identity) {
-        Some(info) if !info.is_handle => {
-            let fresh = fresh_list(state, info.generics.len());
-            // Unification rejects a rigid parameter and isolates candidate bindings.
-            let initial = choice_unify(acc, ITStruct(identity, fresh.tys), scrutinee);
-            let mut valid = Option.and_then(initial, |s| check_pattern_site(scope, s, fresh.state));
-            // Substitutions survive each check, so their fresh IDs must also
-            // advance across independent generic arguments in nested calls.
-            let next = ref(fresh.state);
-            for call in scope.program.pattern_calls {
-                valid = Option.and_then(valid, |s| pattern_call_fits(scope.program, next, s, call));
-            };
-            Option.is_some(valid)
-        },
-        _ => false,
+    if !scope.program.pattern_edits { false }
+    else {
+        match find_struct(scope.program.ctx, identity) {
+            Some(info) if !info.is_handle => {
+                let fresh = fresh_list(state, info.generics.len());
+                // Unification rejects a rigid parameter and isolates candidate bindings.
+                let initial = choice_unify(acc, ITStruct(identity, fresh.tys), scrutinee);
+                let mut valid = Option.and_then(
+                    initial,
+                    |s| check_pattern_site(scope, s, fresh.state)
+                );
+                // Substitutions survive each check, so their fresh IDs must also
+                // advance across independent generic arguments in nested calls.
+                let next = ref(fresh.state);
+                for call in scope.program.pattern_calls {
+                    valid = Option.and_then(
+                        valid,
+                        |s| pattern_call_fits(scope.program, next, s, call)
+                    );
+                };
+                Option.is_some(valid)
+            },
+            _ => false,
+        }
     }
 
 struct PatternProbe { program: Program2, bindings: Ref[Array[EnvBinding]] }

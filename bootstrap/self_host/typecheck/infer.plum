@@ -301,7 +301,9 @@ pub struct Program2 {
     pub ctx: TyContext,
     pub current: String,
     pub generics: Array[String],
-    pattern_calls: Array[PatternCall]
+    pattern_calls: Array[PatternCall],
+    // A local expected type cannot discharge unchecked enclosing constraints.
+    pattern_edits: Bool
 }
 
 // `is_pub` is carried because a global can be reached from another
@@ -500,7 +502,8 @@ let collect_sigs_acc
             ctx: ctx,
             current: "",
             generics: [],
-            pattern_calls: []
+            pattern_calls: [],
+            pattern_edits: true
         }
     }
     else {
@@ -2272,6 +2275,7 @@ let declaration_scope
         current: module_name,
         generics: [],
         pattern_calls: [],
+        pattern_edits: true,
         global_limit: limit,
         inherit_root_globals: module_name != "" && module_name != parser.PRELUDE_MODULE()
             && path != parser.std_module_path(module_name),
@@ -6327,37 +6331,27 @@ let infer_stmts
             // repo -- corpus, examples, or the compiler's own 30,000
             // lines -- annotates a local.
             SLet(_, pattern, ann, value) => {
-                // An annotation constrains the match, but later statements
-                // and the block result can still constrain the scrutinee.
-                let use_site = match value {
-                    EMatch(_, _, _, _) if i + 1 == block.stmts.len() =>
-                        Some(match_initializer_use(pattern, block.tail, env, consumer)),
-                    EMatch(_, _, _, _) => Some(UnverifiedResult),
-                    _ => None,
-                };
+                // Carry the use of the binding through the entire initializer.
+                // A nested expected type cannot verify later statements.
+                let use_site = if i + 1 == block.stmts.len() {
+                    match_initializer_use(pattern, block.tail, env, consumer)
+                } else { UnverifiedResult };
+                let initializer = if use_site == UnverifiedResult {
+                    Program2 { pattern_edits: false, ..p2 }
+                } else { p2 };
                 let r = match ann {
-                    Some(t) => {
-                        let want = resolve_ann_seen(p2.ctx, p2.current, p2.generics, t);
-                        infer_expected_with_context(
-                            p2,
-                            state,
-                            env,
-                            acc,
-                            value,
-                            want,
-                            false,
-                            false,
-                            Option.unwrap_or(use_site, ExpectedResult(want))
-                        )
-                    },
-                    None => infer_expr_with_use(
-                        p2,
+                    Some(t) => infer_expected_with_context(
+                        initializer,
                         state,
                         env,
                         acc,
                         value,
-                        Option.unwrap_or(use_site, UnverifiedResult)
+                        resolve_ann_seen(p2.ctx, p2.current, p2.generics, t),
+                        false,
+                        false,
+                        use_site
                     ),
+                    None => infer_expr_with_use(initializer, state, env, acc, value, use_site),
                 };
                 let vty = subst_apply(r.subst, r.ty);
                 let checked = match ann {
@@ -7392,9 +7386,13 @@ let infer_match_arms
             ()
         };
         note_scope(br.env, arms[i].scope.start, arms[i].scope.end);
+        // The pattern probe checks every arm of this match. A nested match
+        // in a guard or body cannot verify the enclosing arms or guard.
+        let nested = if arms.len() == 1 && Option.is_none(arms[i].guard) { p2 }
+        else { Program2 { pattern_edits: false, ..p2 } };
         let gr = match arms[i].guard {
             Some(g) => {
-                let r = infer_expr(p2, br.state, br.env, br.subst, g);
+                let r = infer_expr(nested, br.state, br.env, br.subst, g);
                 let s = match unify(subst_apply(r.subst, r.ty), ITBool) {
                     Ok(s) => subst_compose(s, r.subst),
                     Err(e) => {
@@ -7416,7 +7414,7 @@ let infer_match_arms
         };
         let hint = Option.map(result_ty, |ty| branch_hint(expected, ty, gr.subst));
         let bodyr = infer_optional_expected_value(
-            p2,
+            nested,
             gr.state,
             br.env,
             gr.subst,
