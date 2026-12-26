@@ -6327,24 +6327,37 @@ let infer_stmts
             // repo -- corpus, examples, or the compiler's own 30,000
             // lines -- annotates a local.
             SLet(_, pattern, ann, value) => {
+                // An annotation constrains the match, but later statements
+                // and the block result can still constrain the scrutinee.
+                let use_site = match value {
+                    EMatch(_, _, _, _) if i + 1 == block.stmts.len() =>
+                        Some(match_initializer_use(pattern, block.tail, env, consumer)),
+                    EMatch(_, _, _, _) => Some(UnverifiedResult),
+                    _ => None,
+                };
                 let r = match ann {
-                    Some(t) => infer_expected(
+                    Some(t) => {
+                        let want = resolve_ann_seen(p2.ctx, p2.current, p2.generics, t);
+                        infer_expected_with_context(
+                            p2,
+                            state,
+                            env,
+                            acc,
+                            value,
+                            want,
+                            false,
+                            false,
+                            Option.unwrap_or(use_site, ExpectedResult(want))
+                        )
+                    },
+                    None => infer_expr_with_use(
                         p2,
                         state,
                         env,
                         acc,
                         value,
-                        resolve_ann_seen(p2.ctx, p2.current, p2.generics, t)
+                        Option.unwrap_or(use_site, UnverifiedResult)
                     ),
-                    None => match value {
-                        EMatch(_, _, _, _) => {
-                            let use_site = if i + 1 == block.stmts.len() {
-                                match_initializer_use(pattern, block.tail, env, consumer)
-                            } else { UnverifiedResult };
-                            infer_expr_with_use(p2, state, env, acc, value, use_site)
-                        },
-                        _ => infer_expr(p2, state, env, acc, value),
-                    },
                 };
                 let vty = subst_apply(r.subst, r.ty);
                 let checked = match ann {

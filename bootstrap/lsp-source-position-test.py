@@ -1481,9 +1481,10 @@ def check_ambiguous_type_names(compiler):
             ('let choose[U] (f: (Int) -> U) (x: String): U = f(1)\n'
              'let demo () = |x| choose(|u| { let a: Int = match x { Choice { n } => n }; a }, x)\n',
              choices, []),
+            # The seeded callback has no verified result constraint.
             ('let choose[U] (f: (Int) -> U) (x: left.Choice): U = f(1)\n'
              'let demo () = |x| choose(|u| { let a: Int = match x { Choice { n } => n }; a }, x)\n',
-             choices, choices[:1]),
+             choices, []),
             ('let demo (flag: Bool) = |s| match s { _ if flag => { s << 1; 0 }, Choice { n } => 0 }\n',
              choices, []),
             ('let demo (flag: Bool) = |s| match s { _ if flag => 0, Choice { n } => 0 }\n',
@@ -1492,6 +1493,16 @@ def check_ambiguous_type_names(compiler):
             ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
             ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),
             ('let demo () = |s| match s { Some(Choice { n }) => n, None => 0 }\n', choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; let b: String = s; a }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; a }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; s + 1 }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; a + 1 }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; a == "x" }\n',
+             choices, []),
             ('let demo () = |s| { let x = match s { Choice { n } => n }; x == x }\n', choices, choices),
             ('let demo (x: Bool) = |s| { let x = match s { Choice { n } => n }; x == x }\n',
              choices, choices),
