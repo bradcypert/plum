@@ -300,7 +300,10 @@ pub struct Program2 {
     pub inherit_root_globals: Bool,
     pub ctx: TyContext,
     pub current: String,
-    pub generics: Array[String]
+    pub generics: Array[String],
+    pattern_calls: Array[PatternCall],
+    // A local expected type cannot discharge unchecked enclosing constraints.
+    pattern_edits: Bool
 }
 
 // `is_pub` is carried because a global can be reached from another
@@ -498,7 +501,9 @@ let collect_sigs_acc
             inherit_root_globals: false,
             ctx: ctx,
             current: "",
-            generics: []
+            generics: [],
+            pattern_calls: [],
+            pattern_edits: true
         }
     }
     else {
@@ -1564,7 +1569,7 @@ let check_fn_body
     // reads fields from elements of that accumulator.
     let r = match expected {
         Some(ret) => infer_expr_for_return(p2, state, env, empty, def.body, ret),
-        None => infer_expr(p2, state, env, empty, def.body),
+        None => infer_expr_with_use(p2, state, env, empty, def.body, DirectResult),
     };
     let ret_ty = subst_apply(r.subst, Option.unwrap_or(expected, r.ty));
     let checked = match expected {
@@ -1826,10 +1831,22 @@ pub let infer_expr
     (acc: Subst)
     (e: parser.PExpr): InferResult
 =
-    if !REFERENCES_ON.get() { infer_expr_inner(p2, state, env, acc, e) }
+    // Most expression callers can impose further constraints. Only a known
+    // result position or a checked consumer can justify a qualification.
+    infer_expr_with_use(p2, state, env, acc, e, UnverifiedResult)
+
+let infer_expr_with_use
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (e: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
+=
+    if !REFERENCES_ON.get() { infer_expr_inner(p2, state, env, acc, e, consumer) }
     else {
         let path = err_path(());
-        let r = infer_expr_inner(p2, state, env, acc, e);
+        let r = infer_expr_inner(p2, state, env, acc, e, consumer);
         note_expression_reference(p2, path, env, e, r.texpr);
         r
     }
@@ -1839,7 +1856,8 @@ let infer_expr_inner
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (e: parser.PExpr): InferResult
+    (e: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
 =
     match e {
         EInt(v, offset) => ir_leaf(ITInt, acc, state, TInt(integer_literal_value(v, offset))),
@@ -1848,19 +1866,31 @@ let infer_expr_inner
         EBool(v) => ir_leaf(ITBool, acc, state, TBool(v)),
         EIdent(name, off) => infer_ident(p2, state, env, acc, name, off),
         ETuple(elems) => infer_tuple(p2, state, env, acc, elems),
-        EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner),
+        EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner, consumer),
         // Desugared, not inferred directly: `|>` has no type of its
         // own, it just rearranges a call (parser.plum::desugar_pipe).
-        EPipe(lhs, rhs, receiver) => infer_expr(
+        EPipe(lhs, rhs, receiver) => infer_expr_with_use(
             p2,
             state,
             env,
             acc,
-            parser.desugar_pipe(lhs, rhs, receiver)
+            parser.desugar_pipe(lhs, rhs, receiver),
+            consumer
         ),
-        EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
+        EBinary(op, lhs, rhs) => infer_binary_expected(
+            p2,
+            state,
+            env,
+            acc,
+            op,
+            lhs,
+            rhs,
+            None,
+            false,
+            consumer
+        ),
         EField(base, name, offset) => infer_field(p2, state, env, acc, base, name, offset),
-        ECall(callee, args, receiver, close, _) => infer_call(
+        ECall(callee, args, receiver, close, _) => infer_call_expected(
             p2,
             state,
             env,
@@ -1870,9 +1900,11 @@ let infer_expr_inner
                 values: args,
                 close: close,
                 receiver: receiver
-            }
+            },
+            None,
+            consumer
         ),
-        EBlock(block) => infer_block(p2, state, env, acc, block),
+        EBlock(block) => infer_block(p2, state, env, acc, block, consumer),
         EIf(cond, then_branch, else_branch) => infer_if(
             p2,
             state,
@@ -1882,7 +1914,7 @@ let infer_expr_inner
             then_branch,
             else_branch
         ),
-        EMatch(scrutinee, arms, close, start) => infer_match(
+        EMatch(scrutinee, arms, close, start) => infer_match_expected(
             p2,
             state,
             env,
@@ -1890,7 +1922,10 @@ let infer_expr_inner
             scrutinee,
             arms,
             start,
-            close
+            close,
+            None,
+            false,
+            consumer
         ),
         EFor(pattern, iter, body) => infer_for(p2, state, env, acc, pattern, iter, body),
         EStructLit(path, fields, spread, close) => infer_struct_lit_expected(
@@ -1925,7 +1960,22 @@ let infer_expr_inner
         EArray(elems) => infer_array_lit(p2, state, env, acc, elems),
         EClosure(params, body, scope) => {
             let fr = fresh_list(state, params.len());
-            infer_closure(p2, fr.state, env, acc, params, body, scope, fr.tys, None, false)
+            infer_closure(
+                p2,
+                fr.state,
+                env,
+                acc,
+                params,
+                body,
+                scope,
+                fr.tys,
+                None,
+                false,
+                match consumer {
+                    InlineResult(result) => result,
+                    _ => ClosureResult(fr.tys, consumer),
+                }
+            )
         },
         // `unsafe { .. }` is an ordinary block that flips the gate while
         // it is being checked. The block's own type is the result, so
@@ -1934,7 +1984,7 @@ let infer_expr_inner
         EUnsafe(block) => {
             let was = UNSAFE.get();
             UNSAFE.set(true);
-            let r = infer_block(p2, state, env, acc, block);
+            let r = infer_block(p2, state, env, acc, block, consumer);
             UNSAFE.set(was);
             r
         },
@@ -1944,7 +1994,7 @@ let infer_expr_inner
         // backend to lift -- it captures its enclosing locals, which is
         // what a closure already knows how to do.
         ESpawn(block) => {
-            let r = infer_block(p2, state, env, acc, block);
+            let r = infer_block(p2, state, env, acc, block, UnverifiedResult);
             let body_ty = subst_apply(r.subst, r.ty);
             ir_leaf(
                 ITStruct("Task", [body_ty]),
@@ -1995,7 +2045,8 @@ let infer_closure
     (scope: parser.ExprSpan)
     (tys: Array[ITy])
     (expected: Option[ITy])
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 = {
     if params.len() != tys.len() {
         fail_tc("closure expects a different number of parameters here")
@@ -2013,7 +2064,20 @@ let infer_closure
     };
     let inner = bind_params(env, params, tys, 0);
     note_scope(inner, scope.start, scope.end);
-    let r = infer_optional_expected_value(p2, state, inner, acc, body, expected, defer_mismatch);
+    let r = match expected {
+        Some(ret) => infer_expected_with_context(
+            p2,
+            state,
+            inner,
+            acc,
+            body,
+            ret,
+            defer_mismatch,
+            false,
+            consumer
+        ),
+        None => infer_expr_with_use(p2, state, inner, acc, body, consumer),
+    };
     let s = match expected {
         Some(ret) if !defer_mismatch => constrain_operand(r.subst, r.ty, ret, "closure result: "),
         _ => r.subst,
@@ -2210,6 +2274,8 @@ let declaration_scope
     Program2 {
         current: module_name,
         generics: [],
+        pattern_calls: [],
+        pattern_edits: true,
         global_limit: limit,
         inherit_root_globals: module_name != "" && module_name != parser.PRELUDE_MODULE()
             && path != parser.std_module_path(module_name),
@@ -2256,7 +2322,8 @@ let infer_tuple
 =
     if Array.is_empty(elems) { ir_leaf(ITUnit, acc, state, TUnitLit) }
     else {
-        let r = infer_list(p2, state, env, acc, elems, 0, [], []);
+        let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
+        let r = infer_list(scoped, state, env, acc, elems, 0, [], []);
         ir_leaf(ITTuple(r.tys), r.subst, r.state, TTupleLit(r.texprs))
     }
 
@@ -2306,9 +2373,10 @@ let infer_array_lit
         ir_leaf(ITStruct("Array", [f.ty]), acc, f.state, TArrayLit([]))
     } else {
         let anchor = integer_array_anchor(elems, 0);
-        let seed = infer_expr(p2, state, env, acc, elems[anchor]);
+        let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
+        let seed = infer_expr(scoped, state, env, acc, elems[anchor]);
         let r = infer_integer_array_elems(
-            p2,
+            scoped,
             seed.state,
             env,
             seed.subst,
@@ -2357,7 +2425,8 @@ let infer_index
     (expected: Option[ITy]): InferResult
 = {
     let array_hint = Option.map(expected, |element| ITStruct("Array", [element]));
-    let br = infer_optional_expected_value(p2, state, env, acc, base, array_hint, true);
+    let scoped = if independent_pattern_value(idx) { p2 } else { unchecked_patterns(p2) };
+    let br = infer_optional_expected_value(scoped, state, env, acc, base, array_hint, true);
     let elem_fresh = fresh(br.state);
     let s1 = match unify(subst_apply(br.subst, br.ty), ITStruct("Array", [elem_fresh.ty])) {
         Ok(s) => subst_compose(s, br.subst),
@@ -2366,7 +2435,7 @@ let infer_index
             br.subst
         }
     };
-    let ir = infer_expr(p2, elem_fresh.state, env, s1, idx);
+    let ir = infer_expr(unchecked_patterns(p2), elem_fresh.state, env, s1, idx);
     let s2 = match unify(subst_apply(ir.subst, ir.ty), ITInt) {
         Ok(s) => subst_compose(s, ir.subst),
         Err(e) => {
@@ -2395,7 +2464,8 @@ let infer_unary
     (env: TyEnv)
     (acc: Subst)
     (op: parser.UOp)
-    (inner: parser.PExpr): InferResult
+    (inner: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
 =
     match op {
         UNeg => match inner {
@@ -2405,9 +2475,9 @@ let infer_unary
                 state,
                 TInt(integer_literal_value("-".concat(text), offset))
             ),
-            _ => infer_unary_value(p2, state, env, acc, op, inner),
+            _ => infer_unary_value(p2, state, env, acc, op, inner, consumer),
         },
-        _ => infer_unary_value(p2, state, env, acc, op, inner),
+        _ => infer_unary_value(p2, state, env, acc, op, inner, consumer),
     }
 
 let infer_unary_value
@@ -2416,9 +2486,13 @@ let infer_unary_value
     (env: TyEnv)
     (acc: Subst)
     (op: parser.UOp)
-    (inner: parser.PExpr): InferResult
+    (inner: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
 =
-    infer_typed_unary(op, infer_expr(p2, state, env, acc, inner))
+    infer_typed_unary(
+        op,
+        infer_expr_with_use(p2, state, env, acc, inner, UnaryResult(op, consumer))
+    )
 
 let infer_typed_unary (op: parser.UOp) (r: InferResult): InferResult =
     match op {
@@ -2455,17 +2529,6 @@ let infer_constrained_unary (op: parser.UOp) (r: InferResult) (required: ITy): I
     ir_leaf(required, s, r.state, TUnary(op, r.texpr))
 }
 
-let infer_binary
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (op: parser.BOp)
-    (lhs: parser.PExpr)
-    (rhs: parser.PExpr): InferResult
-=
-    infer_binary_expected(p2, state, env, acc, op, lhs, rhs, None, false)
-
 let infer_binary_expected
     (p2: Program2)
     (state: FreshState)
@@ -2475,7 +2538,8 @@ let infer_binary_expected
     (lhs: parser.PExpr)
     (rhs: parser.PExpr)
     (expected: Option[ITy])
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 = {
     if integer_shift(op) {
         infer_integer_shift(p2, state, env, acc, op, lhs, rhs, expected, defer_mismatch)
@@ -2486,10 +2550,12 @@ let infer_binary_expected
             state,
             env,
             acc,
+            op,
             lhs,
             rhs,
             expected,
-            defer_mismatch
+            defer_mismatch,
+            consumer
         );
         let lr = operands.left;
         let rr = operands.right;
@@ -3649,16 +3715,6 @@ let channel_elem_ty
         _ => None,
     }
 
-let infer_call
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (callee: parser.PExpr)
-    (args: parser.Arguments): InferResult
-=
-    infer_call_expected(p2, state, env, acc, callee, args, None)
-
 let infer_call_expected
     (p2: Program2)
     (state: FreshState)
@@ -3666,7 +3722,8 @@ let infer_call_expected
     (acc: Subst)
     (callee: parser.PExpr)
     (args: parser.Arguments)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (consumer: MatchResultUse): InferResult
 =
     match raw_pointer_constructor(callee) {
         Some(targs) => infer_raw_pointer_constructor(p2, state, env, acc, targs, args),
@@ -3679,7 +3736,7 @@ let infer_call_expected
                     state,
                     TChannelNew
                 ),
-                None => infer_call_shapes(p2, state, env, acc, callee, args, expected),
+                None => infer_call_shapes(p2, state, env, acc, callee, args, expected, consumer),
             },
         }
     }
@@ -3691,7 +3748,8 @@ let infer_call_shapes
     (acc: Subst)
     (callee: parser.PExpr)
     (args: parser.Arguments)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (consumer: MatchResultUse): InferResult
 =
     match callee {
         EIdent(name, offset) => match tyenv_lookup(env, name) {
@@ -3981,8 +4039,9 @@ let infer_call_shapes
                 acc,
                 callee,
                 params.len(),
-                args.values.len(),
-                expected
+                args.values,
+                expected,
+                consumer
             );
             infer_closure_call(
                 p2,
@@ -4092,7 +4151,19 @@ let infer_closure_seeded
 =
     match f_expr {
         EClosure(params, body, scope) =>
-            infer_closure(p2, state, env, acc, params, body, scope, param_tys, None, false),
+            infer_closure(
+                p2,
+                state,
+                env,
+                acc,
+                params,
+                body,
+                scope,
+                param_tys,
+                None,
+                false,
+                UnverifiedResult
+            ),
         _ => infer_expr(p2, state, env, acc, f_expr),
     }
 
@@ -5085,6 +5156,21 @@ let infer_call_args
         // ANY function taking a callback hit this, stdlib or
         // user-defined, and patching the three builtins individually
         // just hid it (see `plum_types::Infer::infer_call_with_callee`).
+        // Even a concrete callback can constrain a captured variable used
+        // by later arguments. Check those arguments only in the candidate probe.
+        let scoped = match args {
+            CallArguments(items, _, _) | MethodArguments(items, _, _) if i + 1 < param_tys.len() => {
+                let call = PatternCall {
+                    env: env,
+                    params: param_tys,
+                    arguments: items,
+                    first: i + 1
+                };
+                Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
+            },
+            LiteralElements(_) | ContextualElements(_) if count > 1 => unchecked_patterns(p2),
+            _ => p2,
+        };
         let r = match args {
             // Keep the receiver's expression and type, with the fresh
             // variables and constraints added for the resolved signature.
@@ -5095,13 +5181,13 @@ let infer_call_args
                     ..receiver
                 },
             ContextualElements(_) =>
-                infer_deferred_value(p2, state, env, acc, arg, param_tys[i]),
+                infer_deferred_value(scoped, state, env, acc, arg, param_tys[i]),
             _ => match subst_apply(acc, param_tys[i]) {
                 ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
                     || parser.has_contextual_literal(arg) {
-                        infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
-                    } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
-                want => infer_expected_value(p2, state, env, acc, arg, want, defer_mismatch),
+                        infer_expected(scoped, state, env, acc, arg, ITFunction(ptys, ret))
+                    } else { infer_closure_seeded(scoped, state, env, acc, arg, ptys) },
+                want => infer_expected_value(scoped, state, env, acc, arg, want, defer_mismatch),
             },
         };
         let s2 = match args {
@@ -5112,7 +5198,10 @@ let infer_call_args
             },
             _ => check_inferred_argument(args, param_tys[i], i, arg, r),
         };
-        infer_call_args(p2, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
+        // Earlier arguments can still contain deferred checks on captures.
+        // Only carry forward the caller's scope, never this argument's probe.
+        let remaining = if independent_pattern_value(arg) { p2 } else { unchecked_patterns(p2) };
+        infer_call_args(remaining, r.state, env, s2, args, param_tys, i + 1, texprs.push(r.texpr))
     }
 }
 
@@ -6152,14 +6241,15 @@ let infer_block
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (block: parser.PBlock): InferResult
+    (block: parser.PBlock)
+    (consumer: MatchResultUse): InferResult
 = {
-    let r = infer_stmts(p2, state, env, acc, block, 0, []);
+    let r = infer_stmts(p2, state, env, acc, block, consumer, 0, []);
     match block.tail {
         Some(t) => {
             // The tail's own position is the last entry in `starts`.
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
-            let tr = infer_expr(p2, r.state, r.env, r.subst, t);
+            let tr = infer_expr_with_use(r.program, r.state, r.env, r.subst, t, consumer);
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
                 tail: Some(tr.texpr),
@@ -6175,6 +6265,7 @@ let infer_block
 }
 
 struct StmtsResult {
+    program: Program2,
     env: TyEnv,
     subst: Subst,
     state: FreshState,
@@ -6208,6 +6299,7 @@ let infer_stmts
     (env: TyEnv)
     (acc: Subst)
     (block: parser.PBlock)
+    (consumer: MatchResultUse)
     (i: Int)
     (tstmts: Array[TStmt]): StmtsResult
 = {
@@ -6224,6 +6316,7 @@ let infer_stmts
     };
     if i >= block.stmts.len() {
         StmtsResult {
+            program: p2,
             env: env,
             subst: acc,
             state: state,
@@ -6247,16 +6340,26 @@ let infer_stmts
             // repo -- corpus, examples, or the compiler's own 30,000
             // lines -- annotates a local.
             SLet(_, pattern, ann, value) => {
+                // Carry the use of the binding through the entire initializer.
+                // A nested expected type cannot verify later statements.
+                let use_site = if i + 1 == block.stmts.len() {
+                    match_initializer_use(pattern, block.tail, env, consumer)
+                } else { UnverifiedResult };
+                let initializer = if use_site == UnverifiedResult { unchecked_patterns(p2) }
+                else { p2 };
                 let r = match ann {
-                    Some(t) => infer_expected(
-                        p2,
+                    Some(t) => infer_expected_with_context(
+                        initializer,
                         state,
                         env,
                         acc,
                         value,
-                        resolve_ann_seen(p2.ctx, p2.current, p2.generics, t)
+                        resolve_ann_seen(p2.ctx, p2.current, p2.generics, t),
+                        false,
+                        false,
+                        use_site
                     ),
-                    None => infer_expr(p2, state, env, acc, value),
+                    None => infer_expr_with_use(initializer, state, env, acc, value, use_site),
                 };
                 let vty = subst_apply(r.subst, r.ty);
                 let checked = match ann {
@@ -6277,7 +6380,21 @@ let infer_stmts
                         }
                     },
                 };
-                let br = bind_pattern_ty(p2, r.state, checked.subst, env, pattern, checked.ty);
+                let site = if i + 1 == block.stmts.len() {
+                    SinglePattern(checked.ty, pattern, block.tail, consumer)
+                } else { NoPatternEdits };
+                let br = bind_pattern_ty(
+                    PatternScope {
+                        program: p2,
+                        env: env,
+                        site: site
+                    },
+                    r.state,
+                    checked.subst,
+                    env,
+                    pattern,
+                    checked.ty
+                );
                 if REFERENCES_ON.get() {
                     let end = note_pattern_type_references(
                         err_path(()),
@@ -6287,24 +6404,31 @@ let infer_stmts
                     );
                     ()
                 };
+                // A later candidate must not invalidate an earlier binding.
+                let remaining = match pattern {
+                    PIdent(_, _) if independent_pattern_value(value) => p2,
+                    _ => unchecked_patterns(p2),
+                };
                 infer_stmts(
-                    p2,
+                    remaining,
                     br.state,
                     br.env,
                     br.subst,
                     block,
+                    consumer,
                     i + 1,
                     tstmts.push(TSLet(br.pattern, r.texpr))
                 )
             },
             SAssign(name, value) => {
+                let unchecked = unchecked_patterns(p2);
                 let target = tyenv_lookup(env, name);
                 let r = match target {
                     Some(b) => {
                         note_at(name, block_start_at(block.starts, i), b.ty, b.def_offset);
-                        infer_expected(p2, state, env, acc, value, b.ty)
+                        infer_expected(unchecked, state, env, acc, value, b.ty)
                     },
-                    None => infer_expr(p2, state, env, acc, value)
+                    None => infer_expr(unchecked, state, env, acc, value)
                 };
                 // `match`, NOT `Option.unwrap_or` — a real mistake
                 // caught immediately by an actual test failure, not
@@ -6331,18 +6455,29 @@ let infer_stmts
                     }
                 };
                 infer_stmts(
-                    p2,
+                    unchecked,
                     r.state,
                     env,
                     s2,
                     block,
+                    consumer,
                     i + 1,
                     tstmts.push(TSAssign(name, r.texpr))
                 )
             },
             SExpr(e) => {
-                let r = infer_expr(p2, state, env, acc, e);
-                infer_stmts(p2, r.state, env, r.subst, block, i + 1, tstmts.push(TSExpr(r.texpr)))
+                let unchecked = unchecked_patterns(p2);
+                let r = infer_expr(unchecked, state, env, acc, e);
+                infer_stmts(
+                    unchecked,
+                    r.state,
+                    env,
+                    r.subst,
+                    block,
+                    consumer,
+                    i + 1,
+                    tstmts.push(TSExpr(r.texpr))
+                )
             },
         }
     }
@@ -6395,7 +6530,8 @@ let infer_if_expected
     (expected: Option[ITy])
     (defer_mismatch: Bool): InferResult
 = {
-    let cr = infer_expr(p2, state, env, acc, cond);
+    let branches = unchecked_patterns(p2);
+    let cr = infer_expr(branches, state, env, acc, cond);
     let s1 = match unify(subst_apply(cr.subst, cr.ty), ITBool) {
         Ok(s) => subst_compose(s, cr.subst),
         Err(e) => {
@@ -6405,21 +6541,30 @@ let infer_if_expected
     };
     let tr = match expected {
         Some(t) => infer_expected_block(
-            p2,
+            branches,
             cr.state,
             env,
             s1,
             then_branch,
             t,
             defer_mismatch,
-            false
+            false,
+            ExpectedResult(t)
         ),
-        None => infer_block(p2, cr.state, env, s1, then_branch)
+        None => infer_block(branches, cr.state, env, s1, then_branch, UnverifiedResult)
     };
     match else_branch {
         Some(e) => {
             let hint = branch_hint(expected, tr.ty, tr.subst);
-            let er = infer_expected_value(p2, tr.state, env, tr.subst, e, hint, defer_mismatch);
+            let er = infer_expected_value(
+                branches,
+                tr.state,
+                env,
+                tr.subst,
+                e,
+                hint,
+                defer_mismatch
+            );
             let result = unify_branch_result(
                 Some(tr.ty),
                 er.ty,
@@ -6468,9 +6613,20 @@ let infer_for
                     hr.subst
                 }
             };
-            let br = bind_pattern_ty(p2, hr.state, s2, env, pattern, ITInt);
+            let br = bind_pattern_ty(
+                PatternScope {
+                    program: p2,
+                    env: env,
+                    site: NoPatternEdits
+                },
+                hr.state,
+                s2,
+                env,
+                pattern,
+                ITInt
+            );
             check_loop_pattern(br.pattern);
-            let bodyr = infer_block(p2, br.state, br.env, br.subst, body);
+            let bodyr = infer_block(p2, br.state, br.env, br.subst, body, UnverifiedResult);
             ir_leaf(
                 ITUnit,
                 bodyr.subst,
@@ -6493,9 +6649,20 @@ let infer_for
                 },
             };
             let elem = subst_apply(s1, ef.ty);
-            let br = bind_pattern_ty(p2, ef.state, s1, env, pattern, elem);
+            let br = bind_pattern_ty(
+                PatternScope {
+                    program: p2,
+                    env: env,
+                    site: NoPatternEdits
+                },
+                ef.state,
+                s1,
+                env,
+                pattern,
+                elem
+            );
             check_loop_pattern(br.pattern);
-            let bodyr = infer_block(p2, br.state, br.env, br.subst, body);
+            let bodyr = infer_block(p2, br.state, br.env, br.subst, body, UnverifiedResult);
             ir_leaf(ITUnit, bodyr.subst, bodyr.state, TForArray(br.pattern, ir.texpr, bodyr.texpr))
         },
     }
@@ -6517,7 +6684,7 @@ let infer_struct_lit_expected
     (expected: Option[ITy]): InferResult
 = {
     let name = rewrite_type_path(parser.join_dot(path.segments));
-    let identity = select_type_name(p2.ctx, p2.current, name, AtLiteral(
+    let identity = select_type_name(p2.ctx, p2.current, name, WithChoices(
         path,
         |candidate|
             literal_choice(p2, state, env, acc, candidate, fields0, spread, expected)
@@ -6557,10 +6724,14 @@ let infer_struct_lit_expected
             };
             let base_ty = local_spread_type(env, contextual, fr.tys, spread);
             let seeded = seed_expected_result(contextual, lit_ty, base_ty);
+            // A field's expected type does not check its siblings or the spread.
+            let scoped = if fields0.len() > 1 || Option.is_some(spread) {
+                unchecked_patterns(p2)
+            } else { p2 };
             match spread {
                 Some(base) if dotted =>
                     infer_dotted_struct_update(
-                        p2,
+                        scoped,
                         fr.state,
                         env,
                         seeded,
@@ -6574,7 +6745,7 @@ let infer_struct_lit_expected
                     ir_unsupported(seeded, fr.state, "missing update spread")
                 },
                 _ => infer_flat_struct_lit(
-                    p2,
+                    scoped,
                     fr.state,
                     env,
                     seeded,
@@ -6783,22 +6954,11 @@ let infer_deferred_value
             value,
             ptys,
             ret,
-            true
+            true,
+            ExpectedResult(ret)
         ),
         want => infer_expected_value(p2, state, env, acc, value, want, true),
     }
-
-let infer_match
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (scrutinee: parser.PExpr)
-    (arms: Array[parser.MatchArmNode])
-    (start: Int)
-    (close: Int): InferResult
-=
-    infer_match_expected(p2, state, env, acc, scrutinee, arms, start, close, None, false)
 
 let infer_match_expected
     (p2: Program2)
@@ -6810,7 +6970,8 @@ let infer_match_expected
     (start: Int)
     (close: Int)
     (expected: Option[ITy])
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 =
     if Array.is_empty(arms) {
         // Every lowered match branches to its first arm. Enforce the
@@ -6836,6 +6997,7 @@ let infer_match_expected
             expected,
             expected,
             defer_mismatch,
+            consumer,
             []
         );
         set_stmt_pos(here);
@@ -6930,7 +7092,18 @@ let infer_select
         if shape.other > 1 { fail_tc("`select` can have only one `else` arm") } else { () };
         if shape.after > 1 { fail_tc("`select` can have only one timeout arm") } else { () };
         let here = current_err_offset(());
-        let r = infer_select_arms(p2, state, env, acc, arms, 0, None, expected, defer_mismatch, []);
+        let r = infer_select_arms(
+            unchecked_patterns(p2),
+            state,
+            env,
+            acc,
+            arms,
+            0,
+            None,
+            expected,
+            defer_mismatch,
+            []
+        );
         set_stmt_pos(here);
         ir_leaf(Option.unwrap_or(r.ty, ITUnit), r.subst, r.state, TSelect(r.tarms))
     }
@@ -7022,7 +7195,11 @@ let infer_select_arm
                 )
             };
             let br = bind_pattern_ty(
-                p2,
+                PatternScope {
+                    program: p2,
+                    env: env,
+                    site: NoPatternEdits
+                },
                 ef.state,
                 s1,
                 env,
@@ -7206,6 +7383,7 @@ let infer_match_arms
     (result_ty: Option[ITy])
     (expected: Option[ITy])
     (defer_mismatch: Bool)
+    (consumer: MatchResultUse)
     (tarms: Array[TArm]): ArmsResult
 =
     if i >= arms.len() {
@@ -7231,7 +7409,12 @@ let infer_match_arms
         // a diagnostic. The message still does not name the arm, but the
         // caret now does, which is the half a reader acts on.
         set_stmt_pos(arms[i].start);
-        let br = bind_pattern_ty(p2, state, acc, env, arms[i].pattern, scrutinee_ty);
+        let scope = PatternScope {
+            program: p2,
+            env: env,
+            site: MatchPatterns(scrutinee_ty, arms, result_ty, consumer)
+        };
+        let br = bind_pattern_ty(scope, state, acc, env, arms[i].pattern, scrutinee_ty);
         if REFERENCES_ON.get() {
             let end = note_pattern_type_references(
                 err_path(()),
@@ -7242,9 +7425,13 @@ let infer_match_arms
             ()
         };
         note_scope(br.env, arms[i].scope.start, arms[i].scope.end);
+        // The pattern probe checks every arm of this match. A nested match
+        // in a guard or body cannot verify the enclosing arms or guard.
+        let nested = if arms.len() == 1 && Option.is_none(arms[i].guard) { p2 }
+        else { unchecked_patterns(p2) };
         let gr = match arms[i].guard {
             Some(g) => {
-                let r = infer_expr(p2, br.state, br.env, br.subst, g);
+                let r = infer_expr(nested, br.state, br.env, br.subst, g);
                 let s = match unify(subst_apply(r.subst, r.ty), ITBool) {
                     Ok(s) => subst_compose(s, r.subst),
                     Err(e) => {
@@ -7266,7 +7453,7 @@ let infer_match_arms
         };
         let hint = Option.map(result_ty, |ty| branch_hint(expected, ty, gr.subst));
         let bodyr = infer_optional_expected_value(
-            p2,
+            nested,
             gr.state,
             br.env,
             gr.subst,
@@ -7287,6 +7474,7 @@ let infer_match_arms
             Some(result.ty),
             expected,
             defer_mismatch,
+            consumer,
             tarms.push(TArm {
                 pattern: br.pattern,
                 guard: gr.tguard,
@@ -7322,7 +7510,7 @@ struct BindListResult {
 }
 
 let bind_pattern_ty
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7384,9 +7572,9 @@ let bind_pattern_ty
             state: state,
             pattern: TPBool(v)
         },
-        PTuple(elems) => bind_tuple_pattern(p2, state, acc, env, elems, scrutinee_ty),
+        PTuple(elems) => bind_tuple_pattern(scope, state, acc, env, elems, scrutinee_ty),
         PVariant(path, arg_pats, offset) => bind_variant_pattern(
-            p2,
+            scope,
             state,
             acc,
             env,
@@ -7396,7 +7584,7 @@ let bind_pattern_ty
             scrutinee_ty
         ),
         PStruct(path, field_pats, rest) => bind_struct_pattern(
-            p2,
+            scope,
             state,
             acc,
             env,
@@ -7405,7 +7593,7 @@ let bind_pattern_ty
             rest,
             scrutinee_ty
         ),
-        POr(alts) => bind_or_pattern(p2, state, acc, env, alts, scrutinee_ty),
+        POr(alts) => bind_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
     }
 
 // Category is local to this or-pattern, including nested occurrences.
@@ -7470,7 +7658,18 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PStruct(["Pair"], [], true)]) {
+        match or_pattern_category([
+            PStruct(
+                parser.TypeName {
+                    segments: ["Pair"],
+                    source_path: "",
+                    start: -1,
+                    end: -1
+                },
+                [],
+                true
+            )
+        ]) {
             OrStructural => true,
             _ => false
         }
@@ -7496,7 +7695,7 @@ pub let test_or_pattern_categories (): Unit = {
 }
 
 let bind_or_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7506,17 +7705,17 @@ let bind_or_pattern
     match or_pattern_category(alts) {
         // Literals introduce no bindings. Check EVERY alternative
         // against the scrutinee, including mixed literal types.
-        OrLiteral => bind_literal_or_alts(p2, state, acc, env, alts, scrutinee_ty, 0, []),
+        OrLiteral => bind_literal_or_alts(scope, state, acc, env, alts, scrutinee_ty, 0, []),
         // Tag-shaped alternatives resolve their heads through the
         // ordinary binder, then enforce the shared binding contract.
-        OrTagShaped => bind_binding_or_pattern(p2, state, acc, env, alts, scrutinee_ty),
+        OrTagShaped => bind_binding_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
         // Structural alternatives are supported too (issue #75).
         // Their recursively introduced names obey the same contract.
-        OrStructural => bind_binding_or_pattern(p2, state, acc, env, alts, scrutinee_ty),
+        OrStructural => bind_binding_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
     }
 
 let bind_literal_or_alts
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7534,9 +7733,9 @@ let bind_literal_or_alts
         }
     }
     else {
-        let r = bind_pattern_ty(p2, state, acc, env, alts[i], scrutinee_ty);
+        let r = bind_pattern_ty(scope, state, acc, env, alts[i], scrutinee_ty);
         bind_literal_or_alts(
-            p2,
+            scope,
             r.state,
             r.subst,
             env,
@@ -7548,7 +7747,7 @@ let bind_literal_or_alts
     }
 
 let bind_binding_or_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7564,10 +7763,10 @@ let bind_binding_or_pattern
             pattern: TPWildcard
         }
     } else {
-        let first = bind_pattern_ty(p2, state, acc, env, alts[0], scrutinee_ty);
+        let first = bind_pattern_ty(scope, state, acc, env, alts[0], scrutinee_ty);
         check_or_unique_bindings(first.env.bindings, env.bindings.len());
         bind_or_alts(
-            p2,
+            scope,
             first.state,
             first.subst,
             env,
@@ -7585,7 +7784,7 @@ let bind_binding_or_pattern
 // differ. Only the first environment escapes to the guard and body.
 // Every alternative contributes constraints to the shared substitution.
 let bind_or_alts
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (outer: TyEnv)
@@ -7604,7 +7803,7 @@ let bind_or_alts
         }
     }
     else {
-        let r = bind_pattern_ty(p2, state, acc, outer, alts[i], scrutinee_ty);
+        let r = bind_pattern_ty(scope, state, acc, outer, alts[i], scrutinee_ty);
         check_or_unique_bindings(r.env.bindings, outer.bindings.len());
         let expected = Array.slice(shared.bindings, outer.bindings.len(), shared.bindings.len());
         let actual = Array.slice(r.env.bindings, outer.bindings.len(), r.env.bindings.len());
@@ -7612,7 +7811,17 @@ let bind_or_alts
             fail_tc("or-pattern alternatives must bind the same names")
         } else { () };
         let s = unify_or_bindings(expected, actual, r.subst, 0);
-        bind_or_alts(p2, r.state, s, outer, shared, alts, scrutinee_ty, i + 1, out.push(r.pattern))
+        bind_or_alts(
+            scope,
+            r.state,
+            s,
+            outer,
+            shared,
+            alts,
+            scrutinee_ty,
+            i + 1,
+            out.push(r.pattern)
+        )
     }
 
 // A shared slot must have one owner per alternative. Repeated names
@@ -7666,7 +7875,7 @@ let unify_pattern_prim (acc: Subst) (scrutinee_ty: ITy) (prim: ITy): Subst =
     }
 
 let bind_tuple_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7681,7 +7890,7 @@ let bind_tuple_pattern
             acc
         }
     };
-    let r = bind_pattern_list(p2, fr.state, s1, env, elems, fr.tys, 0, []);
+    let r = bind_pattern_list(scope, fr.state, s1, env, elems, fr.tys, 0, []);
     BindResult {
         env: r.env,
         subst: r.subst,
@@ -7691,7 +7900,7 @@ let bind_tuple_pattern
 }
 
 let bind_pattern_list
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7709,8 +7918,8 @@ let bind_pattern_list
         }
     }
     else {
-        let r = bind_pattern_ty(p2, state, acc, env, pats[i], subst_apply(acc, tys[i]));
-        bind_pattern_list(p2, r.state, r.subst, r.env, pats, tys, i + 1, out.push(r.pattern))
+        let r = bind_pattern_ty(scope, state, acc, env, pats[i], subst_apply(acc, tys[i]));
+        bind_pattern_list(scope, r.state, r.subst, r.env, pats, tys, i + 1, out.push(r.pattern))
     }
 
 // A `pub` function may return a type its own module keeps private, and
@@ -7754,7 +7963,7 @@ let resolve_pattern_variant
     }
 
 let bind_variant_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7763,6 +7972,7 @@ let bind_variant_pattern
     (offset: Int)
     (scrutinee_ty: ITy): BindResult
 = {
+    let p2 = scope.program;
     let tag = path[path.len() - 1];
     match resolve_pattern_variant(p2, acc, scrutinee_ty, path, tag) {
         Some(v) => {
@@ -7784,7 +7994,7 @@ let bind_variant_pattern
                     "variant ${tag} has ${payload.len()} payload(s), pattern binds ${arg_pats.len()}"
                 )
             } else { () };
-            let r = bind_pattern_list(p2, fr.state, s1, env, arg_pats, payload, 0, []);
+            let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, payload, 0, []);
             BindResult {
                 env: r.env,
                 subst: r.subst,
@@ -7800,7 +8010,13 @@ let bind_variant_pattern
         // `exec_corpus/refs`), so this checker has to as well.
         None => match (
             if path.len() >= 2 { None } else {
-                struct_by_scrutinee(p2.ctx, p2.current, subst_apply(acc, scrutinee_ty), tag)
+                struct_by_scrutinee(
+                    p2.ctx,
+                    p2.current,
+                    subst_apply(acc, scrutinee_ty),
+                    tag,
+                    Unpositioned
+                )
             }
         ) {
             Some(info) => {
@@ -7833,7 +8049,7 @@ let bind_variant_pattern
                         info.fields,
                         |f| instantiate_template(info.generics, fr.tys, f.ty)
                     );
-                    let r = bind_pattern_list(p2, fr.state, s1, env, arg_pats, tys, 0, []);
+                    let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, tys, 0, []);
                     // Canonical struct classification: positional and
                     // named syntax now have the same typed shape.
                     BindResult {
@@ -7868,17 +8084,21 @@ let struct_by_scrutinee
     (ctx: TyContext)
     (current: String)
     (scrutinee_ty: ITy)
-    (name: String): Option[StructInfo]
-=
-    match scrutinee_ty {
-        ITStruct(sname, _) => match find_struct(ctx, sname) {
-            Some(info) => if bare_type_name_of(info.name) == name { Some(info) } else {
-                best_struct(ctx, current, name)
-            },
-            None => best_struct(ctx, current, name),
-        },
-        _ => best_struct(ctx, current, name),
+    (name: String)
+    (lookup: TypeLookup): Option[StructInfo]
+= {
+    let matched = match scrutinee_ty {
+        ITStruct(sname, _) if bare_type_name_of(sname) == name => find_struct(ctx, sname),
+        _ => None,
+    };
+    match matched {
+        Some(info) => Some(info),
+        None => Option.and_then(
+            select_type_name(ctx, current, name, lookup),
+            |identity| find_struct(ctx, identity)
+        ),
     }
+}
 
 let bare_type_name_of (qname: String): String = parser.bare_type_name(qname)
 
@@ -7886,38 +8106,52 @@ let bare_type_name_of (qname: String): String = parser.bare_type_name(qname)
 // it overrides the scrutinee, exactly as `resolve_pattern_variant` has
 // it for a variant. Naming the wrong struct should report the mismatch,
 // not be quietly corrected to the right one.
-let resolve_pattern_struct
-    (p2: Program2)
-    (acc: Subst)
-    (scrutinee_ty: ITy)
-    (path: Array[String]): Option[StructInfo]
-=
-    if path.len() >= 2 { best_struct(p2.ctx, p2.current, rewrite_type_path(parser.join_dot(path))) }
-    else { struct_by_scrutinee(p2.ctx, p2.current, subst_apply(acc, scrutinee_ty), path[0]) }
-
 let bind_struct_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
-    (path: Array[String])
+    (path: parser.TypeName)
     (field_pats: Array[parser.FieldPatternNode])
     (rest: Bool)
     (scrutinee_ty: ITy): BindResult
 = {
-    let name = parser.join_dot(path);
-    match resolve_pattern_struct(p2, acc, scrutinee_ty, path) {
+    let p2 = scope.program;
+    let name = parser.join_dot(path.segments);
+    let ty = subst_apply(acc, scrutinee_ty);
+    let selected = if path.segments.len() >= 2 {
+        best_struct(p2.ctx, p2.current, rewrite_type_path(name))
+    } else {
+        struct_by_scrutinee(
+            p2.ctx,
+            p2.current,
+            ty,
+            name,
+            WithChoices(path, |identity| pattern_choice(scope, state, acc, ty, identity))
+        )
+    };
+    match selected {
         Some(info) => {
             check_struct_named(p2.ctx, p2.current, info.name);
             let fr = fresh_list(state, info.generics.len());
-            let s1 = match unify(subst_apply(acc, scrutinee_ty), ITStruct(info.name, fr.tys)) {
+            let s1 = match unify(ty, ITStruct(info.name, fr.tys)) {
                 Ok(s) => subst_compose(s, acc),
                 Err(e) => {
                     fail_tc(e);
                     acc
                 }
             };
-            let r = bind_struct_field_pats(p2, fr.state, s1, env, info, fr.tys, field_pats, 0, []);
+            let r = bind_struct_field_pats(
+                scope,
+                fr.state,
+                s1,
+                env,
+                info,
+                fr.tys,
+                field_pats,
+                0,
+                []
+            );
             BindResult {
                 env: r.env,
                 subst: r.subst,
@@ -7945,7 +8179,7 @@ struct BindFieldsResult {
 }
 
 let bind_struct_field_pats
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7964,6 +8198,7 @@ let bind_struct_field_pats
         }
     }
     else {
+        let p2 = scope.program;
         let field = field_pats[i];
         let field_ty = match find_field_template(info.fields, field.name) {
             Some(declared) => {
@@ -7991,9 +8226,9 @@ let bind_struct_field_pats
                 ITUnit
             },
         };
-        let r = bind_pattern_ty(p2, state, acc, env, field.pattern, subst_apply(acc, field_ty));
+        let r = bind_pattern_ty(scope, state, acc, env, field.pattern, subst_apply(acc, field_ty));
         bind_struct_field_pats(
-            p2,
+            scope,
             r.state,
             r.subst,
             r.env,

@@ -1377,12 +1377,16 @@ def check_ambiguous_type_names(compiler):
             "left": 'let caption (): String = "é😀" pub struct Shade { pub value: Int }\r\n'
                     'pub struct Box[T] { pub value: T }\r\n'
                     'pub struct Pair { pub n: Int, pub label: String }\r\n'
+                    'pub struct Choice { pub n: Int }\r\n'
+                    'pub struct Wrap { pub tag: Option[Int], pub coords: (Int, Bool), pub id: U8 }\r\n'
                     'pub struct Cell { pub x: Int, pub y: Int }\r\n'
                     'pub struct View[T] { pub item: Cell, pub value: T }\r\n'
                     'pub extern "C" struct Header { pub id: U32 }\r\n',
             "right": 'pub enum Shade { Dark }\n'
                      'pub enum Box { Empty }\n'
                      'pub struct Pair { pub n: Int, pub label: String }\n'
+                     'pub struct Choice { pub n: String }\n'
+                     'pub struct Wrap { pub tag: Option[String], pub coords: (Bool, Int), pub id: Int }\n'
                      'pub struct Cell { pub x: Int, y: Int }\n'
                      'pub struct View[T] { pub item: Cell, pub value: T }\n'
                      'pub extern "C" struct Header { other: U32 }\n',
@@ -1405,6 +1409,8 @@ def check_ambiguous_type_names(compiler):
         pairs = ["left.Pair", "right.Pair"]
         cells = ["left.Cell", "right.Cell"]
         views = ["left.View", "right.View"]
+        wraps = ["left.Wrap", "right.Wrap"]
+        choices = ["left.Choice", "right.Choice"]
         cases = (
             ('let caption (): String = "😀" let demo (x: Array[Shade]): Unit = ()\r\n',
              shades, shades),
@@ -1422,6 +1428,267 @@ def check_ambiguous_type_names(compiler):
             ("let align = NativeLayout.align_of[Header]()\n", headers, headers[:2]),
             ('let off = NativeLayout.offset_of[Header]("id")\n', headers, headers[:1]),
             ('let off = NativeLayout.offset_of[Header]("other")\n', headers, []),
+            ('let demo () = |s| match s { Wrap { tag: Some(1) } => 0, _ => 1 }\n', wraps, wraps[:1]),
+            ('let demo () = |s| match s { Wrap { tag: Option.Some(1) } => 0, _ => 1 }\n',
+             wraps, wraps[:1]),
+            ('let demo () = |s| match s { Wrap { tag: Some("ok") } => 0, _ => 1 }\n', wraps, wraps[1:]),
+            ('let demo () = |s| match s { Wrap { tag: Some(1, 2) } => 0 }\n', wraps, []),
+            ('let demo () = |s| match s { Wrap { coords: (true, 1) } => 0 }\n', wraps, wraps[1:]),
+            ('let demo () = |s| match s { Wrap { coords: (1, true, 2) } => 0 }\n', wraps, []),
+            ('let demo () = |s| match s { Wrap { id: 256 } => 0 }\n', wraps, wraps[1:]),
+            ('let demo () = |s| match s { Wrap { id: 1 | 2 } => 0 }\n', wraps, wraps),
+            ('let demo () = |s| match s { Wrap { id: 1 | false } => 0 }\n', wraps, []),
+            ('let demo () = |s| match s { Choice { n } => n, _ => 1 }\n', choices, choices[:1]),
+            ('let demo () = |s| match s { Choice { n } => n + 1 }\n', choices, choices[:1]),
+            ('let demo () = |s| (match s { Choice { n } => n }) + 1\n', choices, choices[:1]),
+            ('let demo () = |s| 1 + (match s { Choice { n } => n })\n', choices, choices[:1]),
+            ('let demo () = |s| { let n = match s { Choice { n } => n }; n + 1 }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| match s { Pair { n } if true == true => n, _ => 0 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { n } if true < true => n, _ => 0 }\n', pairs, []),
+            ('let demo () = |s| match s { Choice { n } if n == 1 => 0, _ => 1 }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| match s { Choice { n } => n }\n', choices, choices),
+            ('let choose[T] (a: T) (b: T): T = a\n'
+             'let demo (arg: left.Choice) = choose((|s| match s { Choice { n } => n })(arg), "bad")\n',
+             choices, []),
+            ('let choose[T] (a: T) (b: T): T = a\n'
+             'let demo (arg: left.Choice) = choose(1, (|s| match s { Choice { n } => n })(arg))\n',
+             choices, choices[:1]),
+            ('let choose[T] (f: (T) -> Int) (x: T): Int = 0\n'
+             'let demo () = choose(|s| match s { Choice { n } => n }, "bad")\n', choices, []),
+            ('let choose[T] (f: (T) -> Int) (x: T): Int = 0\n'
+             'let demo () = choose(|s| match s { Choice { n } => n }, left.Choice { n: 1 })\n',
+             choices, choices[:1]),
+            ('let choose (f: (Int) -> Int) (x: String): Int = 0\n'
+             'let demo () = |x| choose(|unused| match x { Choice { n } => n }, x)\n',
+             choices, []),
+            ('let choose (f: (Int) -> Int) (x: left.Choice): Int = 0\n'
+             'let demo () = |x| choose(|unused| match x { Choice { n } => n }, x)\n',
+             choices, choices[:1]),
+            ('let choose (f: (U8) -> Int) (x: String): Int = 0\n'
+             'let demo () = |x| choose(|unused| -(match x { Choice { n } => n }), x)\n',
+             choices, []),
+            ('let choose (f: (U8) -> Int) (x: left.Choice): Int = 0\n'
+             'let demo () = |x| choose(|unused| -(match x { Choice { n } => n }), x)\n',
+             choices, choices[:1]),
+            ('let choose (f: (U8) -> Int) (x: String): Int = 0\n'
+             'let demo () = |x| choose(|unused| (match x { Choice { n } => n }) + 1, x)\n',
+             choices, []),
+            ('let choose (f: (U8) -> Int) (x: left.Choice): Int = 0\n'
+             'let demo () = |x| choose(|unused| (match x { Choice { n } => n }) + 1, x)\n',
+             choices, choices[:1]),
+            ('let choose[U] (f: (Int) -> U) (x: String): U = f(1)\n'
+             'let demo () = |x| choose(|u| { let a: Int = match x { Choice { n } => n }; a }, x)\n',
+             choices, []),
+            # The seeded callback has no verified result constraint.
+            ('let choose[U] (f: (Int) -> U) (x: left.Choice): U = f(1)\n'
+             'let demo () = |x| choose(|u| { let a: Int = match x { Choice { n } => n }; a }, x)\n',
+             choices, []),
+            ('let demo (flag: Bool) = |s| match s { _ if flag => { s << 1; 0 }, Choice { n } => 0 }\n',
+             choices, []),
+            ('let demo (flag: Bool) = |s| match s { _ if flag => 0, Choice { n } => 0 }\n',
+             choices, choices),
+            ('let apply_two (first: (Int) -> Int) (second: (Int) -> Int): Int = 0\n'
+             'let demo () = |s| apply_two(|u| { s << 1; 0 }, |u| match s { Choice { n } => n })\n',
+             choices, []),
+            ('let apply_two (first: (Int) -> Int) (second: (Int) -> Int): Int = 0\n'
+             'let demo () = |s| apply_two(|u| 0, |u| match s { Choice { n } => n })\n',
+             choices, choices[:1]),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| (apply(|u| match s { Choice { n } => n }), require_string(s))\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| [apply(|u| match s { Choice { n } => n }), require_string(s)]\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| { let t: (Int, Int) = '
+             '(apply(|u| match s { Choice { n } => n }), require_string(s)); t }\n', choices, []),
+            ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| { let t: Array[Int] = '
+             '[apply(|u| match s { Choice { n } => n }), require_string(s)]; t }\n', choices, []),
+            ('let apply (f: (Int) -> Int): Array[Int] = [0]\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n })[require_string(s)]\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Array[Int] = [0]\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n })[0]\n', choices, choices[:1]),
+            ('struct Callbacks { first: (Int) -> Int, second: String }\n'
+             'let demo () = |s| Callbacks { first: |u| match s { Choice { n } => n }, second: s }\n',
+             choices, []),
+            ('struct Callbacks { first: (Int) -> Int }\n'
+             'let demo () = |s| Callbacks { first: |u| match s { Choice { n } => n } }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| match s { Choice { n } => n, Choice(m) => m }\n', choices, choices),
+            ('let demo () = |s| match s { Choice { n } => n, Choice(1) => 1 }\n', choices, choices[:1]),
+            ('let demo () = |s| match s { Choice { n } => n, Choice(a, b) => a }\n', choices, []),
+            ('let demo () = |s| match s { Choice { n } => n, right.Choice(m) => m }\n', choices, []),
+            ('let demo () = |s| match s { Cell { x } => x, Cell(a, b) => a }\n', cells, cells[:1]),
+            ('let demo () = |s| match s { Some(Choice { n }) => n }\n', choices, []),
+            ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
+            ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),
+            ('let demo () = |s| match s { Some(Choice { n }) => n, None => 0 }\n', choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; let b: String = s; a }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; a }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; s + 1 }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; a + 1 }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = match s { Choice { n } => n }; a == "x" }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = { match s { Choice { n } => n } }; let b: String = s; a }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = { match s { Choice { n } => n } }; a }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| { let a: Int = -(match s { Choice { n } => n }); let b: String = s; a }\n',
+             choices, []),
+            ('let demo () = |s| { let a: Int = (match s { Choice { n } => n }) + 1; let b: String = s; a }\n',
+             choices, []),
+            ('let demo (k: Int) = |s| match k { 0 => 0, 1 => match s { Choice { n } => n }, '
+             '_ => { let b: String = s; 0 } }\n', choices, []),
+            ('let demo () = |s| { let mut a = 0; a = match s { Pair { n } => n }; '
+             'let b: right.Pair = s; a }\n', pairs, []),
+            ('let accept[T] (f: (T) -> Int): Unit = ()\n'
+             'let demo () = accept(|s| if true { match s { Pair { n } => n } } '
+             'else { let b: right.Pair = s; 0 })\n', pairs, []),
+            ('let accept[T] (f: (T) -> Int): Unit = ()\n'
+             'let demo (rx: Receiver[Int]) = accept(|s| select { v = rx => match s { Pair { n } => n }, '
+             'else => { let b: right.Pair = s; 0 } })\n', pairs, []),
+            ('let demo () = |s| { let a = s << 1; match s { Pair { n } => n } }\n', pairs, []),
+            ('let demo () = |s| { let a = s << 1; let Pair { n } = s; n }\n', pairs, []),
+            ('let demo () = |s| { let a = 1; match s { Pair { n } => n } }\n', pairs, pairs),
+            ('let demo () = |s| { let x = match s { Choice { n } => n }; x == x }\n', choices, choices),
+            ('let demo (x: Bool) = |s| { let x = match s { Choice { n } => n }; x == x }\n',
+             choices, choices),
+            ('let demo () = |s| { let x = match s { Choice { n } => n }; x + x }\n', choices, choices[:1]),
+            ('let demo (x: String) = |s| { let x = match s { Choice { n } => n }; x + x }\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) (x: Int): String = x + ((|s| match s { Choice { n } => n })(arg))\n',
+             choices, []),
+            ('let demo (arg: left.Choice) (x: Int): Int = x + ((|s| match s { Choice { n } => n })(arg))\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) (x: Int): String = '
+             'x + ((|s| { match s { Choice { n } => n } })(arg))\n', choices, []),
+            ('let demo (arg: left.Choice) (x: Int): Int = '
+             'x + ((|s| { match s { Choice { n } => n } })(arg))\n', choices, choices[:1]),
+            ('let demo (arg: left.Choice) (x: Int): String = '
+             'x + ((|s| { let Choice { n } = s; n })(arg))\n', choices, []),
+            ('let demo (arg: left.Choice) (x: Int): Bool = x == ((|s| match s { Choice { n } => n })(arg))\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) (x: Int): Int = x == ((|s| match s { Choice { n } => n })(arg))\n',
+             choices, []),
+            ('let demo (arg: left.Choice) = (|s| match s { Choice { n } => n })(arg)\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) = !((|s| match s { Choice { n } => n })(arg))\n',
+             choices, []),
+            ('let demo (arg: left.Choice): String = -((|s| match s { Choice { n } => n })(arg))\n',
+             choices, []),
+            ('let demo (arg: left.Choice): Int = -((|s| match s { Choice { n } => n })(arg))\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice): String = (|s| match s { Choice { n } => n })(arg) + 1\n',
+             choices, []),
+            ('let demo (arg: left.Choice): Bool = (|s| match s { Choice { n } => n })(arg) == 1\n',
+             choices, choices[:1]),
+            ('let demo () = !((|a| |s| match s { Choice { n } => n == 1 })(1))\n', choices, []),
+            ('let demo () = (|a| |s| match s { Choice { n } => n })(1)\n', choices, choices),
+            ('let demo () = |a| |s| match s { Choice { n } => n }\n', choices, []),
+            ('let demo (arg: left.Choice) (x: String) = '
+             '(|s| { let x = 1; match s { Choice { n } => n } })(arg) == x\n', choices, []),
+            ('let demo (arg: left.Choice) (x: Int) = '
+             '(|s| { let x = "ok"; match s { Choice { n } => n } })(arg) == x\n', choices, choices[:1]),
+            ('let demo (arg: left.Choice) = !!((|s| match s { Choice { n } => n == 1 })(arg))\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) = !((|s| match s { Choice { n } => n == 1 })(arg))\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) = !((|s| { let Choice { n } = s; n })(arg))\n',
+             choices, []),
+            ('let demo (arg: right.Choice) = (|s| match s { Choice { n } => n })(arg) + 1\n',
+             choices, []),
+            ('let demo (arg: left.Choice) = (|s| match s { Choice { n } => n })(arg) + 1\n',
+             choices, choices[:1]),
+            ('let demo () = (|a| (|s, b| match s { Choice { n } => n })('
+             'right.Choice { n: "ok" }, left.Box { value: "ok" }))(left.Box { value: 1 })\n',
+             choices, choices[1:]),
+            ('let demo () = (|a| (|s, b| match s { Choice { n } => n })('
+             'left.Choice { n: 1 }, left.Box { value: 1 }))(left.Box { value: "ok" })\n',
+             choices, choices[:1]),
+            ('let demo (arg: right.Choice): String = (|s| match s { Choice { n } => n })(arg)\n',
+             choices, choices[1:]),
+            ('let demo (arg: left.Choice): String = (|s| match s { Choice { n } => n })(arg)\n',
+             choices, []),
+            ('let demo (arg: Int) = (|s| match s { Choice { n } => n })(arg)\n', choices, []),
+            ('let demo (arg: left.Box[String]) = (|s| match s { Box { value: 1 } => 1, _ => 0 })(arg)\n',
+             boxes, []),
+            ('let demo (arg: left.Box[Int]) = (|s| match s { Box { value: 1 } => 1, _ => 0 })(arg)\n',
+             boxes, boxes[:1]),
+            ('let demo (arg: left.Choice) = (|s| { let Choice { n } = s; n })(arg)\n',
+             choices, choices[:1]),
+            ('let demo (arg: left.Choice) = { let f = |s| match s { Choice { n } => n }; f(arg) }\n',
+             choices, []),
+            ('let demo () = (|s| match s { Choice { n } => n })(left.Choice { n: 1 })\n',
+             choices, choices[:1]),
+            ('let demo () = |arg| (|s| match s { Choice { n } => n })(arg)\n', choices, []),
+            ('let demo (arg: left.Choice) = (|a, s| match s { Choice { n } => n })(arg)\n',
+             choices, []),
+            ('let demo () = |s| !(match s { Choice { n } => n })\n', choices, []),
+            ('let demo () = |s| !(match s { Choice { n } => n == 1 })\n', choices, choices[:1]),
+            ('let demo () = |s| -(match s { Choice { n } => n })\n', choices, choices[:1]),
+            ('let demo () = |s| !{ let Choice { n } = s; n }\n', choices, []),
+            ('let accept[T] (f: (T) -> Bool): Unit = ()\n'
+             'let demo () = accept(|s| { let Choice { n } = s; n })\n', choices, []),
+            ('let accept[T] (f: (T) -> Int): Unit = ()\n'
+             'let demo () = accept(|s| { let Choice { n } = s; n })\n', choices, choices[:1]),
+            ('let demo () = |s| { let Choice { n } = s; n }\n', choices, choices),
+            ('let demo () = |s| { let Choice { n } = s; n == 1 }\n', choices, choices[:1]),
+            ('let demo () = |s| { let Choice { n } = s; n + 1 }\n', choices, choices[:1]),
+            ('let demo () = |s| { let Pair { n } = s; let t: right.Pair = s; n }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n } => n, _ => "bad" }\n', pairs, []),
+            ('let demo[T] (s: T): Int = match s { Pair { n } => n }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n } => n }\n', pairs, pairs),
+            ('let demo () = |s| { let Pair { n, .. } = s; n }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair {} => 1 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { .. } => 1 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Cell { y: value } => value }\n', cells, cells[:1]),
+            ('let demo () = |s| match s { Pair { missing } => 0 }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n: true } => 0, _ => 1 }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n: 1, label: "ok" } => 0, _ => 1 }\n',
+             pairs, pairs),
+            ('let demo () = |s| match s { Shade { value } => value }\n', shades, shades[:1]),
+            ('let demo () = |s| match s { Header { value } => value }\n', headers, []),
+            ('let demo () = |s| match s { Header { .. } => 1 }\n', headers, headers[2:]),
+            ('use right as left;\nuse left as l;\nlet demo () = |s| match s { Cell { y } => y }\n',
+             cells, ["l.Cell"]),
+            ('let demo () = |s| match s { (1, Pair { n }) => n, _ => 0 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { n } => n, _ => 0 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { n } => n, right.Pair { n } => n }\n',
+             pairs, pairs[1:]),
+            ('let demo () = |s| match s { Pair { n } => n, 1 => 1 }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n } | right.Pair { n } => n }\n',
+             pairs, pairs[1:]),
+            ('let demo () = |s| match s { Pair { n } | _ => n }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n } | right.Pair { label: n } => 0 }\n',
+             pairs, []),
+            ('let demo () = |s| match s { (1, Pair { n }) => n, (2, right.Pair { n }) => n }\n',
+             pairs, pairs[1:]),
+            ('let demo () = |s| match s { (x, Pair { n }) => n }\n', pairs, []),
+            ('let demo (s: Int): Int = match s { Pair { n } => n }\n', pairs, []),
+            ('let demo (s: (Int, Int)): Int = match s { (x, Pair { n }) => n }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n: _ } => 0 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { n: "bad" } => 0 }\n', pairs, []),
+            ('let demo () = |s| match s { Box { value: 1 } => 0, _ => 1 }\n', boxes, boxes[:1]),
+            ('let demo () = |s| match s { Box { value } => value }\n', boxes, []),
+            ('let demo () = |s| match s { View { item: Cell { y } } => y }\n', views, []),
+            ('let demo () = |s| match s { View { item: Cell { y }, value: 1 } => y }\n',
+             views, views[:1]),
+            ('let demo () = |s| match s { View { item: Cell { x }, value: 1 } => x }\n',
+             views, views),
+            ('let demo () = |s| match s { View { item: Cell { x: false }, value: 1 } => 0 }\n',
+             views, []),
+            ('let demo () = |s| match s { View { item: right.Cell { x }, value: 1 } => x }\n',
+             views, views[1:]),
+            ('let caption (): String = "é😀" let demo () = |s| match s {\r\n'
+             '    Pair { n, .. } => n\r\n}\r\n', pairs, pairs),
             ('let caption (): String = "😀" let demo () = Shade { value: 1 }\r\n', shades, shades[:1]),
             ("use right as left;\nuse left as l;\nlet demo () = Shade { value: 1 }\n",
              shades, ["l.Shade"]),
@@ -1563,14 +1830,27 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
             "textDocument": {**document, "text": clean, "version": 0}
         })
         assert check_disk(clean, 0) == []
+        for source in (
+            'let demo (s: left.Pair): Int = match s { Pair { n } => n }\n',
+            'let demo (s: right.Pair): Int = { let Pair { n } = s; n }\n',
+            'let demo (): (right.Pair) -> Int = |s| match s { Pair { n } => n }\n',
+            'let demo (): (left.Pair) -> Int = |s| { let Pair { n } = s; n }\n',
+            'let use_pair (f: (left.Pair) -> Int): Unit = ()\n'
+            'let demo () = use_pair(|s| match s { Pair { n } => n })\n',
+            'let demo (s: left.View[Int]): Int = match s { View { item: Cell { y } } => y }\n',
+        ):
+            assert check_disk(source, 0) == []
+        [wrong] = check_disk('let demo (s: left.Pair): Int = match s { right.Pair { n } => n }\n', 1)
+        assert 'left.Pair != right.Pair' in wrong['message'], wrong
         [handle] = check_disk("let demo () = third.Shade {}\n", 1)
         assert "handle Shade cannot be built" in handle["message"], handle
         path.write_bytes(clean.encode())
         for index, (source, candidates, choices) in enumerate(cases):
             version = 2 * index + 1
             name = candidates[0].split(".")[1]
-            # A qualified annotation or spread may mention the same type.
-            [occurrence] = re.finditer(r"(?<![.\w])" + re.escape(name) + r"\b", source)
+            # A positional pattern may repeat the name after the ambiguous one.
+            # Qualified names in annotations and spreads are excluded.
+            occurrence = re.search(r"(?<![.\w])" + re.escape(name) + r"\b", source)
             start = occurrence.start()
             end = start + len(name)
             span = {"start": diagnostic_position(source, start),
