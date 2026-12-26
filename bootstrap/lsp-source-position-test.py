@@ -1507,6 +1507,22 @@ def check_ambiguous_type_names(compiler):
             ('let apply (f: (Int) -> Int): Int = f(0)\nlet require_string (x: String): Int = 0\n'
              'let demo () = |s| { let t: Array[Int] = '
              '[apply(|u| match s { Choice { n } => n }), require_string(s)]; t }\n', choices, []),
+            ('let apply (f: (Int) -> Int): Array[Int] = [0]\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n })[require_string(s)]\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Array[Int] = [0]\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n })[0]\n', choices, choices[:1]),
+            ('struct Callbacks { first: (Int) -> Int, second: String }\n'
+             'let demo () = |s| Callbacks { first: |u| match s { Choice { n } => n }, second: s }\n',
+             choices, []),
+            ('struct Callbacks { first: (Int) -> Int }\n'
+             'let demo () = |s| Callbacks { first: |u| match s { Choice { n } => n } }\n',
+             choices, choices[:1]),
+            ('let demo () = |s| match s { Choice { n } => n, Choice(m) => m }\n', choices, choices),
+            ('let demo () = |s| match s { Choice { n } => n, Choice(1) => 1 }\n', choices, choices[:1]),
+            ('let demo () = |s| match s { Choice { n } => n, Choice(a, b) => a }\n', choices, []),
+            ('let demo () = |s| match s { Choice { n } => n, right.Choice(m) => m }\n', choices, []),
+            ('let demo () = |s| match s { Cell { x } => x, Cell(a, b) => a }\n', cells, cells[:1]),
             ('let demo () = |s| match s { Some(Choice { n }) => n }\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
             ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),
@@ -1832,8 +1848,9 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
         for index, (source, candidates, choices) in enumerate(cases):
             version = 2 * index + 1
             name = candidates[0].split(".")[1]
-            # A qualified annotation or spread may mention the same type.
-            [occurrence] = re.finditer(r"(?<![.\w])" + re.escape(name) + r"\b", source)
+            # A positional pattern may repeat the name after the ambiguous one.
+            # Qualified names in annotations and spreads are excluded.
+            occurrence = re.search(r"(?<![.\w])" + re.escape(name) + r"\b", source)
             start = occurrence.start()
             end = start + len(name)
             span = {"start": diagnostic_position(source, start),

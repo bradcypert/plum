@@ -2425,7 +2425,8 @@ let infer_index
     (expected: Option[ITy]): InferResult
 = {
     let array_hint = Option.map(expected, |element| ITStruct("Array", [element]));
-    let br = infer_optional_expected_value(p2, state, env, acc, base, array_hint, true);
+    let scoped = if independent_pattern_value(idx) { p2 } else { unchecked_patterns(p2) };
+    let br = infer_optional_expected_value(scoped, state, env, acc, base, array_hint, true);
     let elem_fresh = fresh(br.state);
     let s1 = match unify(subst_apply(br.subst, br.ty), ITStruct("Array", [elem_fresh.ty])) {
         Ok(s) => subst_compose(s, br.subst),
@@ -2434,7 +2435,7 @@ let infer_index
             br.subst
         }
     };
-    let ir = infer_expr(p2, elem_fresh.state, env, s1, idx);
+    let ir = infer_expr(unchecked_patterns(p2), elem_fresh.state, env, s1, idx);
     let s2 = match unify(subst_apply(ir.subst, ir.ty), ITInt) {
         Ok(s) => subst_compose(s, ir.subst),
         Err(e) => {
@@ -6723,10 +6724,14 @@ let infer_struct_lit_expected
             };
             let base_ty = local_spread_type(env, contextual, fr.tys, spread);
             let seeded = seed_expected_result(contextual, lit_ty, base_ty);
+            // A field's expected type does not check its siblings or the spread.
+            let scoped = if fields0.len() > 1 || Option.is_some(spread) {
+                unchecked_patterns(p2)
+            } else { p2 };
             match spread {
                 Some(base) if dotted =>
                     infer_dotted_struct_update(
-                        p2,
+                        scoped,
                         fr.state,
                         env,
                         seeded,
@@ -6740,7 +6745,7 @@ let infer_struct_lit_expected
                     ir_unsupported(seeded, fr.state, "missing update spread")
                 },
                 _ => infer_flat_struct_lit(
-                    p2,
+                    scoped,
                     fr.state,
                     env,
                     seeded,

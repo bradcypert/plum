@@ -385,6 +385,28 @@ let check_pattern_choice
             _ => None,
         },
         PVariant(parts, items, _) => match ty {
+            // Single-segment constructors fall back to positional structs
+            // only when no enum variant takes precedence.
+            ITStruct(owner, args) if parts.len() == 1 && parser.bare_type_name(owner) == parts[0]
+                && Array.is_empty(preferred_variants(probe.program, parts[0])) =>
+                match find_struct(probe.program.ctx, owner) {
+                    Some(info) if !info.is_handle
+                        && type_is_visible(probe.program.current, info.module, info.is_pub)
+                        && Array.all(
+                            info.fields,
+                            |f|
+                                type_is_visible(probe.program.current, info.module, f.is_pub)
+                        ) => check_pattern_items(
+                            probe,
+                            acc,
+                            items,
+                            Array.map(
+                                info.fields,
+                                |f| instantiate_template(info.generics, args, f.ty)
+                            )
+                        ),
+                    _ => None,
+                },
             ITEnum(owner, args) => {
                 let tag = parts[parts.len() - 1];
                 let matches = if parts.len() == 1 { true } else {
