@@ -5149,11 +5149,10 @@ let infer_call_args
         // ANY function taking a callback hit this, stdlib or
         // user-defined, and patching the three builtins individually
         // just hid it (see `plum_types::Infer::infer_call_with_callee`).
-        // A callback can specialize a shared type before later arguments
-        // are inferred. Check those arguments only in the candidate probe.
+        // Even a concrete callback can constrain a captured variable used
+        // by later arguments. Check those arguments only in the candidate probe.
         let scoped = match args {
             CallArguments(items, _, _) | MethodArguments(items, _, _) if i + 1 < param_tys.len()
-                && has_unresolved_type(subst_apply(acc, param_tys[i]))
                 && parser.has_contextual_literal(arg) => {
                     let call = PatternCall {
                         env: env,

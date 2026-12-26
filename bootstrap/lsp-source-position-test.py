@@ -1460,6 +1460,12 @@ def check_ambiguous_type_names(compiler):
             ('let choose[T] (f: (T) -> Int) (x: T): Int = 0\n'
              'let demo () = choose(|s| match s { Choice { n } => n }, left.Choice { n: 1 })\n',
              choices, choices[:1]),
+            ('let choose (f: (Int) -> Int) (x: String): Int = 0\n'
+             'let demo () = |x| choose(|unused| match x { Choice { n } => n }, x)\n',
+             choices, []),
+            ('let choose (f: (Int) -> Int) (x: left.Choice): Int = 0\n'
+             'let demo () = |x| choose(|unused| match x { Choice { n } => n }, x)\n',
+             choices, choices[:1]),
             ('let demo () = |s| match s { Some(Choice { n }) => n }\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
             ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),
