@@ -1824,6 +1824,44 @@ def check_ambiguous_type_names(compiler):
                                    variants, "AMBIGUOUS_VARIANT")
 
 
+def check_ambiguous_name_controls(code, check_disk, change, clean):
+    if code == "AMBIGUOUS_TYPE_NAME":
+        for source in (
+            'let demo (s: left.Pair): Int = match s { Pair { n } => n }\n',
+            'let demo (s: right.Pair): Int = { let Pair { n } = s; n }\n',
+            'let demo (): (right.Pair) -> Int = |s| match s { Pair { n } => n }\n',
+            'let demo (): (left.Pair) -> Int = |s| { let Pair { n } = s; n }\n',
+            'let use_pair (f: (left.Pair) -> Int): Unit = ()\n'
+            'let demo () = use_pair(|s| match s { Pair { n } => n })\n',
+            'let demo (s: left.View[Int]): Int = match s { View { item: Cell { y } } => y }\n',
+        ):
+            assert check_disk(source, 0) == []
+        [wrong] = check_disk('let demo (s: left.Pair): Int = match s { right.Pair { n } => n }\n', 1)
+        assert 'left.Pair != right.Pair' in wrong['message'], wrong
+        [handle] = check_disk("let demo () = third.Shade {}\n", 1)
+        assert "handle Shade cannot be built" in handle["message"], handle
+    else:
+        for source in (
+            'let demo (s: right.Alpha): Int = match s { Ready => 1, _ => 0 }\n',
+            'let demo (s: left.Zulu): Int = match s { Mark(n) => n, _ => 0 }\n',
+            'enum Local { Ready, Mark(Int) }\nlet demo (): Local = Ready\nlet make (): Local = Mark(1)\n',
+            'let demo () = left.Zulu.Mark(1)\n',
+        ):
+            assert check_disk(source, 0) == []
+            assert change(source) == []
+        source = 'enum Repeat { On }\nenum Repeat { On }\nlet demo () = On\n'
+        [report] = check_disk(source, 1)
+        [editor] = change(source)
+        assert report["code"] == editor["code"] == "AMBIGUOUS_VARIANT"
+        assert report["data"] == editor["data"] == {"name": "On", "candidates": ["Repeat.On"]}
+        offsets = [m.start() for m in re.finditer(r"\bOn\b", source)]
+        assert [note["location"]["start"] for note in report["related"]] == offsets[:2]
+        assert [link["location"]["range"]["start"] for link in editor["relatedInformation"]] == [
+            diagnostic_position(source, offset) for offset in offsets[:2]
+        ]
+        assert change(clean) == []
+
+
 def check_ambiguous_name_batch(compiler, project, scratch, paths, definitions, cases, code):
     path = project / "main.plum"
     clean = "struct Shade {}\nlet demo (x: Shade): Shade = Shade {}\n"
@@ -1864,31 +1902,7 @@ def check_ambiguous_name_batch(compiler, project, scratch, paths, definitions, c
             "textDocument": {**document, "text": clean, "version": 0}
         })
         assert check_disk(clean, 0) == []
-        if code == "AMBIGUOUS_TYPE_NAME":
-            for source in (
-                'let demo (s: left.Pair): Int = match s { Pair { n } => n }\n',
-                'let demo (s: right.Pair): Int = { let Pair { n } = s; n }\n',
-                'let demo (): (right.Pair) -> Int = |s| match s { Pair { n } => n }\n',
-                'let demo (): (left.Pair) -> Int = |s| { let Pair { n } = s; n }\n',
-                'let use_pair (f: (left.Pair) -> Int): Unit = ()\n'
-                'let demo () = use_pair(|s| match s { Pair { n } => n })\n',
-                'let demo (s: left.View[Int]): Int = match s { View { item: Cell { y } } => y }\n',
-            ):
-                assert check_disk(source, 0) == []
-            [wrong] = check_disk('let demo (s: left.Pair): Int = match s { right.Pair { n } => n }\n', 1)
-            assert 'left.Pair != right.Pair' in wrong['message'], wrong
-            [handle] = check_disk("let demo () = third.Shade {}\n", 1)
-            assert "handle Shade cannot be built" in handle["message"], handle
-        else:
-            for source in (
-                'let demo (s: right.Alpha): Int = match s { Ready => 1, _ => 0 }\n',
-                'let demo (s: left.Zulu): Int = match s { Mark(n) => n, _ => 0 }\n',
-                'enum Local { Ready, Mark(Int) }\nlet demo (): Local = Ready\nlet make (): Local = Mark(1)\n',
-                'let demo () = left.Zulu.Mark(1)\n',
-            ):
-                assert check_disk(source, 0) == []
-                assert change(source) == []
-            assert change(clean) == []
+        check_ambiguous_name_controls(code, check_disk, change, clean)
         path.write_bytes(clean.encode())
         for source, candidates, choices in cases:
             name = candidates[0].rsplit(".", 1)[1]
