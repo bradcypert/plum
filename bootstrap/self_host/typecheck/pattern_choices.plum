@@ -14,7 +14,7 @@ enum MatchResultUse {
 
 enum PatternSite {
     SinglePattern(ITy, parser.PPattern, Option[parser.PExpr], MatchResultUse),
-    MatchPatterns(ITy, Array[parser.MatchArmNode], Int, Option[ITy], MatchResultUse),
+    MatchPatterns(ITy, Array[parser.MatchArmNode], Option[ITy], MatchResultUse),
     NoPatternEdits
 }
 
@@ -105,7 +105,7 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): O
             },
             None => None,
         },
-        MatchPatterns(ty, arms, start, expected, consumer) => {
+        MatchPatterns(ty, arms, expected, consumer) => {
             // A candidate can bind a fresh variable during arm checking. Only
             // trust a result constraint that was known before probing the arms.
             let mut valid = match expected {
@@ -113,8 +113,9 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): O
                 _ => Some(acc),
             };
             let mut result = expected;
-            for i in start..arms.len() {
-                let arm = arms[i];
+            // Specializing the scrutinee can invalidate a deferred constraint
+            // in an earlier arm. Require evidence for the whole match.
+            for arm in arms {
                 probe.bindings.set([]);
                 valid = Option.and_then(valid, |s| check_pattern_choice(probe, s, arm.pattern, ty));
                 match valid {
@@ -147,7 +148,6 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): O
     }
 }
 
-// Earlier arms have already been type checked, but their tags still count.
 let pattern_coverage_fits
     (ctx: TyContext)
     (ty: ITy)

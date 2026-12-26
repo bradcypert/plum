@@ -5178,7 +5178,7 @@ let infer_call_args
                 ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
                     || parser.has_contextual_literal(arg) {
                         infer_expected(scoped, state, env, acc, arg, ITFunction(ptys, ret))
-                    } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
+                    } else { infer_closure_seeded(scoped, state, env, acc, arg, ptys) },
                 want => infer_expected_value(scoped, state, env, acc, arg, want, defer_mismatch),
             },
         };
@@ -7366,7 +7366,7 @@ let infer_match_arms
         let scope = PatternScope {
             program: p2,
             env: env,
-            site: MatchPatterns(scrutinee_ty, arms, i, result_ty, consumer)
+            site: MatchPatterns(scrutinee_ty, arms, result_ty, consumer)
         };
         let br = bind_pattern_ty(scope, state, acc, env, arms[i].pattern, scrutinee_ty);
         if REFERENCES_ON.get() {
