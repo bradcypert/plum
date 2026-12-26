@@ -29,7 +29,9 @@ struct PatternScope {
 struct PatternCall {
     env: TyEnv,
     params: Array[ITy],
-    arguments: Array[parser.CallArgument]
+    arguments: Array[parser.CallArgument],
+    // Keep an index so ordinary inference never copies the remaining arguments.
+    first: Int
 }
 
 let pattern_call_fits
@@ -47,7 +49,11 @@ let pattern_call_fits
     };
     // A partial call leaves parameters for a later application to constrain.
     if count != call.params.len() { None }
-    else { check_literal_values(check, Array.map(call.arguments, |arg| arg.value), call.params) }
+    else {
+        let arguments = Array.slice(call.arguments, call.first, count);
+        let params = Array.slice(call.params, call.first, count);
+        check_literal_values(check, Array.map(arguments, |arg| arg.value), params)
+    }
 }
 
 let pattern_choice

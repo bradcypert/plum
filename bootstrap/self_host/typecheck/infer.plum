@@ -5152,15 +5152,15 @@ let infer_call_args
         // Even a concrete callback can constrain a captured variable used
         // by later arguments. Check those arguments only in the candidate probe.
         let scoped = match args {
-            CallArguments(items, _, _) | MethodArguments(items, _, _) if i + 1 < param_tys.len()
-                && parser.has_contextual_literal(arg) => {
-                    let call = PatternCall {
-                        env: env,
-                        params: Array.slice(param_tys, i + 1, param_tys.len()),
-                        arguments: Array.slice(items, i + 1, items.len())
-                    };
-                    Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
-                },
+            CallArguments(items, _, _) | MethodArguments(items, _, _) if i + 1 < param_tys.len() => {
+                let call = PatternCall {
+                    env: env,
+                    params: param_tys,
+                    arguments: items,
+                    first: i + 1
+                };
+                Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
+            },
             _ => p2,
         };
         let r = match args {

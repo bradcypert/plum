@@ -729,7 +729,8 @@ let infer_inline_callee
     let call = PatternCall {
         env: env,
         params: params.tys,
-        arguments: arguments
+        arguments: arguments,
+        first: 0
     };
     let scoped = Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 };
     match expected {
