@@ -2062,7 +2062,17 @@ let infer_closure
     let inner = bind_params(env, params, tys, 0);
     note_scope(inner, scope.start, scope.end);
     let r = match expected {
-        Some(ret) => infer_expected_value(p2, state, inner, acc, body, ret, defer_mismatch),
+        Some(ret) => infer_expected_with_context(
+            p2,
+            state,
+            inner,
+            acc,
+            body,
+            ret,
+            defer_mismatch,
+            false,
+            consumer
+        ),
         None => infer_expr_with_use(p2, state, inner, acc, body, consumer),
     };
     let s = match expected {
@@ -6894,7 +6904,8 @@ let infer_deferred_value
             value,
             ptys,
             ret,
-            true
+            true,
+            ExpectedResult(ret)
         ),
         want => infer_expected_value(p2, state, env, acc, value, want, true),
     }

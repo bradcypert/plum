@@ -32,7 +32,17 @@ let infer_expected_value
     (expected0: ITy)
     (defer_mismatch: Bool): InferResult
 = {
-    infer_expected_with_context(p2, state, env, acc, e, expected0, defer_mismatch, false)
+    infer_expected_with_context(
+        p2,
+        state,
+        env,
+        acc,
+        e,
+        expected0,
+        defer_mismatch,
+        false,
+        ExpectedResult(expected0)
+    )
 }
 
 // A block tail reached through the guard below already has context. Reuse
@@ -45,11 +55,12 @@ let infer_expected_with_context
     (e: parser.PExpr)
     (expected0: ITy)
     (defer_mismatch: Bool)
-    (contextual: Bool): InferResult
+    (contextual: Bool)
+    (consumer: MatchResultUse): InferResult
 = {
     let expected = subst_apply(acc, expected0);
     if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
-        infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected))
+        infer_expr_with_use(p2, state, env, acc, e, consumer)
     } else {
         match e {
             EInt(text, offset) => match expected {
@@ -66,7 +77,7 @@ let infer_expected_with_context
                 let r = infer_expected_value(p2, state, env, acc, inner, expected, defer_mismatch);
                 let s = seed_expected_result(r.subst, r.ty, Some(expected));
                 infer_typed_unary(op, InferResult { subst: s, ..r })
-            } else { infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected)) },
+            } else { infer_expr_with_use(p2, state, env, acc, e, consumer) },
             EUnsafe(block) => {
                 let was = UNSAFE.get();
                 UNSAFE.set(true);
@@ -83,14 +94,16 @@ let infer_expected_with_context
                 UNSAFE.set(was);
                 r
             },
-            EPipe(lhs, rhs, receiver) => infer_expected_value(
+            EPipe(lhs, rhs, receiver) => infer_expected_with_context(
                 p2,
                 state,
                 env,
                 acc,
                 parser.desugar_pipe(lhs, rhs, receiver),
                 expected,
-                defer_mismatch
+                defer_mismatch,
+                false,
+                consumer
             ),
             EBinary(op, lhs, rhs) => if integer_value_operator(op)
                 && Option.is_some(integer_kind(expected)) {
@@ -104,9 +117,9 @@ let infer_expected_with_context
                         rhs,
                         Some(expected),
                         defer_mismatch,
-                        ExpectedResult(expected)
+                        consumer
                     )
-                } else { infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected)) },
+                } else { infer_expr_with_use(p2, state, env, acc, e, consumer) },
             EBlock(block) => infer_expected_block(
                 p2,
                 state,
@@ -139,7 +152,7 @@ let infer_expected_with_context
                 close,
                 Some(expected),
                 defer_mismatch,
-                DirectResult
+                consumer
             ),
             EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, Some(expected)),
             ESelect(arms, _) => infer_select(
@@ -197,7 +210,20 @@ let infer_expected_with_context
             },
             EClosure(_, _, _) => match expected {
                 ITFunction(ptys, ret) =>
-                    infer_expected_closure(p2, state, env, acc, e, ptys, ret, defer_mismatch),
+                    infer_expected_closure(
+                        p2,
+                        state,
+                        env,
+                        acc,
+                        e,
+                        ptys,
+                        ret,
+                        defer_mismatch,
+                        match consumer {
+                            InlineResult(result) => result,
+                            _ => ExpectedResult(ret),
+                        }
+                    ),
                 _ => infer_expr(p2, state, env, acc, e),
             },
             ECall(callee, args, receiver, close, _) => {
@@ -214,7 +240,7 @@ let infer_expected_with_context
                         receiver: receiver
                     },
                     Some(expected),
-                    ExpectedResult(expected)
+                    consumer
                 );
                 if REFERENCES_ON.get() {
                     note_expression_reference(p2, path, env, e, r.texpr);
@@ -232,7 +258,7 @@ let infer_expected_with_context
                 close,
                 Some(expected)
             ),
-            _ => infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected)),
+            _ => infer_expr_with_use(p2, state, env, acc, e, consumer),
         }
     }
 }
@@ -245,7 +271,8 @@ let infer_expected_closure
     (value: parser.PExpr)
     (ptys: Array[ITy])
     (ret: ITy)
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 =
     match value {
         EClosure(params, _, _) if defer_mismatch && params.len() != ptys.len() =>
@@ -266,7 +293,7 @@ let infer_expected_closure
                 ptys,
                 expected_ret,
                 defer_mismatch || !fixed,
-                UnverifiedResult
+                consumer
             )
         },
         _ => infer_expected_value(
@@ -302,7 +329,8 @@ let infer_expected_block
                 t,
                 expected,
                 defer_mismatch,
-                contextual_tail
+                contextual_tail,
+                ExpectedResult(expected)
             );
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
@@ -409,7 +437,14 @@ let infer_integer_operands
             // Only inference order changes; TBinary retains source evaluation
             // order. Never re-infer either operand or duplicate its references.
             let right = if Option.is_none(expected) {
-                infer_expr_with_use(p2, state, env, acc, rhs, OperandResult(op, lhs, env, consumer))
+                infer_expr_with_use(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    rhs,
+                    OperandResult(op, Some(lhs), env, consumer)
+                )
             } else {
                 infer_optional_expected_value(p2, state, env, acc, rhs, expected, defer_mismatch)
             };
@@ -424,18 +459,28 @@ let infer_integer_operands
             }
         } else {
             let left = if Option.is_none(expected) {
-                infer_expr_with_use(p2, state, env, acc, lhs, OperandResult(op, rhs, env, consumer))
+                infer_expr_with_use(
+                    p2,
+                    state,
+                    env,
+                    acc,
+                    lhs,
+                    OperandResult(op, Some(rhs), env, consumer)
+                )
             } else {
                 infer_optional_expected_value(p2, state, env, acc, lhs, expected, defer_mismatch)
             };
             let seeded = seed_expected_result(left.subst, left.ty, expected);
-            let right = infer_expected(
+            let right = infer_expected_with_context(
                 p2,
                 left.state,
                 env,
                 seeded,
                 rhs,
-                subst_apply(seeded, left.ty)
+                subst_apply(seeded, left.ty),
+                false,
+                false,
+                OperandResult(op, Some(lhs), env, consumer)
             );
             IntegerOperands { left: left, right: right }
         }
@@ -692,14 +737,16 @@ let infer_inline_callee
                 ITFunction(Array.slice(params.tys, supplied, arity), result.ty)
             } else { result.ty };
             let seeded = seed_expected_result(acc, call_result, Some(want));
-            infer_expected_value(
+            infer_expected_with_context(
                 scoped,
                 result.state,
                 env,
                 seeded,
                 callee,
                 ITFunction(params.tys, result.ty),
-                true
+                true,
+                false,
+                InlineResult(consumer)
             )
         },
     }

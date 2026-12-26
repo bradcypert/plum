@@ -6,7 +6,7 @@ enum MatchResultUse {
     DirectResult,
     ExpectedResult(ITy),
     UnaryResult(parser.UOp, MatchResultUse),
-    OperandResult(parser.BOp, parser.PExpr, TyEnv, MatchResultUse),
+    OperandResult(parser.BOp, Option[parser.PExpr], TyEnv, MatchResultUse),
     ClosureResult(Array[ITy], MatchResultUse),
     InlineResult(MatchResultUse),
     UnverifiedResult
@@ -100,7 +100,12 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): O
             None => None,
         },
         MatchPatterns(ty, arms, start, expected, consumer) => {
-            let mut valid = Some(acc);
+            // A candidate can bind a fresh variable during arm checking. Only
+            // trust a result constraint that was known before probing the arms.
+            let mut valid = match expected {
+                Some(want) if has_unresolved_type(subst_apply(acc, want)) => None,
+                _ => Some(acc),
+            };
             let mut result = expected;
             for i in start..arms.len() {
                 let arm = arms[i];
@@ -128,12 +133,49 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): O
             };
             match (valid, result) {
                 (Some(s), Some(actual)) if !has_unresolved_type(subst_apply(s, ty))
+                    && pattern_coverage_fits(scope.program.ctx, subst_apply(s, ty), arms)
                     && match_result_fits(scope, state, s, actual, consumer) => Some(s),
                 _ => None,
             }
         },
     }
 }
+
+// Earlier arms have already been type checked, but their tags still count.
+let pattern_coverage_fits
+    (ctx: TyContext)
+    (ty: ITy)
+    (arms: Array[parser.MatchArmNode]): Bool
+=
+    match ty {
+        ITEnum(owner, _) => match arms[arms.len() - 1].pattern {
+            PWildcard | PIdent(_, _) => true,
+            _ => match ctx_enum_tags(ctx, owner) {
+                None => true,
+                Some(tags) => {
+                    let mut covered = [];
+                    for arm in arms {
+                        covered = Array.concat(covered, source_pattern_tags(arm.pattern));
+                    };
+                    Array.is_empty(missing_tags(tags, covered, 0, []))
+                },
+            },
+        },
+        _ => true,
+    }
+
+let source_pattern_tags (pattern: parser.PPattern): Array[String] =
+    match pattern {
+        PVariant(parts, _, _) => [parts[parts.len() - 1]],
+        POr(items) => {
+            let mut tags = [];
+            for item in items {
+                tags = Array.concat(tags, source_pattern_tags(item));
+            };
+            tags
+        },
+        _ => [],
+    }
 
 // An operand can constrain an unannotated match after its arms are checked.
 // Use that constraint for the edit only, without changing inference order.
@@ -147,7 +189,8 @@ let match_result_fits
     match consumer {
         DirectResult => true,
         UnverifiedResult => false,
-        ExpectedResult(want) => Option.is_some(choice_unify(acc, actual, want)),
+        ExpectedResult(want) => !has_unresolved_type(subst_apply(acc, want))
+            && Option.is_some(choice_unify(acc, actual, want)),
         // A call unwraps one closure. A returned closure is itself a value.
         InlineResult(_) => false,
         ClosureResult(params, outer) => {
@@ -181,7 +224,11 @@ let match_result_fits
                 comparable_pattern_type(scope.program.ctx, op, ty)
             }
             else { false };
-            fits && Option.is_some(check_literal_value(check, other, ty))
+            let compatible = match other {
+                Some(value) => Option.is_some(check_literal_value(check, value, ty)),
+                None => true,
+            };
+            fits && compatible
                 && match_result_fits(scope, state, acc, binary_result_ty(op, ty), outer)
         },
     }
@@ -200,10 +247,12 @@ let match_initializer_use
     (consumer: MatchResultUse): MatchResultUse
 =
     match (pattern, tail) {
+        (PIdent(name, _), Some(EBinary(op, EIdent(left, _), EIdent(right, _))))
+            if left == name && right == name => OperandResult(op, None, env, consumer),
         (PIdent(name, _), Some(EBinary(op, EIdent(left, _), rhs))) if left == name =>
-            OperandResult(op, rhs, env, consumer),
+            OperandResult(op, Some(rhs), env, consumer),
         (PIdent(name, _), Some(EBinary(op, lhs, EIdent(right, _)))) if right == name =>
-            OperandResult(op, lhs, env, consumer),
+            OperandResult(op, Some(lhs), env, consumer),
         (PIdent(name, _), Some(EIdent(result, _))) if result == name => consumer,
         _ => UnverifiedResult,
     }
