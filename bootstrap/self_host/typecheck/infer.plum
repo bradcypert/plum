@@ -1863,17 +1863,29 @@ let infer_expr_inner
         EBool(v) => ir_leaf(ITBool, acc, state, TBool(v)),
         EIdent(name, off) => infer_ident(p2, state, env, acc, name, off),
         ETuple(elems) => infer_tuple(p2, state, env, acc, elems),
-        EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner),
+        EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner, consumer),
         // Desugared, not inferred directly: `|>` has no type of its
         // own, it just rearranges a call (parser.plum::desugar_pipe).
-        EPipe(lhs, rhs, receiver) => infer_expr(
+        EPipe(lhs, rhs, receiver) => infer_expr_with_use(
             p2,
             state,
             env,
             acc,
-            parser.desugar_pipe(lhs, rhs, receiver)
+            parser.desugar_pipe(lhs, rhs, receiver),
+            consumer
         ),
-        EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
+        EBinary(op, lhs, rhs) => infer_binary_expected(
+            p2,
+            state,
+            env,
+            acc,
+            op,
+            lhs,
+            rhs,
+            None,
+            false,
+            consumer
+        ),
         EField(base, name, offset) => infer_field(p2, state, env, acc, base, name, offset),
         ECall(callee, args, receiver, close, _) => infer_call_expected(
             p2,
@@ -1956,7 +1968,10 @@ let infer_expr_inner
                 fr.tys,
                 None,
                 false,
-                consumer
+                match consumer {
+                    InlineResult(result) => result,
+                    _ => ClosureResult(fr.tys, consumer),
+                }
             )
         },
         // `unsafe { .. }` is an ordinary block that flips the gate while
@@ -2432,7 +2447,8 @@ let infer_unary
     (env: TyEnv)
     (acc: Subst)
     (op: parser.UOp)
-    (inner: parser.PExpr): InferResult
+    (inner: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
 =
     match op {
         UNeg => match inner {
@@ -2442,9 +2458,9 @@ let infer_unary
                 state,
                 TInt(integer_literal_value("-".concat(text), offset))
             ),
-            _ => infer_unary_value(p2, state, env, acc, op, inner),
+            _ => infer_unary_value(p2, state, env, acc, op, inner, consumer),
         },
-        _ => infer_unary_value(p2, state, env, acc, op, inner),
+        _ => infer_unary_value(p2, state, env, acc, op, inner, consumer),
     }
 
 let infer_unary_value
@@ -2453,9 +2469,13 @@ let infer_unary_value
     (env: TyEnv)
     (acc: Subst)
     (op: parser.UOp)
-    (inner: parser.PExpr): InferResult
+    (inner: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
 =
-    infer_typed_unary(op, infer_expr_with_use(p2, state, env, acc, inner, UnaryResult(op)))
+    infer_typed_unary(
+        op,
+        infer_expr_with_use(p2, state, env, acc, inner, UnaryResult(op, consumer))
+    )
 
 let infer_typed_unary (op: parser.UOp) (r: InferResult): InferResult =
     match op {
@@ -2492,17 +2512,6 @@ let infer_constrained_unary (op: parser.UOp) (r: InferResult) (required: ITy): I
     ir_leaf(required, s, r.state, TUnary(op, r.texpr))
 }
 
-let infer_binary
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (op: parser.BOp)
-    (lhs: parser.PExpr)
-    (rhs: parser.PExpr): InferResult
-=
-    infer_binary_expected(p2, state, env, acc, op, lhs, rhs, None, false)
-
 let infer_binary_expected
     (p2: Program2)
     (state: FreshState)
@@ -2512,7 +2521,8 @@ let infer_binary_expected
     (lhs: parser.PExpr)
     (rhs: parser.PExpr)
     (expected: Option[ITy])
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 = {
     if integer_shift(op) {
         infer_integer_shift(p2, state, env, acc, op, lhs, rhs, expected, defer_mismatch)
@@ -2527,7 +2537,8 @@ let infer_binary_expected
             lhs,
             rhs,
             expected,
-            defer_mismatch
+            defer_mismatch,
+            consumer
         );
         let lr = operands.left;
         let rr = operands.right;
@@ -6304,7 +6315,7 @@ let infer_stmts
                     None => match value {
                         EMatch(_, _, _, _) => {
                             let use_site = if i + 1 == block.stmts.len() {
-                                match_initializer_use(pattern, block.tail, consumer)
+                                match_initializer_use(pattern, block.tail, env, consumer)
                             } else { UnverifiedResult };
                             infer_expr_with_use(p2, state, env, acc, value, use_site)
                         },

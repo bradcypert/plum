@@ -5,8 +5,10 @@ use parser;
 enum MatchResultUse {
     DirectResult,
     ExpectedResult(ITy),
-    UnaryResult(parser.UOp),
-    OperandResult(parser.BOp, parser.PExpr),
+    UnaryResult(parser.UOp, MatchResultUse),
+    OperandResult(parser.BOp, parser.PExpr, TyEnv, MatchResultUse),
+    ClosureResult(Array[ITy], MatchResultUse),
+    InlineResult(MatchResultUse),
     UnverifiedResult
 }
 
@@ -146,21 +148,28 @@ let match_result_fits
         DirectResult => true,
         UnverifiedResult => false,
         ExpectedResult(want) => Option.is_some(choice_unify(acc, actual, want)),
-        UnaryResult(op) => {
+        // A call unwraps one closure. A returned closure is itself a value.
+        InlineResult(_) => false,
+        ClosureResult(params, outer) => {
+            let ty = subst_apply(acc, ITFunction(params, actual));
+            !has_unresolved_type(ty) && match_result_fits(scope, state, acc, ty, outer)
+        },
+        UnaryResult(op, outer) => {
             let ty = subst_apply(acc, actual);
-            match op {
+            let fits = match op {
                 UNot => ty == ITBool,
                 UBitNot => Option.is_some(integer_kind(ty)),
                 UNeg => ty == ITFloat || match integer_kind(ty) {
                     Some(kind) => integer_spec(kind).signed,
                     None => false,
                 },
-            }
+            };
+            fits && match_result_fits(scope, state, acc, ty, outer)
         },
-        OperandResult(op, other) => {
+        OperandResult(op, other, env, outer) => {
             let check = LiteralCheck {
                 program: scope.program,
-                env: scope.env,
+                env: env,
                 state: ref(state),
                 subst: acc
             };
@@ -173,6 +182,7 @@ let match_result_fits
             }
             else { false };
             fits && Option.is_some(check_literal_value(check, other, ty))
+                && match_result_fits(scope, state, acc, binary_result_ty(op, ty), outer)
         },
     }
 
@@ -186,13 +196,14 @@ let comparable_pattern_type (ctx: TyContext) (op: parser.BOp) (ty: ITy): Bool =
 let match_initializer_use
     (pattern: parser.PPattern)
     (tail: Option[parser.PExpr])
+    (env: TyEnv)
     (consumer: MatchResultUse): MatchResultUse
 =
     match (pattern, tail) {
         (PIdent(name, _), Some(EBinary(op, EIdent(left, _), rhs))) if left == name =>
-            OperandResult(op, rhs),
+            OperandResult(op, rhs, env, consumer),
         (PIdent(name, _), Some(EBinary(op, lhs, EIdent(right, _)))) if right == name =>
-            OperandResult(op, lhs),
+            OperandResult(op, lhs, env, consumer),
         (PIdent(name, _), Some(EIdent(result, _))) if result == name => consumer,
         _ => UnverifiedResult,
     }

@@ -49,7 +49,7 @@ let infer_expected_with_context
 = {
     let expected = subst_apply(acc, expected0);
     if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
-        infer_expr(p2, state, env, acc, e)
+        infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected))
     } else {
         match e {
             EInt(text, offset) => match expected {
@@ -66,7 +66,7 @@ let infer_expected_with_context
                 let r = infer_expected_value(p2, state, env, acc, inner, expected, defer_mismatch);
                 let s = seed_expected_result(r.subst, r.ty, Some(expected));
                 infer_typed_unary(op, InferResult { subst: s, ..r })
-            } else { infer_expr(p2, state, env, acc, e) },
+            } else { infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected)) },
             EUnsafe(block) => {
                 let was = UNSAFE.get();
                 UNSAFE.set(true);
@@ -103,9 +103,10 @@ let infer_expected_with_context
                         lhs,
                         rhs,
                         Some(expected),
-                        defer_mismatch
+                        defer_mismatch,
+                        ExpectedResult(expected)
                     )
-                } else { infer_expr(p2, state, env, acc, e) },
+                } else { infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected)) },
             EBlock(block) => infer_expected_block(
                 p2,
                 state,
@@ -231,7 +232,7 @@ let infer_expected_with_context
                 close,
                 Some(expected)
             ),
-            _ => infer_expr(p2, state, env, acc, e),
+            _ => infer_expr_with_use(p2, state, env, acc, e, ExpectedResult(expected)),
         }
     }
 }
@@ -400,14 +401,15 @@ let infer_integer_operands
     (lhs: parser.PExpr)
     (rhs: parser.PExpr)
     (expected: Option[ITy])
-    (defer_mismatch: Bool): IntegerOperands
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): IntegerOperands
 =
     if integer_literal_expression(lhs) && !integer_literal_expression(rhs)
         && (Option.is_none(expected) || defer_mismatch) {
             // Only inference order changes; TBinary retains source evaluation
             // order. Never re-infer either operand or duplicate its references.
             let right = if Option.is_none(expected) {
-                infer_expr_with_use(p2, state, env, acc, rhs, OperandResult(op, lhs))
+                infer_expr_with_use(p2, state, env, acc, rhs, OperandResult(op, lhs, env, consumer))
             } else {
                 infer_optional_expected_value(p2, state, env, acc, rhs, expected, defer_mismatch)
             };
@@ -422,7 +424,7 @@ let infer_integer_operands
             }
         } else {
             let left = if Option.is_none(expected) {
-                infer_expr_with_use(p2, state, env, acc, lhs, OperandResult(op, rhs))
+                infer_expr_with_use(p2, state, env, acc, lhs, OperandResult(op, rhs, env, consumer))
             } else {
                 infer_optional_expected_value(p2, state, env, acc, lhs, expected, defer_mismatch)
             };
@@ -683,7 +685,7 @@ let infer_inline_callee
     };
     let scoped = Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 };
     match expected {
-        None => infer_expr_with_use(scoped, state, env, acc, callee, consumer),
+        None => infer_expr_with_use(scoped, state, env, acc, callee, InlineResult(consumer)),
         Some(want) => {
             let result = fresh(params.state);
             let call_result = if supplied > 0 && supplied < arity {
