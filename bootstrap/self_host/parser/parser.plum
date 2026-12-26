@@ -826,7 +826,7 @@ pub let parse_source_at (path: String) (source: String): ProgramNode = {
 }
 
 pub let parse_program (tokens: Array[lexer.Token]): ProgramNode =
-    ProgramNode { items: parse_items_acc(tokens, 0, []) }
+    ProgramNode { items: parse_items_acc(tokens, 0, [], true) }
 
 let DEFINITION_POSITIONS_ON: Ref[Bool] = ref(false)
 
@@ -883,13 +883,18 @@ pub let test_record_definition_positions (): Unit = {
 
 let is_at_eof (tokens: Array[lexer.Token]) (pos: Int): Bool = check(tokens, pos, TokEof)
 
-let parse_items_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[ItemNode]): Array[ItemNode] =
+let parse_items_acc
+    (tokens: Array[lexer.Token])
+    (pos: Int)
+    (acc: Array[ItemNode])
+    (retain: Bool): Array[ItemNode]
+=
     if is_at_eof(tokens, pos) { acc }
     else {
         let r = parse_item(tokens, pos);
         note_offsets(r.value.start, r.value.end);
         if DEFINITION_POSITIONS_ON.get() { record_definition_position(tokens, pos, r.value) };
-        parse_items_acc(tokens, r.next_pos, acc.push(r.value))
+        parse_items_acc(tokens, r.next_pos, if retain { acc.push(r.value) } else { acc }, retain)
     }
 
 struct ItemResult { value: ItemNode, next_pos: Int }
@@ -2072,11 +2077,11 @@ pub struct ExprSpan { pub start: Int, pub end: Int }
 let span_at_tokens (first: Int) (next: Int): ExprSpan =
     ExprSpan { start: offset_at(first), end: end_offset_at(next - 1) }
 
-let has_source_span (span: ExprSpan): Bool = span.start >= 0 && span.end > span.start
+let valid_span (start: Int) (end: Int): Bool = start >= 0 && end > start
 
 let source_span (first: Int) (next: Int): Option[ExprSpan] = {
     let span = span_at_tokens(first, next);
-    if has_source_span(span) { Some(span) } else { None }
+    if valid_span(span.start, span.end) { Some(span) } else { None }
 }
 
 // Include whitespace after the binding delimiter so completion works
@@ -2099,6 +2104,26 @@ pub let record_spans (on: Bool): Unit = {
 
 pub let recorded_spans (): Array[ExprSpan] = SPANS.get()
 
+// A skip only needs the widest construct starting at each requested offset.
+// Items already pass through note_offsets, so this parse can discard them.
+let SPAN_ENDS: Ref[Option[Map[Int, Int]]] = ref(None)
+
+pub let parse_span_ends (tokens: Array[lexer.Token]) (starts: Array[Int]): Map[Int, Int] = {
+    let ends: Map[Int, Int] = Map.new(());
+    for start in starts {
+        ends = Map.insert(ends, start, -1);
+    };
+    let saved = SPANS_ON.get();
+    let previous = SPAN_ENDS.get();
+    SPANS_ON.set(true);
+    SPAN_ENDS.set(Some(ends));
+    let _ = parse_items_acc(tokens, 0, [], false);
+    let result = SPAN_ENDS.get().unwrap_or(ends);
+    SPAN_ENDS.set(previous);
+    SPANS_ON.set(saved);
+    result
+}
+
 // `pos` is the token the expression started at and `next_pos` is one
 // past the last token it consumed -- the half-open convention
 // `ItemNode` and `PBlock` already use, resolved to characters the same
@@ -2112,16 +2137,24 @@ pub let recorded_spans (): Array[ExprSpan] = SPANS.get()
 // construct is this line inside?" wants one table to ask, and the
 // alternative was a second traversal in `fmt` that mirrored the first
 // and would drift from it.
+let record_extent (start: Int) (end: Int): Unit =
+    if valid_span(start, end) {
+        match SPAN_ENDS.get() {
+            None => push_span(ExprSpan { start: start, end: end }),
+            Some(ends) => match Map.get(ends, start) {
+                None => (),
+                Some(previous) => if end > previous {
+                    SPAN_ENDS.set(Some(Map.insert(ends, start, end)))
+                },
+            },
+        }
+    }
+
 let note_offsets (s: Int) (e: Int): Unit =
-    if SPANS_ON.get() {
-        if s >= 0 && e > s { push_span(ExprSpan { start: s, end: e }) } else { () }
-    } else { () }
+    if SPANS_ON.get() { record_extent(s, e) }
 
 let note_span (pos: Int) (next_pos: Int): Unit =
-    if SPANS_ON.get() {
-        let span = span_at_tokens(pos, next_pos);
-        if has_source_span(span) { push_span(span) } else { () }
-    } else { () }
+    if SPANS_ON.get() { record_extent(offset_at(pos), end_offset_at(next_pos - 1)) }
 
 // A level of the chain that combined nothing returns its operand
 // untouched, and records the extent that operand already recorded --
@@ -2139,6 +2172,25 @@ let push_span (sp: ExprSpan): Unit = {
         SPANS.set(no_spans(()));
         SPANS.set(cur.push(sp))
     }
+}
+
+pub let test_targeted_span_ends_preserve_recording (): Unit = {
+    let saved = CTX.get();
+    let src = "pub let x = call(1, 2) + 3\nlet other = 4";
+    let lexed = lexer.tokenize_spanned(src);
+    set_source_context("<test>", src, lexed.starts, lexed.ends);
+    record_spans(true);
+    note_offsets(1, 2);
+    let ends = parse_span_ends(lexed.tokens, [0, 12, 12, 5]);
+    assert_eq(Map.get(ends, 0), Some(26));
+    assert_eq(Map.get(ends, 12), Some(26));
+    assert_eq(Map.get(ends, 5), Some(-1));
+    assert_eq(Map.get(ends, 27), None);
+    assert_eq(recorded_spans().len(), 1);
+    note_offsets(3, 4);
+    assert_eq(recorded_spans().len(), 2);
+    record_spans(false);
+    CTX.set(saved);
 }
 
 pub let test_recorded_span_snapshot_ownership (): Unit = {
