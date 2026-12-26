@@ -712,7 +712,7 @@ enum TypeLookup {
     Unpositioned,
     Speculative,
     AtType(TypeUseSite),
-    AtLiteral(parser.TypeName, (String) -> Bool)
+    WithChoices(parser.TypeName, (String) -> Bool)
 }
 
 // Speculative lookup skips ambiguous candidates and preserves the original error.
@@ -753,7 +753,7 @@ let select_type_name
                         message,
                         |identity| candidate_fits(ctx, viewer, identity, site.arity, site.usage)
                     ),
-                    AtLiteral(source, accepts) => fail_ambiguous_type(
+                    WithChoices(source, accepts) => fail_ambiguous_type(
                         source,
                         found.visible,
                         message,
