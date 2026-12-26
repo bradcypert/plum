@@ -47,12 +47,9 @@ let format_layout
 // Finish with the parser and its structural working set before indentation
 // or width layout starts allocating its own token stream.
 let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSource): String = {
-    let src = input.text;
-    let normalized = restore_kept(path, input, normalize_gaps(src, original));
-    // Restoring protected gaps can also recover the original byte positions.
-    let lexed = if normalized == src { original } else {
-        lexer.tokenize_spanned_at(normalized, path)
-    };
+    let spacing = normalize_gaps(path, input, original);
+    let normalized = spacing.text;
+    let lexed = spacing.lexed;
     parser.set_source_context(path, normalized, lexed.starts, lexed.ends);
     let items = parser.parse_program(lexed.tokens).items;
     let bytes = normalized.as_bytes();
