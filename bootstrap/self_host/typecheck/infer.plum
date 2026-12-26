@@ -6555,7 +6555,8 @@ let infer_struct_lit_expected
                 Some(ITStruct(_, _)) => seed_expected_result(acc, lit_ty, expected),
                 _ => acc,
             };
-            let seeded = seed_struct_spread(env, contextual, lit_ty, fr.tys, spread);
+            let base_ty = local_spread_type(env, contextual, fr.tys, spread);
+            let seeded = seed_expected_result(contextual, lit_ty, base_ty);
             match spread {
                 Some(base) if dotted =>
                     infer_dotted_struct_update(
@@ -6634,26 +6635,21 @@ let infer_flat_struct_lit
 
 // Use an already known local spread type as context for generic writes.
 // Initializers may constrain the spread, so leave its inference in source order.
-let seed_struct_spread
+let local_spread_type
     (env: TyEnv)
     (acc: Subst)
-    (lit_ty: ITy)
     (args: Array[ITy])
-    (spread: Option[parser.PExpr]): Subst
+    (spread: Option[parser.PExpr]): Option[ITy]
 =
     match spread {
         Some(EIdent(name, _)) if !Array.is_empty(args) => match tyenv_lookup(env, name) {
             Some(binding) => match subst_apply(acc, binding.ty) {
-                ITStruct(owner, types) => seed_expected_result(
-                    acc,
-                    lit_ty,
-                    Some(ITStruct(owner, types))
-                ),
-                _ => acc,
+                ITStruct(owner, types) => Some(ITStruct(owner, types)),
+                _ => None,
             },
-            None => acc,
+            None => None,
         },
-        _ => acc,
+        _ => None,
     }
 
 let unify_struct_spread

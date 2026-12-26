@@ -1475,6 +1475,15 @@ def check_ambiguous_type_names(compiler):
              'let demo () = Pair { n: println(1), label: "ok" }\n', pairs, []),
             ('let convert (x: Int): Int = x\n'
              'let demo () = |x| Pair { n: convert(x), label: x }\n', pairs, []),
+            ('let consume[T] (p: left.Pair) (a: T) (b: T): Unit = ()\n'
+             'let demo () = |x| consume(Pair { n: x, label: "ok" }, x, "text")\n', pairs, []),
+            ('let consume[T] (p: left.Pair) (a: T) (b: T): Unit = ()\n'
+             'let demo () = |x| consume(Pair { n: x, label: "ok" }, x, 1)\n', pairs, []),
+            ('let convert (x: Int): Int = x\n'
+             'let demo () = |x| Pair { n: convert(x), label: "ok" }\n', pairs, []),
+            ('let convert (x: Int): Int = x\n'
+             'let demo (x: Int) = Pair { n: convert(x), label: "ok" }\n', pairs, pairs),
+            ('let demo () = |n| Pair { n, label: "ok" }\n', pairs, []),
             ('let demo () = Pair { n: 1 }\n', pairs, []),
             ('let demo () = Pair { n: 1, label: "ok", other: 2 }\n', pairs, []),
             ('let demo (base: right.Pair) = Pair { n: 2, ..base }\n', pairs, pairs[1:]),
@@ -1498,6 +1507,11 @@ def check_ambiguous_type_names(compiler):
             ('let choose[T] (first: T) (second: left.Box[T]): Unit = ()\n'
              'let demo () = choose(1, Box { value: 2 })\n', boxes, boxes[:1]),
             ('let demo (): left.Box[Int] = Box { value: 1 }\n', boxes, boxes[:1]),
+            ('let consume[T] (p: left.Box[Int]) (a: T) (b: T): Unit = ()\n'
+             'let demo () = |x| { let base = left.Box { value: x }; '
+             'consume(Box { value: 1, ..base }, x, "text") }\n', boxes, []),
+            ('let demo () = |x| { let base = left.Box { value: x }; '
+             'Pair { n: base.value, label: "ok" } }\n', pairs, []),
             ('let demo () = Box { value: 1 }\n', boxes, boxes[:1]),
             ('let demo (base: left.Box[U8]) = Box { value: 2, ..base }\n', boxes, boxes[:1]),
             ('let make (): left.Box[U8] = left.Box { value: 1 }\n'

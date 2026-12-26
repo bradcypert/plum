@@ -61,7 +61,12 @@ let check_literal_choice
                 if !complete { None }
                 else {
                     Option.and_then(initial, |s| {
-                        let seeded = seed_struct_spread(check.env, s, ty, fresh.tys, spread);
+                        let base_ty = local_spread_type(check.env, s, fresh.tys, spread);
+                        let seeded = seed_expected_result(
+                            s,
+                            ty,
+                            Option.and_then(base_ty, known_literal_type)
+                        );
                         let writes = check_literal_writes(
                             LiteralCheck { subst: seeded, ..check },
                             info,
@@ -261,6 +266,11 @@ let check_literal_values
     result
 }
 
+// A candidate must not determine a local's type in its private substitution.
+// Check the binding before using it for a field, call argument or spread.
+let known_literal_type (ty: ITy): Option[ITy] =
+    if has_unresolved_type(ty) { None } else { Some(ty) }
+
 let literal_value_type (check: LiteralCheck) (value: parser.PExpr): Option[ITy] =
     match value {
         EInt(text, _) if Option.is_some(integer_literal_bits(IntegerI64, text)) => Some(ITInt),
@@ -268,7 +278,7 @@ let literal_value_type (check: LiteralCheck) (value: parser.PExpr): Option[ITy] 
         EStr(_) => Some(ITStr),
         EFloat(_) => Some(ITFloat),
         EIdent(name, _) => match tyenv_lookup(check.env, name) {
-            Some(binding) => Some(subst_apply(check.subst, binding.ty)),
+            Some(binding) => known_literal_type(subst_apply(check.subst, binding.ty)),
             None => match find_global_def(check.program, name) {
                 Some(global) => literal_global_type(check, global),
                 None => None,
