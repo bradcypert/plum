@@ -1875,7 +1875,7 @@ let infer_expr_inner
         ),
         EBinary(op, lhs, rhs) => infer_binary(p2, state, env, acc, op, lhs, rhs),
         EField(base, name, offset) => infer_field(p2, state, env, acc, base, name, offset),
-        ECall(callee, args, receiver, close, _) => infer_call(
+        ECall(callee, args, receiver, close, _) => infer_call_expected(
             p2,
             state,
             env,
@@ -1885,7 +1885,9 @@ let infer_expr_inner
                 values: args,
                 close: close,
                 receiver: receiver
-            }
+            },
+            None,
+            consumer
         ),
         EBlock(block) => infer_block(p2, state, env, acc, block, consumer),
         EIf(cond, then_branch, else_branch) => infer_if(
@@ -3685,16 +3687,6 @@ let channel_elem_ty
         _ => None,
     }
 
-let infer_call
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (callee: parser.PExpr)
-    (args: parser.Arguments): InferResult
-=
-    infer_call_expected(p2, state, env, acc, callee, args, None)
-
 let infer_call_expected
     (p2: Program2)
     (state: FreshState)
@@ -3702,7 +3694,8 @@ let infer_call_expected
     (acc: Subst)
     (callee: parser.PExpr)
     (args: parser.Arguments)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (consumer: MatchResultUse): InferResult
 =
     match raw_pointer_constructor(callee) {
         Some(targs) => infer_raw_pointer_constructor(p2, state, env, acc, targs, args),
@@ -3715,7 +3708,7 @@ let infer_call_expected
                     state,
                     TChannelNew
                 ),
-                None => infer_call_shapes(p2, state, env, acc, callee, args, expected),
+                None => infer_call_shapes(p2, state, env, acc, callee, args, expected, consumer),
             },
         }
     }
@@ -3727,7 +3720,8 @@ let infer_call_shapes
     (acc: Subst)
     (callee: parser.PExpr)
     (args: parser.Arguments)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (consumer: MatchResultUse): InferResult
 =
     match callee {
         EIdent(name, offset) => match tyenv_lookup(env, name) {
@@ -4018,7 +4012,8 @@ let infer_call_shapes
                 callee,
                 params.len(),
                 args.values,
-                expected
+                expected,
+                consumer
             );
             infer_closure_call(
                 p2,

@@ -32,7 +32,7 @@ struct PatternCall {
 
 let pattern_call_fits
     (program: Program2)
-    (state: FreshState)
+    (state: Ref[FreshState])
     (acc: Subst)
     (call: PatternCall): Option[Subst]
 = {
@@ -40,7 +40,7 @@ let pattern_call_fits
     let check = LiteralCheck {
         program: program,
         env: call.env,
-        state: ref(state),
+        state: state,
         subst: acc
     };
     // A partial call leaves parameters for a later application to constrain.
@@ -61,11 +61,11 @@ let pattern_choice
             // Unification rejects a rigid parameter and isolates candidate bindings.
             let initial = choice_unify(acc, ITStruct(identity, fresh.tys), scrutinee);
             let mut valid = Option.and_then(initial, |s| check_pattern_site(scope, s, fresh.state));
+            // Substitutions survive each check, so their fresh IDs must also
+            // advance across independent generic arguments in nested calls.
+            let next = ref(fresh.state);
             for call in scope.program.pattern_calls {
-                valid = Option.and_then(
-                    valid,
-                    |s| pattern_call_fits(scope.program, fresh.state, s, call)
-                );
+                valid = Option.and_then(valid, |s| pattern_call_fits(scope.program, next, s, call));
             };
             Option.is_some(valid)
         },
