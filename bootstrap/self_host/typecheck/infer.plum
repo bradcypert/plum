@@ -5149,6 +5149,21 @@ let infer_call_args
         // ANY function taking a callback hit this, stdlib or
         // user-defined, and patching the three builtins individually
         // just hid it (see `plum_types::Infer::infer_call_with_callee`).
+        // A callback can specialize a shared type before later arguments
+        // are inferred. Check those arguments only in the candidate probe.
+        let scoped = match args {
+            CallArguments(items, _, _) | MethodArguments(items, _, _) if i + 1 < param_tys.len()
+                && has_unresolved_type(subst_apply(acc, param_tys[i]))
+                && parser.has_contextual_literal(arg) => {
+                    let call = PatternCall {
+                        env: env,
+                        params: Array.slice(param_tys, i + 1, param_tys.len()),
+                        arguments: Array.slice(items, i + 1, items.len())
+                    };
+                    Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
+                },
+            _ => p2,
+        };
         let r = match args {
             // Keep the receiver's expression and type, with the fresh
             // variables and constraints added for the resolved signature.
@@ -5163,9 +5178,9 @@ let infer_call_args
             _ => match subst_apply(acc, param_tys[i]) {
                 ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
                     || parser.has_contextual_literal(arg) {
-                        infer_expected(p2, state, env, acc, arg, ITFunction(ptys, ret))
+                        infer_expected(scoped, state, env, acc, arg, ITFunction(ptys, ret))
                     } else { infer_closure_seeded(p2, state, env, acc, arg, ptys) },
-                want => infer_expected_value(p2, state, env, acc, arg, want, defer_mismatch),
+                want => infer_expected_value(scoped, state, env, acc, arg, want, defer_mismatch),
             },
         };
         let s2 = match args {
@@ -6511,7 +6526,8 @@ let infer_if_expected
             then_branch,
             t,
             defer_mismatch,
-            false
+            false,
+            ExpectedResult(t)
         ),
         None => infer_block(p2, cr.state, env, s1, then_branch, UnverifiedResult)
     };

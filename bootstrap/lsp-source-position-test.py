@@ -1455,6 +1455,11 @@ def check_ambiguous_type_names(compiler):
             ('let choose[T] (a: T) (b: T): T = a\n'
              'let demo (arg: left.Choice) = choose(1, (|s| match s { Choice { n } => n })(arg))\n',
              choices, choices[:1]),
+            ('let choose[T] (f: (T) -> Int) (x: T): Int = 0\n'
+             'let demo () = choose(|s| match s { Choice { n } => n }, "bad")\n', choices, []),
+            ('let choose[T] (f: (T) -> Int) (x: T): Int = 0\n'
+             'let demo () = choose(|s| match s { Choice { n } => n }, left.Choice { n: 1 })\n',
+             choices, choices[:1]),
             ('let demo () = |s| match s { Some(Choice { n }) => n }\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
             ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),
@@ -1469,6 +1474,12 @@ def check_ambiguous_type_names(compiler):
              choices, []),
             ('let demo (arg: left.Choice) (x: Int): Int = x + ((|s| match s { Choice { n } => n })(arg))\n',
              choices, choices[:1]),
+            ('let demo (arg: left.Choice) (x: Int): String = '
+             'x + ((|s| { match s { Choice { n } => n } })(arg))\n', choices, []),
+            ('let demo (arg: left.Choice) (x: Int): Int = '
+             'x + ((|s| { match s { Choice { n } => n } })(arg))\n', choices, choices[:1]),
+            ('let demo (arg: left.Choice) (x: Int): String = '
+             'x + ((|s| { let Choice { n } = s; n })(arg))\n', choices, []),
             ('let demo (arg: left.Choice) (x: Int): Bool = x == ((|s| match s { Choice { n } => n })(arg))\n',
              choices, choices[:1]),
             ('let demo (arg: left.Choice) (x: Int): Int = x == ((|s| match s { Choice { n } => n })(arg))\n',

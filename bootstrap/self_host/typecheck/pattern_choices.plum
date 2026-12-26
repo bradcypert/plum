@@ -24,7 +24,7 @@ struct PatternScope {
     site: PatternSite
 }
 
-// An inline closure is checked before its arguments. Retain their caller
+// Closures can be checked before other arguments. Retain their caller
 // scope for candidate checks without inferring arguments a second time.
 struct PatternCall {
     env: TyEnv,

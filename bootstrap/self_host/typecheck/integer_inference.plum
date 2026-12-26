@@ -89,7 +89,8 @@ let infer_expected_with_context
                     block,
                     expected,
                     defer_mismatch,
-                    true
+                    true,
+                    consumer
                 );
                 UNSAFE.set(was);
                 r
@@ -128,7 +129,8 @@ let infer_expected_with_context
                 block,
                 expected,
                 defer_mismatch,
-                true
+                true,
+                consumer
             ),
             EIf(cond, yes, no) => infer_if_expected(
                 p2,
@@ -315,9 +317,10 @@ let infer_expected_block
     (block: parser.PBlock)
     (expected: ITy)
     (defer_mismatch: Bool)
-    (contextual_tail: Bool): InferResult
+    (contextual_tail: Bool)
+    (consumer: MatchResultUse): InferResult
 = {
-    let r = infer_stmts(p2, state, env, acc, block, ExpectedResult(expected), 0, []);
+    let r = infer_stmts(p2, state, env, acc, block, consumer, 0, []);
     match block.tail {
         Some(t) => {
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
@@ -330,7 +333,7 @@ let infer_expected_block
                 expected,
                 defer_mismatch,
                 contextual_tail,
-                ExpectedResult(expected)
+                consumer
             );
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
