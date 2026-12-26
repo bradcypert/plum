@@ -1383,7 +1383,8 @@ def check_ambiguous_type_names(compiler):
                     'pub struct View[T] { pub item: Cell, pub value: T }\r\n'
                     'pub extern "C" struct Header { pub id: U32 }\r\n'
                     'let label (): String = "é😀" pub enum Zulu { Ready, Mark(Int), Reset() }\r\n'
-                    'pub enum Amber { Ready }\r\n',
+                    'pub enum Amber { Ready }\r\n'
+                    'pub enum Store[T] { Put(T, T) }\r\n',
             "right": 'pub enum Shade { Dark }\n'
                      'pub enum Box { Empty }\n'
                      'pub struct Pair { pub n: Int, pub label: String }\n'
@@ -1392,12 +1393,14 @@ def check_ambiguous_type_names(compiler):
                      'pub struct Cell { pub x: Int, y: Int }\n'
                      'pub struct View[T] { pub item: Cell, pub value: T }\n'
                      'pub extern "C" struct Header { other: U32 }\n'
-                     'pub enum Alpha { Ready, Mark(String), Reset() }\n',
+                     'pub enum Alpha { Ready, Mark(String), Reset() }\n'
+                     'pub enum Bag[T] { Put(T, String) }\n',
             "third": 'pub handle Shade { on_drop: release }\n'
                      'extern "C" { fn release(raw: Int); }\n'
                      'pub struct Header { value: Int }\n',
             "hidden": 'struct Shade { value: Int }\nstruct Box { value: Int }\n'
-                      'extern "C" struct Header { value: U8 }\n',
+                      'extern "C" struct Header { value: U8 }\n'
+                      'enum Secret { Reset() }\n',
         }
         paths = {}
         for module, text in definitions.items():
@@ -1808,20 +1811,49 @@ def check_ambiguous_type_names(compiler):
 
         ready = ["left.Amber.Ready", "left.Zulu.Ready", "right.Alpha.Ready"]
         marks = ["left.Zulu.Mark", "right.Alpha.Mark"]
-        resets = ["left.Zulu.Reset", "right.Alpha.Reset"]
+        resets = ["hidden.Secret.Reset", "left.Zulu.Reset", "right.Alpha.Reset"]
+        puts = ["left.Store.Put", "right.Bag.Put"]
         variants = (
-            ('let label (): String = "é😀" let demo () = Ready\r\n', ready, []),
-            ('let demo () = Mark\n', marks, []),
-            ('let demo () = Mark(1)\n', marks, []),
-            ('let demo () = Reset()\n', resets, []),
-            ('let demo () = Ready.to_string()\n', ready, []),
-            ('let demo () = |s| match s { Ready => 1, _ => 0 }\n', ready, []),
-            ('let demo () = |s| match s { Mark(n) => n, _ => 0 }\n', marks, []),
-            ('let demo () = |s| match s { Some(Mark(n)) => n, _ => 0 }\n', marks, []),
-            ('let demo () = |s| match s { Reset() => 1, _ => 0 }\n', resets, []),
+            ('let label (): String = "é😀" let demo () = Ready\r\n', ready, ready),
+            ('let demo () = Mark\n', marks, marks),
+            ('let demo (): right.Alpha = Ready\n', ready, ready[2:]),
+            ('let demo (): Int = Ready\n', ready, []),
+            ('let demo (): (Int) -> left.Zulu = Mark\n', marks, marks[:1]),
+            ('let demo (): (Int) -> right.Alpha = Mark\n', marks, []),
+            ('let demo () = [Ready, left.Zulu.Ready]\n', ready, ready[1:2]),
+            ('let demo () = Ready.to_string()\n', ready, ready),
+            ('let demo (left: Int) = Ready\n', ready, ready[2:]),
+            # left.Zulu.Ready would typecheck as a field read, not the variant.
+            ('let demo (left: Shadow) = Ready\n'
+             'struct Fake { pub Ready: Int } struct Shadow { pub Zulu: Fake }\n', ready, ready[2:]),
+            ('use right as left;\nuse left as l;\nlet demo () = Mark(1)\n', marks, ["l.Zulu.Mark"]),
+            ('let demo () = Mark(1)\n', marks, marks[:1]),
+            ('let demo () = Mark(1) let bad (): Int = "oops"\n', marks, []),
+            ('let demo () = Mark("text")\n', marks, marks[1:]),
+            ('let demo () = Mark(true)\n', marks, []),
+            ('let demo () = Mark(1, 2)\n', marks, []),
+            ('let demo (): right.Alpha = Mark(1)\n', marks, []),
+            ('let demo () = Reset()\n', resets, resets[1:]),
+            ('let demo () = Put(1, "text")\n', puts, puts[1:]),
+            ('let demo () = Put(1, 2)\n', puts, puts[:1]),
+            ('let demo (): left.Store[String] = Put(1, 2)\n', puts, []),
+            ('let take (x: right.Alpha): Unit = ()\nlet demo () = take(Mark("a"))\n', marks, marks[1:]),
+            ('let demo () = |s| match s { Ready => 1, _ => 0 }\n', ready, ready),
+            ('let demo () = |s| match s { Ready => 1 }\n', ready, ready[:1]),
+            ('let demo () = |s| match s { Mark(n) => 0, _ => 0 }\n', marks, marks),
+            ('let demo () = |s| match s { Mark(n) => n, _ => 0 }\n', marks, marks[:1]),
+            ('let demo () = |s| match s { Mark(n) => n, _ => "unknown" }\n', marks, marks[1:]),
+            ('let demo () = |s| match s { Mark(n) => n + 1, _ => 0 }\n', marks, marks[:1]),
+            ('let demo () = |s| match s { Mark(1) => 0, _ => 1 }\n', marks, marks[:1]),
+            ('let demo () = |s| match s { Mark(a, b) => 1, _ => 0 }\n', marks, []),
+            ('let demo () = |s| match s { Mark(n) => 0, right.Alpha.Ready => 2, _ => 1 }\n',
+             marks, marks[1:]),
+            ('let demo () = |s| match s { Some(Mark(n)) => n, _ => 0 }\n', marks, marks[:1]),
+            ('let demo () = |s| match s { Reset() => 1, _ => 0 }\n', resets, resets[1:]),
         )
-        check_ambiguous_name_batch(compiler, project, scratch, paths, definitions,
-                                   variants, "AMBIGUOUS_VARIANT")
+        for start in range(0, len(variants), 10):
+            check_ambiguous_name_batch(compiler, project, scratch, paths, definitions,
+                                       variants[start:start + 10], "AMBIGUOUS_VARIANT")
 
 
 def check_ambiguous_name_controls(code, check_disk, change, clean):
@@ -1854,6 +1886,8 @@ def check_ambiguous_name_controls(code, check_disk, change, clean):
         [editor] = change(source)
         assert report["code"] == editor["code"] == "AMBIGUOUS_VARIANT"
         assert report["data"] == editor["data"] == {"name": "On", "candidates": ["Repeat.On"]}
+        for diagnostic in (report, editor["data"]):
+            assert "fix" not in diagnostic and "fixes" not in diagnostic
         offsets = [m.start() for m in re.finditer(r"\bOn\b", source)]
         assert [note["location"]["start"] for note in report["related"]] == offsets[:2]
         assert [link["location"]["range"]["start"] for link in editor["relatedInformation"]] == [
@@ -1947,7 +1981,7 @@ def check_ambiguous_name_batch(compiler, project, scratch, paths, definitions, c
             if len(fixes) == 1:
                 assert report.get("fix") == fixes[0] and "fixes" not in report, (source, report)
             elif fixes:
-                assert report["fixes"] == fixes and "fix" not in report, report
+                assert report.get("fixes") == fixes and "fix" not in report, (source, report)
             else:
                 assert "fix" not in report and "fixes" not in report, report
             offered = actions(editor)

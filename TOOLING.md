@@ -58,6 +58,13 @@ writes and the spread base. A named pattern uses the matched value's type
 first. When the name is still ambiguous, a qualification must fit that type
 and the written field patterns. When Plum cannot verify a choice, it keeps
 the declaration link and omits the edit.
+`AMBIGUOUS_VARIANT` underlines the bare tag in a reference, constructor
+call or pattern. It includes the tag in `data.name`, sorted qualifications
+in `data.candidates` and links to the variant declarations. Plum checks
+each proposed qualification in memory against the project, including the
+payload, surrounding types and match coverage. A quick fix requires the
+edited tag to resolve to that enum and the project to pass type checking.
+A separate error can therefore prevent a fix.
 `UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
 `function` for a bare call. A type lookup uses `type` and underlines the
