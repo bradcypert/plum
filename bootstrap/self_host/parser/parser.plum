@@ -346,7 +346,11 @@ pub struct StructDeclNode {
     pub fields: Array[StructFieldNode]
 }
 
-pub struct EnumVariantNode { pub name: String, pub payload: Array[Ty] }
+pub struct EnumVariantNode {
+    pub name: String,
+    pub name_offset: Int,
+    pub payload: Array[Ty]
+}
 
 pub struct EnumDeclNode {
     pub name: String,
@@ -1610,20 +1614,32 @@ let parse_enum_variant (tokens: Array[lexer.Token]) (pos: Int): EnumVariantResul
     let paren_b = bump_if(tokens, name_tok.next_pos, TokLParen);
     if !paren_b.matched {
         EnumVariantResult {
-            value: EnumVariantNode { name: name_tok.name, payload: [] },
+            value: EnumVariantNode {
+                name: name_tok.name,
+                name_offset: offset_at(pos),
+                payload: []
+            },
             next_pos: paren_b.next_pos
         }
     }
     else if check(tokens, paren_b.next_pos, TokRParen) {
         EnumVariantResult {
-            value: EnumVariantNode { name: name_tok.name, payload: [] },
+            value: EnumVariantNode {
+                name: name_tok.name,
+                name_offset: offset_at(pos),
+                payload: []
+            },
             next_pos: paren_b.next_pos + 1
         }
     }
     else {
         let payload_r = parse_type_list_acc(tokens, paren_b.next_pos, []);
         EnumVariantResult {
-            value: EnumVariantNode { name: name_tok.name, payload: payload_r.value },
+            value: EnumVariantNode {
+                name: name_tok.name,
+                name_offset: offset_at(pos),
+                payload: payload_r.value
+            },
             next_pos: expect(tokens, payload_r.next_pos, TokRParen, "')'")
         }
     }

@@ -156,6 +156,65 @@ let type_declaration_location
         })
     }
 
+let ambiguity_data (name: String) (names: Array[JsonValue]): JsonValue = JsonObject([
+    JsonEntry { key: "name", value: JsonString(name) },
+    JsonEntry { key: "candidates", value: JsonArray(names) },
+])
+
+let ambiguity_link
+    (identity: String)
+    (location: Option[diagnostic.Location]): Option[diagnostic.RelatedLocation]
+=
+    Option.map(location, |loc| diagnostic.RelatedLocation {
+        location: loc,
+        message: identity.concat(" declared here")
+    })
+
+let variant_qualification (candidate: VariantLookup) (tag: String): String =
+    parser.qualify_type(parser.display_type_name(candidate.enum_name), tag)
+
+let fail_ambiguous_variant
+    (tag: String)
+    (offset: Int)
+    (candidates: Array[VariantLookup]): Unit
+= {
+    // Project and editor snapshots can visit declarations in different orders.
+    // Use the same sorted spellings for the message, names and links.
+    let sorted = Array.sort_by(
+        candidates,
+        |a: VariantLookup, b: VariantLookup| variant_qualification(a, tag)
+            <= variant_qualification(b, tag)
+    );
+    let mut names = [];
+    let mut related = [];
+    let mut previous = "";
+    for candidate in sorted {
+        let identity = variant_qualification(candidate, tag);
+        if identity != previous {
+            names = names.push(JsonString(identity));
+            previous = identity;
+        };
+        let location = type_declaration_location(candidate.path, tag, candidate.name_offset);
+        match ambiguity_link(identity, location) {
+            Some(link) => {
+                related = related.push(link);
+            },
+            None => (),
+        };
+    };
+    // A qualifier cannot distinguish repeated declarations of the same enum.
+    let message = if names.len() == sorted.len() { ambiguous_tag_message(tag, sorted) }
+    else { "multiple declarations of a variant named ".concat(tag) };
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "AMBIGUOUS_VARIANT",
+        message: message,
+        location: identifier_error_location(tag, offset),
+        data: ambiguity_data(tag, names),
+        fixes: [],
+        related: related
+    })
+}
+
 let fail_ambiguous_type
     (source: parser.TypeName)
     (candidates: Array[TypeCandidate])
@@ -170,12 +229,10 @@ let fail_ambiguous_type
     for i in 0..sorted.len() {
         let candidate = sorted[i];
         let identity = candidate.name;
-        match type_declaration_location(candidate.path, name, candidate.offset) {
-            Some(loc) => {
-                related = related.push(diagnostic.RelatedLocation {
-                    location: loc,
-                    message: "${identity} declared here"
-                });
+        let location = type_declaration_location(candidate.path, name, candidate.offset);
+        match ambiguity_link(identity, location) {
+            Some(link) => {
+                related = related.push(link);
             },
             None => (),
         };
@@ -199,10 +256,7 @@ let fail_ambiguous_type
         code: "AMBIGUOUS_TYPE_NAME",
         message: message,
         location: type_name_location(source),
-        data: JsonObject([
-            JsonEntry { key: "name", value: JsonString(name) },
-            JsonEntry { key: "candidates", value: JsonArray(names) },
-        ]),
+        data: ambiguity_data(name, names),
         fixes: fixes,
         related: related
     })
