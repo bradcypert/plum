@@ -19,10 +19,10 @@ let literal_choice
     (spread: Option[parser.PExpr])
     (expected: Option[ITy]): Bool
 = {
-    // A later argument can still constrain an unbound parameter. Wait for
-    // a known receiver type before offering a qualification in that context.
+    // A later argument can still constrain a variable anywhere in the
+    // expected type, including a struct's type arguments.
     match expected {
-        Some(ITVar(_)) => false,
+        Some(want) if has_unresolved_type(want) => false,
         _ => {
             let check = LiteralCheck {
                 program: p2,

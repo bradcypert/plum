@@ -1493,6 +1493,11 @@ def check_ambiguous_type_names(compiler):
             ('let demo (base: left.View[Int]) = View { value.x: 2, ..base }\n', views, []),
             ('let demo (base: left.View[Int]) = View { value: "x", ..base }\n', views, []),
             ('let demo () = View { item.x: 2 }\n', views, []),
+            ('let choose[T] (first: left.Box[T]) (second: T): Unit = ()\n'
+             'let demo () = choose(Box { value: 1 }, "text")\n', boxes, []),
+            ('let choose[T] (first: T) (second: left.Box[T]): Unit = ()\n'
+             'let demo () = choose(1, Box { value: 2 })\n', boxes, boxes[:1]),
+            ('let demo (): left.Box[Int] = Box { value: 1 }\n', boxes, boxes[:1]),
             ('let demo () = Box { value: 1 }\n', boxes, boxes[:1]),
             ('let demo (base: left.Box[U8]) = Box { value: 2, ..base }\n', boxes, boxes[:1]),
             ('let make (): left.Box[U8] = left.Box { value: 1 }\n'
