@@ -40,6 +40,7 @@ struct StructInfo {
 
 struct VariantInfo {
     tag: String,
+    name_offset: Int,
     enum_name: String,
     payload: Array[ITy]
 }
@@ -622,6 +623,7 @@ let add_enum
     let generic_names = Array.map(decl.generics, |g| g.name);
     let variants = Array.map(decl.variants, |v| VariantInfo {
         tag: v.name,
+        name_offset: v.name_offset,
         enum_name: parser.qualify_type(module_name, decl.name),
         payload: Array.map(v.payload, |t| resolve_ann_seen(names, module_name, generic_names, t)),
     });
@@ -873,7 +875,17 @@ let find_enum_acc (enums: Array[EnumInfo]) (name: String) (i: Int): Option[EnumI
 pub struct VariantLookup {
     pub enum_name: String,
     pub enum_generics: Array[String],
-    pub payload: Array[ITy]
+    pub payload: Array[ITy],
+    path: String,
+    name_offset: Int
+}
+
+let variant_lookup (info: EnumInfo) (variant: VariantInfo): VariantLookup = VariantLookup {
+    enum_name: info.name,
+    enum_generics: info.generics,
+    payload: variant.payload,
+    path: info.path,
+    name_offset: variant.name_offset
 }
 
 let find_variant_acc (variants: Array[VariantInfo]) (tag: String) (i: Int): Option[VariantInfo] =
@@ -901,11 +913,12 @@ let variant_candidates_acc
     if i >= enums.len() { acc }
     else {
         match find_variant_acc(enums[i].variants, tag, 0) {
-            Some(v) => variant_candidates_acc(enums, tag, i + 1, acc.push(VariantLookup {
-                enum_name: enums[i].name,
-                enum_generics: enums[i].generics,
-                payload: v.payload
-            })),
+            Some(v) => variant_candidates_acc(
+                enums,
+                tag,
+                i + 1,
+                acc.push(variant_lookup(enums[i], v))
+            ),
             None => variant_candidates_acc(enums, tag, i + 1, acc),
         }
     }
@@ -940,11 +953,7 @@ pub let find_variant_in (ctx: TyContext) (enum_name: String) (tag: String): Opti
     match find_enum(ctx, enum_name) {
         None => None,
         Some(info) => match find_variant_acc(info.variants, tag, 0) {
-            Some(v) => Some(VariantLookup {
-                enum_name: info.name,
-                enum_generics: info.generics,
-                payload: v.payload
-            }),
+            Some(v) => Some(variant_lookup(info, v)),
             None => None,
         },
     }

@@ -1381,7 +1381,9 @@ def check_ambiguous_type_names(compiler):
                     'pub struct Wrap { pub tag: Option[Int], pub coords: (Int, Bool), pub id: U8 }\r\n'
                     'pub struct Cell { pub x: Int, pub y: Int }\r\n'
                     'pub struct View[T] { pub item: Cell, pub value: T }\r\n'
-                    'pub extern "C" struct Header { pub id: U32 }\r\n',
+                    'pub extern "C" struct Header { pub id: U32 }\r\n'
+                    'let label (): String = "é😀" pub enum Zulu { Ready, Mark(Int), Reset() }\r\n'
+                    'pub enum Amber { Ready }\r\n',
             "right": 'pub enum Shade { Dark }\n'
                      'pub enum Box { Empty }\n'
                      'pub struct Pair { pub n: Int, pub label: String }\n'
@@ -1389,7 +1391,8 @@ def check_ambiguous_type_names(compiler):
                      'pub struct Wrap { pub tag: Option[String], pub coords: (Bool, Int), pub id: Int }\n'
                      'pub struct Cell { pub x: Int, y: Int }\n'
                      'pub struct View[T] { pub item: Cell, pub value: T }\n'
-                     'pub extern "C" struct Header { other: U32 }\n',
+                     'pub extern "C" struct Header { other: U32 }\n'
+                     'pub enum Alpha { Ready, Mark(String), Reset() }\n',
             "third": 'pub handle Shade { on_drop: release }\n'
                      'extern "C" { fn release(raw: Int); }\n'
                      'pub struct Header { value: Int }\n',
@@ -1800,17 +1803,39 @@ def check_ambiguous_type_names(compiler):
         # The guarded compiler has a per-process deadline. Keep each live
         # session short even on slower runners without relaxing that limit.
         for start in range(0, len(cases), 16):
-            check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases[start:start + 16])
+            check_ambiguous_name_batch(compiler, project, scratch, paths, definitions,
+                                       cases[start:start + 16], "AMBIGUOUS_TYPE_NAME")
+
+        ready = ["left.Amber.Ready", "left.Zulu.Ready", "right.Alpha.Ready"]
+        marks = ["left.Zulu.Mark", "right.Alpha.Mark"]
+        resets = ["left.Zulu.Reset", "right.Alpha.Reset"]
+        variants = (
+            ('let label (): String = "é😀" let demo () = Ready\r\n', ready, []),
+            ('let demo () = Mark\n', marks, []),
+            ('let demo () = Mark(1)\n', marks, []),
+            ('let demo () = Reset()\n', resets, []),
+            ('let demo () = Ready.to_string()\n', ready, []),
+            ('let demo () = |s| match s { Ready => 1, _ => 0 }\n', ready, []),
+            ('let demo () = |s| match s { Mark(n) => n, _ => 0 }\n', marks, []),
+            ('let demo () = |s| match s { Some(Mark(n)) => n, _ => 0 }\n', marks, []),
+            ('let demo () = |s| match s { Reset() => 1, _ => 0 }\n', resets, []),
+        )
+        check_ambiguous_name_batch(compiler, project, scratch, paths, definitions,
+                                   variants, "AMBIGUOUS_VARIANT")
 
 
-def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, cases):
+def check_ambiguous_name_batch(compiler, project, scratch, paths, definitions, cases, code):
     path = project / "main.plum"
     clean = "struct Shade {}\nlet demo (x: Shade): Shade = Shade {}\n"
     path.write_bytes(clean.encode())
     document = {"uri": uri(path)}
     client = Client(compiler, scratch)
 
-    def change(source, version):
+    version = 0
+
+    def change(source):
+        nonlocal version
+        version += 1
         client.send("textDocument/didChange", {
             "textDocument": {**document, "version": version},
             "contentChanges": [{"text": source}],
@@ -1839,24 +1864,34 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
             "textDocument": {**document, "text": clean, "version": 0}
         })
         assert check_disk(clean, 0) == []
-        for source in (
-            'let demo (s: left.Pair): Int = match s { Pair { n } => n }\n',
-            'let demo (s: right.Pair): Int = { let Pair { n } = s; n }\n',
-            'let demo (): (right.Pair) -> Int = |s| match s { Pair { n } => n }\n',
-            'let demo (): (left.Pair) -> Int = |s| { let Pair { n } = s; n }\n',
-            'let use_pair (f: (left.Pair) -> Int): Unit = ()\n'
-            'let demo () = use_pair(|s| match s { Pair { n } => n })\n',
-            'let demo (s: left.View[Int]): Int = match s { View { item: Cell { y } } => y }\n',
-        ):
-            assert check_disk(source, 0) == []
-        [wrong] = check_disk('let demo (s: left.Pair): Int = match s { right.Pair { n } => n }\n', 1)
-        assert 'left.Pair != right.Pair' in wrong['message'], wrong
-        [handle] = check_disk("let demo () = third.Shade {}\n", 1)
-        assert "handle Shade cannot be built" in handle["message"], handle
+        if code == "AMBIGUOUS_TYPE_NAME":
+            for source in (
+                'let demo (s: left.Pair): Int = match s { Pair { n } => n }\n',
+                'let demo (s: right.Pair): Int = { let Pair { n } = s; n }\n',
+                'let demo (): (right.Pair) -> Int = |s| match s { Pair { n } => n }\n',
+                'let demo (): (left.Pair) -> Int = |s| { let Pair { n } = s; n }\n',
+                'let use_pair (f: (left.Pair) -> Int): Unit = ()\n'
+                'let demo () = use_pair(|s| match s { Pair { n } => n })\n',
+                'let demo (s: left.View[Int]): Int = match s { View { item: Cell { y } } => y }\n',
+            ):
+                assert check_disk(source, 0) == []
+            [wrong] = check_disk('let demo (s: left.Pair): Int = match s { right.Pair { n } => n }\n', 1)
+            assert 'left.Pair != right.Pair' in wrong['message'], wrong
+            [handle] = check_disk("let demo () = third.Shade {}\n", 1)
+            assert "handle Shade cannot be built" in handle["message"], handle
+        else:
+            for source in (
+                'let demo (s: right.Alpha): Int = match s { Ready => 1, _ => 0 }\n',
+                'let demo (s: left.Zulu): Int = match s { Mark(n) => n, _ => 0 }\n',
+                'enum Local { Ready, Mark(Int) }\nlet demo (): Local = Ready\nlet make (): Local = Mark(1)\n',
+                'let demo () = left.Zulu.Mark(1)\n',
+            ):
+                assert check_disk(source, 0) == []
+                assert change(source) == []
+            assert change(clean) == []
         path.write_bytes(clean.encode())
-        for index, (source, candidates, choices) in enumerate(cases):
-            version = 2 * index + 1
-            name = candidates[0].split(".")[1]
+        for source, candidates, choices in cases:
+            name = candidates[0].rsplit(".", 1)[1]
             # A positional pattern may repeat the name after the ambiguous one.
             # Qualified names in annotations and spreads are excluded.
             occurrence = re.search(r"(?<![.\w])" + re.escape(name) + r"\b", source)
@@ -1866,19 +1901,22 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
                     "end": diagnostic_position(source, end)}
             data = {"name": name, "candidates": candidates}
             [report] = check_disk(source, 1)
-            assert report["code"] == "AMBIGUOUS_TYPE_NAME" and report["data"] == data, report
+            assert report["code"] == code and report["data"] == data, report
+            if code == "AMBIGUOUS_VARIANT":
+                assert "write " + candidates[0] in report["message"], report
             location = report["location"]
             assert (location["start"], location["end"]) == (start, end), report
             path.write_bytes(clean.encode())
-            [editor] = change(source, version)
+            [editor] = change(source)
             assert editor["range"] == span, editor
             assert (editor["code"], editor["message"]) == (report["code"], report["message"]), editor
             assert {k: v for k, v in editor["data"].items() if k not in ("fix", "fixes")} == data
             assert len(report["related"]) == len(editor["relatedInformation"]) == len(candidates)
             for identity, note, link in zip(candidates, report["related"], editor["relatedInformation"]):
-                module = identity.split(".")[0]
+                module, *owner, _ = identity.split(".")
                 text = definitions[module]
-                first = text.index(name)
+                # Two variants can share a spelling in the same file.
+                first = text.index(name, text.index("enum " + owner[0]) if owner else 0)
                 last = first + len(name)
                 loc = note["location"]
                 file_bytes = bytes.fromhex(loc["pathHex"]).replace(b"\\", b"/")
@@ -1908,9 +1946,9 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
                 }], action
                 assert check_disk(source[:start] + choice + source[end:], 0) == []
             path.write_bytes(clean.encode())
-            assert change(clean, version + 1) == []
+            assert change(clean) == []
             assert actions(editor) == []
-        [typo] = change("let demo (x: Shdae): Unit = ()\n", version + 2)
+        [typo] = change("let demo (x: Shdae): Unit = ()\n")
         assert typo["code"] == "UNRESOLVED_NAME" and actions(typo) == [], typo
         assert client.request("shutdown") is None
         client.send("exit")
