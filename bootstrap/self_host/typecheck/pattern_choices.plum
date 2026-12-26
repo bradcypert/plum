@@ -1,35 +1,115 @@
 use parser;
 
-// A qualification can constrain a fresh scrutinee, but cannot change a
-// declared type parameter. Keep the candidate's bindings private.
+// A pattern may be nested inside a tuple, another field or an alternative.
+// Keep the original input type and remaining arms available to the edit check.
+enum PatternSite {
+    SinglePattern(ITy, parser.PPattern, Option[parser.PExpr]),
+    MatchPatterns(ITy, Array[parser.MatchArmNode], Int, Option[ITy]),
+    NoPatternEdits
+}
+
+struct PatternScope {
+    program: Program2,
+    env: TyEnv,
+    site: PatternSite
+}
+
 let pattern_choice
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (scrutinee: ITy)
-    (identity: String)
-    (fields: Array[parser.FieldPatternNode]): Bool
+    (identity: String): Bool
 =
-    match find_struct(p2.ctx, identity) {
-        Some(info) if !info.is_handle && type_is_visible(p2.current, info.module, info.is_pub) => {
-            let args = fresh_list(state, info.generics.len()).tys;
-            let ty = ITStruct(info.name, args);
-            let valid = Option.and_then(
-                choice_unify(acc, ty, scrutinee),
-                |s| check_pattern_fields(p2, s, info, args, fields)
-            );
-            match valid {
-                Some(s) => !has_unresolved_type(subst_apply(s, ty)),
+    match find_struct(scope.program.ctx, identity) {
+        Some(info) if !info.is_handle => {
+            let fresh = fresh_list(state, info.generics.len());
+            // Unification rejects a rigid parameter and isolates candidate bindings.
+            match choice_unify(acc, ITStruct(identity, fresh.tys), scrutinee) {
+                Some(s) => check_pattern_site(scope, s, fresh.state),
                 None => false,
             }
         },
         _ => false,
     }
 
+struct PatternProbe { program: Program2, bindings: Ref[Array[EnvBinding]] }
+
+let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): Bool = {
+    let probe = PatternProbe { program: scope.program, bindings: ref(tyenv_empty(()).bindings) };
+    match scope.site {
+        NoPatternEdits => false,
+        SinglePattern(ty, pattern, tail) => match check_pattern_choice(probe, acc, pattern, ty) {
+            Some(s) => !has_unresolved_type(subst_apply(s, ty)) && match tail {
+                Some(body) => Option.is_some(pattern_body_type(scope, probe, state, s, body)),
+                None => true,
+            },
+            None => false,
+        },
+        MatchPatterns(ty, arms, start, expected) => {
+            let mut valid = Some(acc);
+            let mut result = expected;
+            for i in start..arms.len() {
+                let arm = arms[i];
+                probe.bindings.set([]);
+                valid = Option.and_then(valid, |s| check_pattern_choice(probe, s, arm.pattern, ty));
+                match valid {
+                    Some(s) => {
+                        let guard_ok = match arm.guard {
+                            Some(guard) => pattern_body_type(scope, probe, state, s, guard)
+                                == Some(ITBool),
+                            None => true,
+                        };
+                        let body = pattern_body_type(scope, probe, state, s, arm.body);
+                        valid = match (guard_ok, body, result) {
+                            (true, Some(actual), Some(want)) => choice_unify(s, actual, want),
+                            (true, Some(actual), None) => {
+                                result = Some(actual);
+                                Some(s)
+                            },
+                            _ => None,
+                        };
+                    },
+                    None => (),
+                };
+            };
+            match valid {
+                Some(s) => !has_unresolved_type(subst_apply(s, ty)),
+                None => false,
+            }
+        },
+    }
+}
+
+// Check only expressions with a verifiable type in the candidate's scope.
+let pattern_body_type
+    (scope: PatternScope)
+    (probe: PatternProbe)
+    (state: FreshState)
+    (acc: Subst)
+    (body: parser.PExpr): Option[ITy]
+= {
+    let check = LiteralCheck {
+        program: scope.program,
+        env: TyEnv { bindings: Array.concat(scope.env.bindings, probe.bindings.get()) },
+        state: ref(state),
+        subst: acc
+    };
+    match body {
+        EBinary(op, lhs, rhs) if is_equality_op(op) || is_ordered_op(op) =>
+            match (literal_value_type(check, lhs), literal_value_type(check, rhs)) {
+                (Some(a), Some(b)) if a == b && !is_known_unordered(a) => Some(ITBool),
+                _ => None,
+            },
+        ETuple(items) if Array.is_empty(items) => Some(ITUnit),
+        _ => literal_value_type(check, body),
+    }
+}
+
 // Named patterns can omit fields. Check each written field in order so
 // constraints on a shared type argument apply to subsequent subpatterns.
 let check_pattern_fields
-    (p2: Program2)
+    (probe: PatternProbe)
     (acc: Subst)
     (info: StructInfo)
     (args: Array[ITy])
@@ -40,9 +120,13 @@ let check_pattern_fields
         match result {
             Some(s) => {
                 result = match find_field_template(info.fields, field.name) {
-                    Some(declared) if type_is_visible(p2.current, info.module, declared.is_pub) =>
+                    Some(declared) if type_is_visible(
+                        probe.program.current,
+                        info.module,
+                        declared.is_pub
+                    ) =>
                         check_pattern_choice(
-                            p2,
+                            probe,
                             s,
                             field.pattern,
                             instantiate_template(info.generics, args, declared.ty)
@@ -57,20 +141,28 @@ let check_pattern_fields
 }
 
 let check_pattern_choice
-    (p2: Program2)
+    (probe: PatternProbe)
     (acc: Subst)
     (pattern: parser.PPattern)
     (expected: ITy): Option[Subst]
 = {
     let ty = subst_apply(acc, expected);
     match pattern {
-        PIdent(_, _) | PWildcard => Some(acc),
+        PWildcard => Some(acc),
+        PIdent(name, offset) => {
+            probe.bindings.set(probe.bindings.get().push(EnvBinding {
+                name: name,
+                ty: ty,
+                def_offset: offset
+            }));
+            Some(acc)
+        },
         PInt(text, _) => check_literal_integer(acc, text, ty),
         PFloat(_) => choice_unify(acc, ITFloat, ty),
         PBool(_) => choice_unify(acc, ITBool, ty),
         PStr(_) => choice_unify(acc, ITStr, ty),
         PTuple(items) => match ty {
-            ITTuple(types) => check_pattern_items(p2, acc, items, types),
+            ITTuple(types) => check_pattern_items(probe, acc, items, types),
             _ => None,
         },
         PStruct(path, fields, _) => match ty {
@@ -78,10 +170,10 @@ let check_pattern_choice
                 let name = parser.join_dot(path.segments);
                 let matches = if path.segments.len() == 1 { parser.bare_type_name(owner) == name }
                 else { rewrite_type_path_at(path.source_path, name) == owner };
-                match find_struct(p2.ctx, owner) {
+                match find_struct(probe.program.ctx, owner) {
                     Some(info) if matches && !info.is_handle
-                        && type_is_visible(p2.current, info.module, info.is_pub) =>
-                        check_pattern_fields(p2, acc, info, args, fields),
+                        && type_is_visible(probe.program.current, info.module, info.is_pub) =>
+                        check_pattern_fields(probe, acc, info, args, fields),
                     _ => None,
                 }
             },
@@ -90,13 +182,22 @@ let check_pattern_choice
         PVariant(parts, items, _) => match ty {
             ITEnum(owner, args) => {
                 let tag = parts[parts.len() - 1];
-                let prefix = parser.join_dot(Array.slice(parts, 0, parts.len() - 1));
-                let matches = parts.len() == 1 || rewrite_type_path(prefix) == owner;
-                match find_enum(p2.ctx, owner) {
-                    Some(info) if matches && type_is_visible(p2.current, info.module, info.is_pub) =>
-                        match find_variant_in(p2.ctx, owner, tag) {
+                let matches = if parts.len() == 1 { true } else {
+                    let prefix = parser.join_dot(Array.slice(parts, 0, parts.len() - 1));
+                    select_type_name(
+                        probe.program.ctx,
+                        probe.program.current,
+                        rewrite_type_path(prefix),
+                        Speculative
+                    )
+                        == Some(owner)
+                };
+                match find_enum(probe.program.ctx, owner) {
+                    Some(info) if matches
+                        && type_is_visible(probe.program.current, info.module, info.is_pub) =>
+                        match find_variant_in(probe.program.ctx, owner, tag) {
                             Some(v) => check_pattern_items(
-                                p2,
+                                probe,
                                 acc,
                                 items,
                                 Array.map(
@@ -111,15 +212,12 @@ let check_pattern_choice
             },
             _ => None,
         },
-        // Binding alternatives require a separate agreement check.
-        POr(items) if or_pattern_category(items) == OrLiteral =>
-            check_pattern_items(p2, acc, items, Array.map(items, |_item| ty)),
-        _ => None,
+        POr(items) => check_pattern_alternatives(probe, acc, items, ty),
     }
 }
 
 let check_pattern_items
-    (p2: Program2)
+    (probe: PatternProbe)
     (acc: Subst)
     (items: Array[parser.PPattern])
     (types: Array[ITy]): Option[Subst]
@@ -128,10 +226,48 @@ let check_pattern_items
     for i in 0..items.len() {
         match result {
             Some(s) => {
-                result = check_pattern_choice(p2, s, items[i], types[i]);
+                result = check_pattern_choice(probe, s, items[i], types[i]);
             },
             None => (),
         };
     };
     result
+}
+
+// Each alternative starts with its own bindings. Only the first one's
+// names escape, and every alternative must agree on their types.
+let check_pattern_alternatives
+    (probe: PatternProbe)
+    (acc: Subst)
+    (items: Array[parser.PPattern])
+    (ty: ITy): Option[Subst]
+= {
+    let inner = PatternProbe { program: probe.program, bindings: ref([]) };
+    let mut shared: Array[EnvBinding] = [];
+    let mut valid = Some(acc);
+    for i in 0..items.len() {
+        inner.bindings.set([]);
+        valid = Option.and_then(valid, |s| check_pattern_choice(inner, s, items[i], ty));
+        let bindings = inner.bindings.get();
+        if i == 0 {
+            shared = bindings;
+        };
+        if bindings.len() != shared.len() {
+            valid = None;
+        };
+        for binding in bindings {
+            let same = Array.filter(bindings, |item| item.name == binding.name);
+            match tyenv_lookup(TyEnv { bindings: shared }, binding.name) {
+                Some(other) if same.len() == 1 =>
+                    {
+                        valid = Option.and_then(valid, |s| choice_unify(s, binding.ty, other.ty));
+                    },
+                _ => {
+                    valid = None;
+                },
+            };
+        };
+    };
+    probe.bindings.set(Array.concat(probe.bindings.get(), shared));
+    valid
 }

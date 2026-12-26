@@ -6277,7 +6277,21 @@ let infer_stmts
                         }
                     },
                 };
-                let br = bind_pattern_ty(p2, r.state, checked.subst, env, pattern, checked.ty);
+                let site = if i + 1 == block.stmts.len() {
+                    SinglePattern(checked.ty, pattern, block.tail)
+                } else { NoPatternEdits };
+                let br = bind_pattern_ty(
+                    PatternScope {
+                        program: p2,
+                        env: env,
+                        site: site
+                    },
+                    r.state,
+                    checked.subst,
+                    env,
+                    pattern,
+                    checked.ty
+                );
                 if REFERENCES_ON.get() {
                     let end = note_pattern_type_references(
                         err_path(()),
@@ -6468,7 +6482,18 @@ let infer_for
                     hr.subst
                 }
             };
-            let br = bind_pattern_ty(p2, hr.state, s2, env, pattern, ITInt);
+            let br = bind_pattern_ty(
+                PatternScope {
+                    program: p2,
+                    env: env,
+                    site: NoPatternEdits
+                },
+                hr.state,
+                s2,
+                env,
+                pattern,
+                ITInt
+            );
             check_loop_pattern(br.pattern);
             let bodyr = infer_block(p2, br.state, br.env, br.subst, body);
             ir_leaf(
@@ -6493,7 +6518,18 @@ let infer_for
                 },
             };
             let elem = subst_apply(s1, ef.ty);
-            let br = bind_pattern_ty(p2, ef.state, s1, env, pattern, elem);
+            let br = bind_pattern_ty(
+                PatternScope {
+                    program: p2,
+                    env: env,
+                    site: NoPatternEdits
+                },
+                ef.state,
+                s1,
+                env,
+                pattern,
+                elem
+            );
             check_loop_pattern(br.pattern);
             let bodyr = infer_block(p2, br.state, br.env, br.subst, body);
             ir_leaf(ITUnit, bodyr.subst, bodyr.state, TForArray(br.pattern, ir.texpr, bodyr.texpr))
@@ -7022,7 +7058,11 @@ let infer_select_arm
                 )
             };
             let br = bind_pattern_ty(
-                p2,
+                PatternScope {
+                    program: p2,
+                    env: env,
+                    site: NoPatternEdits
+                },
                 ef.state,
                 s1,
                 env,
@@ -7231,7 +7271,12 @@ let infer_match_arms
         // a diagnostic. The message still does not name the arm, but the
         // caret now does, which is the half a reader acts on.
         set_stmt_pos(arms[i].start);
-        let br = bind_pattern_ty(p2, state, acc, env, arms[i].pattern, scrutinee_ty);
+        let scope = PatternScope {
+            program: p2,
+            env: env,
+            site: MatchPatterns(scrutinee_ty, arms, i, result_ty)
+        };
+        let br = bind_pattern_ty(scope, state, acc, env, arms[i].pattern, scrutinee_ty);
         if REFERENCES_ON.get() {
             let end = note_pattern_type_references(
                 err_path(()),
@@ -7322,7 +7367,7 @@ struct BindListResult {
 }
 
 let bind_pattern_ty
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7384,9 +7429,9 @@ let bind_pattern_ty
             state: state,
             pattern: TPBool(v)
         },
-        PTuple(elems) => bind_tuple_pattern(p2, state, acc, env, elems, scrutinee_ty),
+        PTuple(elems) => bind_tuple_pattern(scope, state, acc, env, elems, scrutinee_ty),
         PVariant(path, arg_pats, offset) => bind_variant_pattern(
-            p2,
+            scope,
             state,
             acc,
             env,
@@ -7396,7 +7441,7 @@ let bind_pattern_ty
             scrutinee_ty
         ),
         PStruct(path, field_pats, rest) => bind_struct_pattern(
-            p2,
+            scope,
             state,
             acc,
             env,
@@ -7405,7 +7450,7 @@ let bind_pattern_ty
             rest,
             scrutinee_ty
         ),
-        POr(alts) => bind_or_pattern(p2, state, acc, env, alts, scrutinee_ty),
+        POr(alts) => bind_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
     }
 
 // Category is local to this or-pattern, including nested occurrences.
@@ -7507,7 +7552,7 @@ pub let test_or_pattern_categories (): Unit = {
 }
 
 let bind_or_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7517,17 +7562,17 @@ let bind_or_pattern
     match or_pattern_category(alts) {
         // Literals introduce no bindings. Check EVERY alternative
         // against the scrutinee, including mixed literal types.
-        OrLiteral => bind_literal_or_alts(p2, state, acc, env, alts, scrutinee_ty, 0, []),
+        OrLiteral => bind_literal_or_alts(scope, state, acc, env, alts, scrutinee_ty, 0, []),
         // Tag-shaped alternatives resolve their heads through the
         // ordinary binder, then enforce the shared binding contract.
-        OrTagShaped => bind_binding_or_pattern(p2, state, acc, env, alts, scrutinee_ty),
+        OrTagShaped => bind_binding_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
         // Structural alternatives are supported too (issue #75).
         // Their recursively introduced names obey the same contract.
-        OrStructural => bind_binding_or_pattern(p2, state, acc, env, alts, scrutinee_ty),
+        OrStructural => bind_binding_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
     }
 
 let bind_literal_or_alts
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7545,9 +7590,9 @@ let bind_literal_or_alts
         }
     }
     else {
-        let r = bind_pattern_ty(p2, state, acc, env, alts[i], scrutinee_ty);
+        let r = bind_pattern_ty(scope, state, acc, env, alts[i], scrutinee_ty);
         bind_literal_or_alts(
-            p2,
+            scope,
             r.state,
             r.subst,
             env,
@@ -7559,7 +7604,7 @@ let bind_literal_or_alts
     }
 
 let bind_binding_or_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7575,10 +7620,10 @@ let bind_binding_or_pattern
             pattern: TPWildcard
         }
     } else {
-        let first = bind_pattern_ty(p2, state, acc, env, alts[0], scrutinee_ty);
+        let first = bind_pattern_ty(scope, state, acc, env, alts[0], scrutinee_ty);
         check_or_unique_bindings(first.env.bindings, env.bindings.len());
         bind_or_alts(
-            p2,
+            scope,
             first.state,
             first.subst,
             env,
@@ -7596,7 +7641,7 @@ let bind_binding_or_pattern
 // differ. Only the first environment escapes to the guard and body.
 // Every alternative contributes constraints to the shared substitution.
 let bind_or_alts
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (outer: TyEnv)
@@ -7615,7 +7660,7 @@ let bind_or_alts
         }
     }
     else {
-        let r = bind_pattern_ty(p2, state, acc, outer, alts[i], scrutinee_ty);
+        let r = bind_pattern_ty(scope, state, acc, outer, alts[i], scrutinee_ty);
         check_or_unique_bindings(r.env.bindings, outer.bindings.len());
         let expected = Array.slice(shared.bindings, outer.bindings.len(), shared.bindings.len());
         let actual = Array.slice(r.env.bindings, outer.bindings.len(), r.env.bindings.len());
@@ -7623,7 +7668,17 @@ let bind_or_alts
             fail_tc("or-pattern alternatives must bind the same names")
         } else { () };
         let s = unify_or_bindings(expected, actual, r.subst, 0);
-        bind_or_alts(p2, r.state, s, outer, shared, alts, scrutinee_ty, i + 1, out.push(r.pattern))
+        bind_or_alts(
+            scope,
+            r.state,
+            s,
+            outer,
+            shared,
+            alts,
+            scrutinee_ty,
+            i + 1,
+            out.push(r.pattern)
+        )
     }
 
 // A shared slot must have one owner per alternative. Repeated names
@@ -7677,7 +7732,7 @@ let unify_pattern_prim (acc: Subst) (scrutinee_ty: ITy) (prim: ITy): Subst =
     }
 
 let bind_tuple_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7692,7 +7747,7 @@ let bind_tuple_pattern
             acc
         }
     };
-    let r = bind_pattern_list(p2, fr.state, s1, env, elems, fr.tys, 0, []);
+    let r = bind_pattern_list(scope, fr.state, s1, env, elems, fr.tys, 0, []);
     BindResult {
         env: r.env,
         subst: r.subst,
@@ -7702,7 +7757,7 @@ let bind_tuple_pattern
 }
 
 let bind_pattern_list
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7720,8 +7775,8 @@ let bind_pattern_list
         }
     }
     else {
-        let r = bind_pattern_ty(p2, state, acc, env, pats[i], subst_apply(acc, tys[i]));
-        bind_pattern_list(p2, r.state, r.subst, r.env, pats, tys, i + 1, out.push(r.pattern))
+        let r = bind_pattern_ty(scope, state, acc, env, pats[i], subst_apply(acc, tys[i]));
+        bind_pattern_list(scope, r.state, r.subst, r.env, pats, tys, i + 1, out.push(r.pattern))
     }
 
 // A `pub` function may return a type its own module keeps private, and
@@ -7765,7 +7820,7 @@ let resolve_pattern_variant
     }
 
 let bind_variant_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7774,6 +7829,7 @@ let bind_variant_pattern
     (offset: Int)
     (scrutinee_ty: ITy): BindResult
 = {
+    let p2 = scope.program;
     let tag = path[path.len() - 1];
     match resolve_pattern_variant(p2, acc, scrutinee_ty, path, tag) {
         Some(v) => {
@@ -7795,7 +7851,7 @@ let bind_variant_pattern
                     "variant ${tag} has ${payload.len()} payload(s), pattern binds ${arg_pats.len()}"
                 )
             } else { () };
-            let r = bind_pattern_list(p2, fr.state, s1, env, arg_pats, payload, 0, []);
+            let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, payload, 0, []);
             BindResult {
                 env: r.env,
                 subst: r.subst,
@@ -7850,7 +7906,7 @@ let bind_variant_pattern
                         info.fields,
                         |f| instantiate_template(info.generics, fr.tys, f.ty)
                     );
-                    let r = bind_pattern_list(p2, fr.state, s1, env, arg_pats, tys, 0, []);
+                    let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, tys, 0, []);
                     // Canonical struct classification: positional and
                     // named syntax now have the same typed shape.
                     BindResult {
@@ -7908,7 +7964,7 @@ let bare_type_name_of (qname: String): String = parser.bare_type_name(qname)
 // it for a variant. Naming the wrong struct should report the mismatch,
 // not be quietly corrected to the right one.
 let bind_struct_pattern
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7917,6 +7973,7 @@ let bind_struct_pattern
     (rest: Bool)
     (scrutinee_ty: ITy): BindResult
 = {
+    let p2 = scope.program;
     let name = parser.join_dot(path.segments);
     let ty = subst_apply(acc, scrutinee_ty);
     let selected = if path.segments.len() >= 2 {
@@ -7927,21 +7984,31 @@ let bind_struct_pattern
             p2.current,
             ty,
             name,
-            WithChoices(path, |identity| pattern_choice(p2, state, acc, ty, identity, field_pats))
+            WithChoices(path, |identity| pattern_choice(scope, state, acc, ty, identity))
         )
     };
     match selected {
         Some(info) => {
             check_struct_named(p2.ctx, p2.current, info.name);
             let fr = fresh_list(state, info.generics.len());
-            let s1 = match unify(subst_apply(acc, scrutinee_ty), ITStruct(info.name, fr.tys)) {
+            let s1 = match unify(ty, ITStruct(info.name, fr.tys)) {
                 Ok(s) => subst_compose(s, acc),
                 Err(e) => {
                     fail_tc(e);
                     acc
                 }
             };
-            let r = bind_struct_field_pats(p2, fr.state, s1, env, info, fr.tys, field_pats, 0, []);
+            let r = bind_struct_field_pats(
+                scope,
+                fr.state,
+                s1,
+                env,
+                info,
+                fr.tys,
+                field_pats,
+                0,
+                []
+            );
             BindResult {
                 env: r.env,
                 subst: r.subst,
@@ -7969,7 +8036,7 @@ struct BindFieldsResult {
 }
 
 let bind_struct_field_pats
-    (p2: Program2)
+    (scope: PatternScope)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
@@ -7988,6 +8055,7 @@ let bind_struct_field_pats
         }
     }
     else {
+        let p2 = scope.program;
         let field = field_pats[i];
         let field_ty = match find_field_template(info.fields, field.name) {
             Some(declared) => {
@@ -8015,9 +8083,9 @@ let bind_struct_field_pats
                 ITUnit
             },
         };
-        let r = bind_pattern_ty(p2, state, acc, env, field.pattern, subst_apply(acc, field_ty));
+        let r = bind_pattern_ty(scope, state, acc, env, field.pattern, subst_apply(acc, field_ty));
         bind_struct_field_pats(
-            p2,
+            scope,
             r.state,
             r.subst,
             r.env,
