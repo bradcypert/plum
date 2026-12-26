@@ -1523,6 +1523,15 @@ def check_ambiguous_type_names(compiler):
             ('let demo () = |s| match s { Choice { n } => n, Choice(a, b) => a }\n', choices, []),
             ('let demo () = |s| match s { Choice { n } => n, right.Choice(m) => m }\n', choices, []),
             ('let demo () = |s| match s { Cell { x } => x, Cell(a, b) => a }\n', cells, cells[:1]),
+            ('let demo () = |s| match (s << 1) { Choice { n } => n }\n', choices, []),
+            ('let demo () = |s| { let Choice { n } = s << 1; n }\n', choices, []),
+            ('let apply (f: (Int) -> Int): Array[Int] = [0]\nlet require_string (x: String): Int = 0\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n }).push(require_string(s))\n',
+             choices, []),
+            ('let apply (f: (Int) -> Int): Array[Int] = [0]\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n }).push(0)\n', choices, choices[:1]),
+            ('let apply (f: (Int) -> Int): Int = 0\n'
+             'let demo () = |s| apply(|u| match s { Choice { n } => n }) + (s << 1)\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n }\n', choices, []),
             ('let demo () = |s| match s { Some(Choice { n }) => n, _ => 0 }\n', choices, choices[:1]),
             ('let demo () = |s| match s { None => 0, Some(Choice { n }) => n }\n', choices, choices[:1]),

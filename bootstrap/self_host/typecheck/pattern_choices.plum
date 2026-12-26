@@ -30,6 +30,14 @@ let independent_pattern_value (value: parser.PExpr): Bool = match value {
     _ => false,
 }
 
+// A variable read has no deferred operation of its own. A computed
+// scrutinee can impose constraints that its inferred type alone omits.
+let pattern_input_scope (program: Program2) (input: parser.PExpr): Program2 =
+    match input {
+        EIdent(_, _) => program,
+        _ => unchecked_patterns(program),
+    }
+
 struct PatternScope {
     program: Program2,
     env: TyEnv,

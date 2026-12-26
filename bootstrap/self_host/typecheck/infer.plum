@@ -2542,11 +2542,29 @@ let infer_binary_expected
     (consumer: MatchResultUse): InferResult
 = {
     if integer_shift(op) {
-        infer_integer_shift(p2, state, env, acc, op, lhs, rhs, expected, defer_mismatch)
+        infer_integer_shift(
+            unchecked_patterns(p2),
+            state,
+            env,
+            acc,
+            op,
+            lhs,
+            rhs,
+            expected,
+            defer_mismatch
+        )
     }
     else {
+        // A nested call can supply its own result hint. Do not let that
+        // hint bypass an unchecked operation in the other operand.
+        let scoped = match (lhs, rhs) {
+            (EIdent(_, _), _) | (_, EIdent(_, _)) => p2,
+            _ => if independent_pattern_value(lhs) || independent_pattern_value(rhs) {
+                p2
+            } else { unchecked_patterns(p2) },
+        };
         let operands = infer_integer_operands(
-            p2,
+            scoped,
             state,
             env,
             acc,
@@ -4087,7 +4105,7 @@ let require_call_arity (name: String) (expected: Int) (args: parser.Arguments): 
 }
 
 let infer_array_ns_call_expected
-    (p2: Program2)
+    (program: Program2)
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
@@ -4097,6 +4115,7 @@ let infer_array_ns_call_expected
 = {
     // Method syntax reaches here with the receiver prepended, so both
     // spellings share the same signature and validation.
+    let p2 = unchecked_patterns(program);
     if fn_name == "map" {
         require_call_arity("Array.map", 2, args);
         infer_array_map_expected(p2, state, env, acc, args.values[0], args.values[1], expected)
@@ -5642,7 +5661,7 @@ pub let builtin_methods (): Array[BuiltinMethod] = [
 ]
 
 let infer_method_call_expected
-    (p2: Program2)
+    (program: Program2)
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
@@ -5651,7 +5670,12 @@ let infer_method_call_expected
     (member_offset: Int)
     (args: parser.Arguments)
     (expected: Option[ITy]): InferResult
-=
+= {
+    // Built-in methods can infer the receiver before their arguments
+    // without going through the ordinary call's sibling checks.
+    let p2 = if Array.all(args.values, |arg| independent_pattern_value(arg.value)) {
+        program
+    } else { unchecked_patterns(program) };
     if method_name == "hash" {
         require_call_arity(".hash", 0, args);
         let r = infer_expr(p2, state, env, acc, receiver.value);
@@ -6084,6 +6108,7 @@ let infer_method_call_expected
                 ),
             }
         }
+}
 
 // `.len()`/`.push(v)`/`.set(i, v)` — arity-disambiguated (see `infer_
 // method_call`'s own call site), mirroring `interp/interp.plum`'s own
@@ -6385,7 +6410,7 @@ let infer_stmts
                 } else { NoPatternEdits };
                 let br = bind_pattern_ty(
                     PatternScope {
-                        program: p2,
+                        program: pattern_input_scope(p2, value),
                         env: env,
                         site: site
                     },
@@ -6985,9 +7010,9 @@ let infer_match_expected
         // enclosing statement -- would otherwise be reported against
         // whichever arm happened to be checked last.
         let here = current_err_offset(());
-        let sr = infer_expr(p2, state, env, acc, scrutinee);
+        let sr = infer_expr(unchecked_patterns(p2), state, env, acc, scrutinee);
         let ar = infer_match_arms(
-            p2,
+            pattern_input_scope(p2, scrutinee),
             sr.state,
             env,
             sr.subst,
