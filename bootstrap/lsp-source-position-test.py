@@ -1449,6 +1449,16 @@ def check_ambiguous_type_names(compiler):
             ('let demo () = |s| match s { Choice { n } if n == 1 => 0, _ => 1 }\n',
              choices, choices[:1]),
             ('let demo () = |s| match s { Choice { n } => n }\n', choices, choices),
+            ('let demo () = |s| !(match s { Choice { n } => n })\n', choices, []),
+            ('let demo () = |s| !(match s { Choice { n } => n == 1 })\n', choices, choices[:1]),
+            ('let demo () = |s| -(match s { Choice { n } => n })\n', choices, choices[:1]),
+            ('let demo () = |s| !{ let Choice { n } = s; n }\n', choices, []),
+            ('let accept[T] (f: (T) -> Bool): Unit = ()\n'
+             'let demo () = accept(|s| { let Choice { n } = s; n })\n', choices, []),
+            ('let accept[T] (f: (T) -> Int): Unit = ()\n'
+             'let demo () = accept(|s| { let Choice { n } = s; n })\n', choices, choices[:1]),
+            ('let demo () = |s| { let Choice { n } = s; n }\n', choices, choices),
+            ('let demo () = |s| { let Choice { n } = s; n == 1 }\n', choices, choices[:1]),
             ('let demo () = |s| { let Choice { n } = s; n + 1 }\n', choices, choices[:1]),
             ('let demo () = |s| { let Pair { n } = s; let t: right.Pair = s; n }\n', pairs, []),
             ('let demo () = |s| match s { Pair { n } => n, _ => "bad" }\n', pairs, []),

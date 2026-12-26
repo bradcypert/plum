@@ -1564,7 +1564,7 @@ let check_fn_body
     // reads fields from elements of that accumulator.
     let r = match expected {
         Some(ret) => infer_expr_for_return(p2, state, env, empty, def.body, ret),
-        None => infer_expr(p2, state, env, empty, def.body),
+        None => infer_expr_with_use(p2, state, env, empty, def.body, DirectResult),
     };
     let ret_ty = subst_apply(r.subst, Option.unwrap_or(expected, r.ty));
     let checked = match expected {
@@ -1826,7 +1826,9 @@ pub let infer_expr
     (acc: Subst)
     (e: parser.PExpr): InferResult
 =
-    infer_expr_with_use(p2, state, env, acc, e, DirectResult)
+    // Most expression callers can impose further constraints. Only a known
+    // result position or a checked consumer can justify a qualification.
+    infer_expr_with_use(p2, state, env, acc, e, UnverifiedResult)
 
 let infer_expr_with_use
     (p2: Program2)
@@ -1883,7 +1885,7 @@ let infer_expr_inner
                 receiver: receiver
             }
         ),
-        EBlock(block) => infer_block(p2, state, env, acc, block),
+        EBlock(block) => infer_block(p2, state, env, acc, block, consumer),
         EIf(cond, then_branch, else_branch) => infer_if(
             p2,
             state,
@@ -1948,7 +1950,7 @@ let infer_expr_inner
         EUnsafe(block) => {
             let was = UNSAFE.get();
             UNSAFE.set(true);
-            let r = infer_block(p2, state, env, acc, block);
+            let r = infer_block(p2, state, env, acc, block, consumer);
             UNSAFE.set(was);
             r
         },
@@ -1958,7 +1960,7 @@ let infer_expr_inner
         // backend to lift -- it captures its enclosing locals, which is
         // what a closure already knows how to do.
         ESpawn(block) => {
-            let r = infer_block(p2, state, env, acc, block);
+            let r = infer_block(p2, state, env, acc, block, UnverifiedResult);
             let body_ty = subst_apply(r.subst, r.ty);
             ir_leaf(
                 ITStruct("Task", [body_ty]),
@@ -2027,7 +2029,10 @@ let infer_closure
     };
     let inner = bind_params(env, params, tys, 0);
     note_scope(inner, scope.start, scope.end);
-    let r = infer_optional_expected_value(p2, state, inner, acc, body, expected, defer_mismatch);
+    let r = match expected {
+        Some(ret) => infer_expected_value(p2, state, inner, acc, body, ret, defer_mismatch),
+        None => infer_expr_with_use(p2, state, inner, acc, body, DirectResult),
+    };
     let s = match expected {
         Some(ret) if !defer_mismatch => constrain_operand(r.subst, r.ty, ret, "closure result: "),
         _ => r.subst,
@@ -2432,7 +2437,7 @@ let infer_unary_value
     (op: parser.UOp)
     (inner: parser.PExpr): InferResult
 =
-    infer_typed_unary(op, infer_expr(p2, state, env, acc, inner))
+    infer_typed_unary(op, infer_expr_with_use(p2, state, env, acc, inner, UnaryResult(op)))
 
 let infer_typed_unary (op: parser.UOp) (r: InferResult): InferResult =
     match op {
@@ -6167,14 +6172,15 @@ let infer_block
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (block: parser.PBlock): InferResult
+    (block: parser.PBlock)
+    (consumer: MatchResultUse): InferResult
 = {
-    let r = infer_stmts(p2, state, env, acc, block, 0, []);
+    let r = infer_stmts(p2, state, env, acc, block, consumer, 0, []);
     match block.tail {
         Some(t) => {
             // The tail's own position is the last entry in `starts`.
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
-            let tr = infer_expr(p2, r.state, r.env, r.subst, t);
+            let tr = infer_expr_with_use(p2, r.state, r.env, r.subst, t, consumer);
             ir_leaf(tr.ty, tr.subst, tr.state, TBlockE(TBlock {
                 stmts: r.tstmts,
                 tail: Some(tr.texpr),
@@ -6223,6 +6229,7 @@ let infer_stmts
     (env: TyEnv)
     (acc: Subst)
     (block: parser.PBlock)
+    (consumer: MatchResultUse)
     (i: Int)
     (tstmts: Array[TStmt]): StmtsResult
 = {
@@ -6273,10 +6280,10 @@ let infer_stmts
                     ),
                     None => match value {
                         EMatch(_, _, _, _) => {
-                            let consumer = if i + 1 == block.stmts.len() {
-                                match_initializer_use(pattern, block.tail)
+                            let use_site = if i + 1 == block.stmts.len() {
+                                match_initializer_use(pattern, block.tail, consumer)
                             } else { UnverifiedResult };
-                            infer_expr_with_use(p2, state, env, acc, value, consumer)
+                            infer_expr_with_use(p2, state, env, acc, value, use_site)
                         },
                         _ => infer_expr(p2, state, env, acc, value),
                     },
@@ -6301,7 +6308,7 @@ let infer_stmts
                     },
                 };
                 let site = if i + 1 == block.stmts.len() {
-                    SinglePattern(checked.ty, pattern, block.tail)
+                    SinglePattern(checked.ty, pattern, block.tail, consumer)
                 } else { NoPatternEdits };
                 let br = bind_pattern_ty(
                     PatternScope {
@@ -6330,6 +6337,7 @@ let infer_stmts
                     br.env,
                     br.subst,
                     block,
+                    consumer,
                     i + 1,
                     tstmts.push(TSLet(br.pattern, r.texpr))
                 )
@@ -6373,13 +6381,23 @@ let infer_stmts
                     env,
                     s2,
                     block,
+                    consumer,
                     i + 1,
                     tstmts.push(TSAssign(name, r.texpr))
                 )
             },
             SExpr(e) => {
                 let r = infer_expr(p2, state, env, acc, e);
-                infer_stmts(p2, r.state, env, r.subst, block, i + 1, tstmts.push(TSExpr(r.texpr)))
+                infer_stmts(
+                    p2,
+                    r.state,
+                    env,
+                    r.subst,
+                    block,
+                    consumer,
+                    i + 1,
+                    tstmts.push(TSExpr(r.texpr))
+                )
             },
         }
     }
@@ -6451,7 +6469,7 @@ let infer_if_expected
             defer_mismatch,
             false
         ),
-        None => infer_block(p2, cr.state, env, s1, then_branch)
+        None => infer_block(p2, cr.state, env, s1, then_branch, UnverifiedResult)
     };
     match else_branch {
         Some(e) => {
@@ -6518,7 +6536,7 @@ let infer_for
                 ITInt
             );
             check_loop_pattern(br.pattern);
-            let bodyr = infer_block(p2, br.state, br.env, br.subst, body);
+            let bodyr = infer_block(p2, br.state, br.env, br.subst, body, UnverifiedResult);
             ir_leaf(
                 ITUnit,
                 bodyr.subst,
@@ -6554,7 +6572,7 @@ let infer_for
                 elem
             );
             check_loop_pattern(br.pattern);
-            let bodyr = infer_block(p2, br.state, br.env, br.subst, body);
+            let bodyr = infer_block(p2, br.state, br.env, br.subst, body, UnverifiedResult);
             ir_leaf(ITUnit, bodyr.subst, bodyr.state, TForArray(br.pattern, ir.texpr, bodyr.texpr))
         },
     }

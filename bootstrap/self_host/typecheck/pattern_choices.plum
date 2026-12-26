@@ -4,12 +4,14 @@ use parser;
 // Keep the original input type and remaining arms available to the edit check.
 enum MatchResultUse {
     DirectResult,
+    ExpectedResult(ITy),
+    UnaryResult(parser.UOp),
     OperandResult(parser.BOp, parser.PExpr),
     UnverifiedResult
 }
 
 enum PatternSite {
-    SinglePattern(ITy, parser.PPattern, Option[parser.PExpr]),
+    SinglePattern(ITy, parser.PPattern, Option[parser.PExpr], MatchResultUse),
     MatchPatterns(ITy, Array[parser.MatchArmNode], Int, Option[ITy], MatchResultUse),
     NoPatternEdits
 }
@@ -45,10 +47,21 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): B
     let probe = PatternProbe { program: scope.program, bindings: ref(tyenv_empty(()).bindings) };
     match scope.site {
         NoPatternEdits => false,
-        SinglePattern(ty, pattern, tail) => match check_pattern_choice(probe, acc, pattern, ty) {
-            Some(s) => !has_unresolved_type(subst_apply(s, ty)) && match tail {
-                Some(body) => Option.is_some(pattern_body_type(scope, probe, state, s, body)),
-                None => true,
+        SinglePattern(ty, pattern, tail, consumer) => match check_pattern_choice(
+            probe,
+            acc,
+            pattern,
+            ty
+        ) {
+            Some(s) => {
+                let result = match tail {
+                    Some(body) => pattern_body_type(scope, probe, state, s, body),
+                    None => Some(ITUnit),
+                };
+                !has_unresolved_type(subst_apply(s, ty)) && match result {
+                    Some(actual) => match_result_fits(scope, state, s, actual, consumer),
+                    None => false,
+                }
             },
             None => false,
         },
@@ -100,6 +113,18 @@ let match_result_fits
     match consumer {
         DirectResult => true,
         UnverifiedResult => false,
+        ExpectedResult(want) => Option.is_some(choice_unify(acc, actual, want)),
+        UnaryResult(op) => {
+            let ty = subst_apply(acc, actual);
+            match op {
+                UNot => ty == ITBool,
+                UBitNot => Option.is_some(integer_kind(ty)),
+                UNeg => ty == ITFloat || match integer_kind(ty) {
+                    Some(kind) => integer_spec(kind).signed,
+                    None => false,
+                },
+            }
+        },
         OperandResult(op, other) => {
             let check = LiteralCheck {
                 program: scope.program,
@@ -126,13 +151,17 @@ let comparable_pattern_type (ctx: TyContext) (op: parser.BOp) (ty: ITy): Bool =
             && Option.is_none(first_handle_within(ctx, ty, []))
     }
 
-let match_initializer_use (pattern: parser.PPattern) (tail: Option[parser.PExpr]): MatchResultUse =
+let match_initializer_use
+    (pattern: parser.PPattern)
+    (tail: Option[parser.PExpr])
+    (consumer: MatchResultUse): MatchResultUse
+=
     match (pattern, tail) {
         (PIdent(name, _), Some(EBinary(op, EIdent(left, _), rhs))) if left == name =>
             OperandResult(op, rhs),
         (PIdent(name, _), Some(EBinary(op, lhs, EIdent(right, _)))) if right == name =>
             OperandResult(op, lhs),
-        (PIdent(name, _), Some(EIdent(result, _))) if result == name => DirectResult,
+        (PIdent(name, _), Some(EIdent(result, _))) if result == name => consumer,
         _ => UnverifiedResult,
     }
 

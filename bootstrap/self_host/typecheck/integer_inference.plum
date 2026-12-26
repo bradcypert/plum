@@ -287,7 +287,7 @@ let infer_expected_block
     (defer_mismatch: Bool)
     (contextual_tail: Bool): InferResult
 = {
-    let r = infer_stmts(p2, state, env, acc, block, 0, []);
+    let r = infer_stmts(p2, state, env, acc, block, ExpectedResult(expected), 0, []);
     match block.tail {
         Some(t) => {
             set_stmt_pos(block_start_at(block.starts, block.stmts.len()));
@@ -462,7 +462,7 @@ let infer_global_initializer
             def.body,
             resolve_ann_seen(p2.ctx, p2.current, [], ann)
         ),
-        None => infer_expr(p2, state, tyenv_empty(()), acc, def.body),
+        None => infer_expr_with_use(p2, state, tyenv_empty(()), acc, def.body, DirectResult),
     };
     // Retain the annotation's constraints before resolving ambiguous shifts.
     // A mismatch is reported by the existing global declaration checks.
