@@ -2,9 +2,15 @@ use parser;
 
 // A pattern may be nested inside a tuple, another field or an alternative.
 // Keep the original input type and remaining arms available to the edit check.
+enum MatchResultUse {
+    DirectResult,
+    OperandResult(parser.BOp, parser.PExpr),
+    UnverifiedResult
+}
+
 enum PatternSite {
     SinglePattern(ITy, parser.PPattern, Option[parser.PExpr]),
-    MatchPatterns(ITy, Array[parser.MatchArmNode], Int, Option[ITy]),
+    MatchPatterns(ITy, Array[parser.MatchArmNode], Int, Option[ITy], MatchResultUse),
     NoPatternEdits
 }
 
@@ -46,7 +52,7 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): B
             },
             None => false,
         },
-        MatchPatterns(ty, arms, start, expected) => {
+        MatchPatterns(ty, arms, start, expected, consumer) => {
             let mut valid = Some(acc);
             let mut result = expected;
             for i in start..arms.len() {
@@ -73,13 +79,62 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): B
                     None => (),
                 };
             };
-            match valid {
-                Some(s) => !has_unresolved_type(subst_apply(s, ty)),
-                None => false,
+            match (valid, result) {
+                (Some(s), Some(actual)) => !has_unresolved_type(subst_apply(s, ty))
+                    && match_result_fits(scope, state, s, actual, consumer),
+                _ => false,
             }
         },
     }
 }
+
+// An operand can constrain an unannotated match after its arms are checked.
+// Use that constraint for the edit only, without changing inference order.
+let match_result_fits
+    (scope: PatternScope)
+    (state: FreshState)
+    (acc: Subst)
+    (actual: ITy)
+    (consumer: MatchResultUse): Bool
+=
+    match consumer {
+        DirectResult => true,
+        UnverifiedResult => false,
+        OperandResult(op, other) => {
+            let check = LiteralCheck {
+                program: scope.program,
+                env: scope.env,
+                state: ref(state),
+                subst: acc
+            };
+            let ty = subst_apply(acc, actual);
+            let fits = if integer_arithmetic(op) {
+                Option.is_some(integer_kind(ty)) || ty == ITFloat
+            }
+            else if is_equality_op(op) || is_ordered_op(op) {
+                comparable_pattern_type(scope.program.ctx, op, ty)
+            }
+            else { false };
+            fits && Option.is_some(check_literal_value(check, other, ty))
+        },
+    }
+
+let comparable_pattern_type (ctx: TyContext) (op: parser.BOp) (ty: ITy): Bool =
+    if is_ordered_op(op) { !is_known_unordered(ty) }
+    else {
+        Option.is_none(first_equality_barrier(ctx, ty, []))
+            && Option.is_none(first_handle_within(ctx, ty, []))
+    }
+
+let match_initializer_use (pattern: parser.PPattern) (tail: Option[parser.PExpr]): MatchResultUse =
+    match (pattern, tail) {
+        (PIdent(name, _), Some(EBinary(op, EIdent(left, _), rhs))) if left == name =>
+            OperandResult(op, rhs),
+        (PIdent(name, _), Some(EBinary(op, lhs, EIdent(right, _)))) if right == name =>
+            OperandResult(op, lhs),
+        (PIdent(name, _), Some(EIdent(result, _))) if result == name => DirectResult,
+        _ => UnverifiedResult,
+    }
 
 // Check only expressions with a verifiable type in the candidate's scope.
 let pattern_body_type
@@ -98,7 +153,9 @@ let pattern_body_type
     match body {
         EBinary(op, lhs, rhs) if is_equality_op(op) || is_ordered_op(op) =>
             match (literal_value_type(check, lhs), literal_value_type(check, rhs)) {
-                (Some(a), Some(b)) if a == b && !is_known_unordered(a) => Some(ITBool),
+                (Some(a), Some(b)) if a == b && comparable_pattern_type(scope.program.ctx, op, a) => Some(
+                    ITBool
+                ),
                 _ => None,
             },
         ETuple(items) if Array.is_empty(items) => Some(ITUnit),

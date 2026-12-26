@@ -137,7 +137,8 @@ let infer_expected_with_context
                 start,
                 close,
                 Some(expected),
-                defer_mismatch
+                defer_mismatch,
+                DirectResult
             ),
             EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, Some(expected)),
             ESelect(arms, _) => infer_select(
@@ -393,6 +394,7 @@ let infer_integer_operands
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
+    (op: parser.BOp)
     (lhs: parser.PExpr)
     (rhs: parser.PExpr)
     (expected: Option[ITy])
@@ -402,15 +404,11 @@ let infer_integer_operands
         && (Option.is_none(expected) || defer_mismatch) {
             // Only inference order changes; TBinary retains source evaluation
             // order. Never re-infer either operand or duplicate its references.
-            let right = infer_optional_expected_value(
-                p2,
-                state,
-                env,
-                acc,
-                rhs,
-                expected,
-                defer_mismatch
-            );
+            let right = if Option.is_none(expected) {
+                infer_expr_with_use(p2, state, env, acc, rhs, OperandResult(op, lhs))
+            } else {
+                infer_optional_expected_value(p2, state, env, acc, rhs, expected, defer_mismatch)
+            };
             let left = infer_expected(p2, right.state, env, right.subst, lhs, right.ty);
             IntegerOperands {
                 left: left,
@@ -421,15 +419,11 @@ let infer_integer_operands
                 }
             }
         } else {
-            let left = infer_optional_expected_value(
-                p2,
-                state,
-                env,
-                acc,
-                lhs,
-                expected,
-                defer_mismatch
-            );
+            let left = if Option.is_none(expected) {
+                infer_expr_with_use(p2, state, env, acc, lhs, OperandResult(op, rhs))
+            } else {
+                infer_optional_expected_value(p2, state, env, acc, lhs, expected, defer_mismatch)
+            };
             let seeded = seed_expected_result(left.subst, left.ty, expected);
             let right = infer_expected(
                 p2,

@@ -1826,10 +1826,20 @@ pub let infer_expr
     (acc: Subst)
     (e: parser.PExpr): InferResult
 =
-    if !REFERENCES_ON.get() { infer_expr_inner(p2, state, env, acc, e) }
+    infer_expr_with_use(p2, state, env, acc, e, DirectResult)
+
+let infer_expr_with_use
+    (p2: Program2)
+    (state: FreshState)
+    (env: TyEnv)
+    (acc: Subst)
+    (e: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
+=
+    if !REFERENCES_ON.get() { infer_expr_inner(p2, state, env, acc, e, consumer) }
     else {
         let path = err_path(());
-        let r = infer_expr_inner(p2, state, env, acc, e);
+        let r = infer_expr_inner(p2, state, env, acc, e, consumer);
         note_expression_reference(p2, path, env, e, r.texpr);
         r
     }
@@ -1839,7 +1849,8 @@ let infer_expr_inner
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (e: parser.PExpr): InferResult
+    (e: parser.PExpr)
+    (consumer: MatchResultUse): InferResult
 =
     match e {
         EInt(v, offset) => ir_leaf(ITInt, acc, state, TInt(integer_literal_value(v, offset))),
@@ -1882,7 +1893,7 @@ let infer_expr_inner
             then_branch,
             else_branch
         ),
-        EMatch(scrutinee, arms, close, start) => infer_match(
+        EMatch(scrutinee, arms, close, start) => infer_match_expected(
             p2,
             state,
             env,
@@ -1890,7 +1901,10 @@ let infer_expr_inner
             scrutinee,
             arms,
             start,
-            close
+            close,
+            None,
+            false,
+            consumer
         ),
         EFor(pattern, iter, body) => infer_for(p2, state, env, acc, pattern, iter, body),
         EStructLit(path, fields, spread, close) => infer_struct_lit_expected(
@@ -2486,6 +2500,7 @@ let infer_binary_expected
             state,
             env,
             acc,
+            op,
             lhs,
             rhs,
             expected,
@@ -6256,7 +6271,15 @@ let infer_stmts
                         value,
                         resolve_ann_seen(p2.ctx, p2.current, p2.generics, t)
                     ),
-                    None => infer_expr(p2, state, env, acc, value),
+                    None => match value {
+                        EMatch(_, _, _, _) => {
+                            let consumer = if i + 1 == block.stmts.len() {
+                                match_initializer_use(pattern, block.tail)
+                            } else { UnverifiedResult };
+                            infer_expr_with_use(p2, state, env, acc, value, consumer)
+                        },
+                        _ => infer_expr(p2, state, env, acc, value),
+                    },
                 };
                 let vty = subst_apply(r.subst, r.ty);
                 let checked = match ann {
@@ -6824,18 +6847,6 @@ let infer_deferred_value
         want => infer_expected_value(p2, state, env, acc, value, want, true),
     }
 
-let infer_match
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (scrutinee: parser.PExpr)
-    (arms: Array[parser.MatchArmNode])
-    (start: Int)
-    (close: Int): InferResult
-=
-    infer_match_expected(p2, state, env, acc, scrutinee, arms, start, close, None, false)
-
 let infer_match_expected
     (p2: Program2)
     (state: FreshState)
@@ -6846,7 +6857,8 @@ let infer_match_expected
     (start: Int)
     (close: Int)
     (expected: Option[ITy])
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 =
     if Array.is_empty(arms) {
         // Every lowered match branches to its first arm. Enforce the
@@ -6872,6 +6884,7 @@ let infer_match_expected
             expected,
             expected,
             defer_mismatch,
+            consumer,
             []
         );
         set_stmt_pos(here);
@@ -7246,6 +7259,7 @@ let infer_match_arms
     (result_ty: Option[ITy])
     (expected: Option[ITy])
     (defer_mismatch: Bool)
+    (consumer: MatchResultUse)
     (tarms: Array[TArm]): ArmsResult
 =
     if i >= arms.len() {
@@ -7274,7 +7288,7 @@ let infer_match_arms
         let scope = PatternScope {
             program: p2,
             env: env,
-            site: MatchPatterns(scrutinee_ty, arms, i, result_ty)
+            site: MatchPatterns(scrutinee_ty, arms, i, result_ty, consumer)
         };
         let br = bind_pattern_ty(scope, state, acc, env, arms[i].pattern, scrutinee_ty);
         if REFERENCES_ON.get() {
@@ -7332,6 +7346,7 @@ let infer_match_arms
             Some(result.ty),
             expected,
             defer_mismatch,
+            consumer,
             tarms.push(TArm {
                 pattern: br.pattern,
                 guard: gr.tguard,
