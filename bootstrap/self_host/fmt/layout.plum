@@ -39,14 +39,29 @@ let format_layout
     (kept: Array[lexer.TokenRange]): String
 = {
     let input = layout_source(src, kept);
-    let expanded = restore_kept(path, input, expand_layout(path, input, original));
-    let indented = restore_kept(path, input, format_once(path, expanded));
+    let indented = restore_kept(path, input, expand_and_indent(path, input, original));
     restore_kept(path, input, format_width_kept(path, indented, kept))
 }
 
-// Finish with the parser and its structural working set before indentation
-// or width layout starts allocating its own token stream.
-let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSource): String = {
+// Release the expansion's token stream before the width pass starts.
+let expand_and_indent (path: String) (input: LayoutSource) (original: lexer.LexedSource): String = {
+    let expanded = expand_layout(path, input, original);
+    let text = restore_kept(path, input, expanded.text);
+    match expanded.lexed {
+        Some(lexed) => indent_layout(path, text, lexed),
+        None => format_once(path, text),
+    }
+}
+
+// The token stream is reusable only when the rendered gaps preserve
+// token boundaries and no protected text needs restoring.
+struct Expanded {
+    text: String,
+    lexed: Option[lexer.LexedSource]
+}
+
+// Finish with the parser and its structural working set before indentation.
+let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSource): Expanded = {
     let spacing = normalize_gaps(path, input, original);
     let normalized = spacing.text;
     let lexed = spacing.lexed;
@@ -65,7 +80,7 @@ let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSou
         newline: if normalized.contains("\r\n") { "\r\n" } else { "\n" }
     };
     expand_items(x, items, 0);
-    render_expansion(x)
+    render_expansion(x, input.kept.is_empty())
 }
 
 // Index braces, parentheses and brackets once so nested records and types
@@ -321,11 +336,16 @@ let expand_record (x: Expansion) (open: Int) (compact: Int): Unit =
 
 // Resolve anchors in source order, including those inside unchanged runs.
 // Only a changed break interrupts the pending source bytes.
-let render_expansion (x: Expansion): String = {
+let render_expansion (x: Expansion) (can_reuse: Bool): Expanded = {
+    let mut reuse = can_reuse;
     let bytes = x.source.as_bytes();
     let mut anchors: Map[Int, Int] = Map.new(());
     let mut indent = 0;
     let mut gap_byte = 0;
+    let mut shift = 0;
+    let mut starts = x.lexed.starts;
+    let mut ends = x.lexed.ends;
+    let mut tokens = x.lexed.tokens;
     let mut run_start = 0;
     let mut parts: Array[String] = [];
     for i in 0..x.lexed.tokens.len() {
@@ -356,8 +376,28 @@ let render_expansion (x: Expansion): String = {
                     let run = lexer.source_byte_text(bytes, run_start, gap_byte);
                     parts = parts.push(run).push(gap);
                     run_start = token_byte;
+                    // A grouped LF can change comment boundaries when rewritten.
+                    if reuse {
+                        if has_grouped_lf(bytes, gap_byte, token_byte) {
+                            reuse = false;
+                        }
+                        else {
+                            shift = shift + lexer.source_units_in(gap.as_bytes(), 0, gap.len())
+                                - (offset - previous_end);
+                        };
+                    };
                 };
             },
+        };
+        if reuse && shift != 0 {
+            starts = starts.set(i, x.lexed.starts[i] + shift);
+            ends = ends.set(i, x.lexed.ends[i] + shift);
+            match x.lexed.tokens[i] {
+                TokInterpStr(pieces) => {
+                    tokens = tokens.set(i, lexer.shift_interpolation(pieces, shift));
+                },
+                _ => (),
+            };
         };
         // Blocks, arms and records all anchor their breaks at an opening brace.
         if x.lexed.tokens[i] == TokLBrace {
@@ -365,16 +405,33 @@ let render_expansion (x: Expansion): String = {
         };
         gap_byte = lexer.advance_source_units(bytes, token_byte, x.lexed.ends[i] - offset);
     };
-    if parts.is_empty() { x.source } else {
+    let text = if parts.is_empty() { x.source } else {
         parts.push(lexer.source_byte_text(bytes, run_start, bytes.len())).concat_all()
+    };
+    let shifted = if reuse {
+        Some(lexer.LexedSource {
+            tokens: tokens,
+            starts: starts,
+            ends: ends
+        })
     }
+    else { None };
+    Expanded { text: text, lexed: shifted }
+}
+
+let has_grouped_lf (bytes: Bytes) (start: Int) (end: Int): Bool = {
+    let lf = next_lf_byte(bytes, start, end);
+    if lf == end { false }
+    else if lexer.source_ascii_at(bytes, lf) != 10 { true }
+    else { has_grouped_lf(bytes, lf + 1, end) }
 }
 
 pub let test_expansion_preserves_runs_and_nested_anchors (): Unit = {
     let raw = Bytes.from_array([10, 128]);
     let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
     let prefix = "let f () = call(\r\n    {";
-    let literal = "let x = \"a${grouped_lf}b\"; // note\r\n";
+    let interp = "$".concat("{1 + 2}");
+    let literal = "let x = \"a${grouped_lf}b${interp}\"; // note\r\n";
     let tail = "\r\n) // tail\r\n  ";
     let src = prefix.concat(" ").concat(literal)
         .concat(" { let y = 2; y + x } },\r\n    { let z = 3; z }").concat(tail);
@@ -383,8 +440,20 @@ pub let test_expansion_preserves_runs_and_nested_anchors (): Unit = {
         .concat("\r\n    {\r\n        let z = 3;\r\n        z\r\n    }").concat(tail);
     for text in [src, expected] {
         let input = layout_source(text, []);
-        assert_eq(expand_layout("<test>", input, lexer.tokenize_spanned(text)), expected);
+        let expanded = expand_layout("<test>", input, lexer.tokenize_spanned(text));
+        assert_eq(expanded.text, expected);
+        assert_eq(expanded.lexed, Some(lexer.tokenize_spanned(expected)));
     };
+}
+
+pub let test_expansion_relexes_changed_grouped_comment (): Unit = {
+    let grouped = lexer.source_byte_text(Bytes.from_array([10, 128]), 0, 2);
+    let src = "let a=1// note${grouped}\rlet b=2";
+    let input = layout_source(src, []);
+    let expanded = expand_layout("<test>", input, lexer.tokenize_spanned(src));
+    assert(expanded.lexed.is_none());
+    let blank = "\n".repeat(100000).as_bytes();
+    assert(!has_grouped_lf(blank, 0, blank.len()));
 }
 
 let trailing_indent (gap: String): Int = {

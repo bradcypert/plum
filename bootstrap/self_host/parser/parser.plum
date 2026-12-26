@@ -692,13 +692,18 @@ let doc_run
     if end < first { acc }
     else {
         let start = doc_line_start(bytes, first, end);
-        let text = String.trim(lexer.source_byte_text(bytes, start, end));
-        // Skip only the token's own indentation. An earlier blank line
-        // separates the declaration from any preceding doc comments.
-        if final_line && text == "" { doc_run(bytes, first, start - 1, false, acc) }
-        else if String.starts_with(text, "///") {
-            doc_run(bytes, first, start - 1, false, acc.push(strip_doc_marker(text)))
-        } else { acc }
+        // A raw LF can be grouped with continuation bytes. Its suffix
+        // cannot start a doc line or be passed to the UTF-8 trimmer.
+        if start > first && start < end && lexer.source_ascii_at(bytes, start - 1) != 10 { acc }
+        else {
+            let text = String.trim(lexer.source_byte_text(bytes, start, end));
+            // Skip only the token's own indentation. An earlier blank line
+            // separates the declaration from any preceding doc comments.
+            if final_line && text == "" { doc_run(bytes, first, start - 1, false, acc) }
+            else if String.starts_with(text, "///") {
+                doc_run(bytes, first, start - 1, false, acc.push(strip_doc_marker(text)))
+            } else { acc }
+        }
     }
 
 // `/// text` -> `text`, and a bare `///` -> "". One space after the
