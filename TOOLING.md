@@ -46,15 +46,18 @@ It includes the written name in `data.name` and the required and supplied
 type argument counts in `data.expected` and `data.actual`. It links to the
 declaration when source is available.
 `AMBIGUOUS_TYPE_NAME` underlines the bare type name in an annotation,
-native record type argument, struct literal or update. It includes the spelling in `data.name` and
-the visible qualified names in sorted order in `data.candidates`. Each
+native record type argument, struct literal, update or named struct pattern.
+It includes the spelling in `data.name` and the visible qualified names in
+sorted order in `data.candidates`. Each
 navigable declaration has a related location. The editor offers a separate
 replacement for each candidate that resolves in this file and fits the
 type arguments and use site. A file-local alias can supply the qualifier
 when the canonical path is shadowed. For a literal or update, Plum checks
 the supplied fields, their visibility and types, dotted paths, overlapping
-writes and the spread base. When it cannot verify a choice, it keeps the
-declaration link and omits the edit.
+writes and the spread base. A named pattern uses the matched value's type
+first. When the name is still ambiguous, a qualification must fit that type
+and the written field patterns. When Plum cannot verify a choice, it keeps
+the declaration link and omits the edit.
 `UNRESOLVED_NAME` includes the identifier spelling in `data.name` and the
 lookup kind in `data.kind`. The kind is `variable` for a value lookup and
 `function` for a bare call. A type lookup uses `type` and underlines the

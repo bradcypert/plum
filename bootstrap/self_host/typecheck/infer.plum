@@ -6517,7 +6517,7 @@ let infer_struct_lit_expected
     (expected: Option[ITy]): InferResult
 = {
     let name = rewrite_type_path(parser.join_dot(path.segments));
-    let identity = select_type_name(p2.ctx, p2.current, name, AtLiteral(
+    let identity = select_type_name(p2.ctx, p2.current, name, WithChoices(
         path,
         |candidate|
             literal_choice(p2, state, env, acc, candidate, fields0, spread, expected)
@@ -7470,7 +7470,18 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PStruct(["Pair"], [], true)]) {
+        match or_pattern_category([
+            PStruct(
+                parser.TypeName {
+                    segments: ["Pair"],
+                    source_path: "",
+                    start: -1,
+                    end: -1
+                },
+                [],
+                true
+            )
+        ]) {
             OrStructural => true,
             _ => false
         }
@@ -7800,7 +7811,13 @@ let bind_variant_pattern
         // `exec_corpus/refs`), so this checker has to as well.
         None => match (
             if path.len() >= 2 { None } else {
-                struct_by_scrutinee(p2.ctx, p2.current, subst_apply(acc, scrutinee_ty), tag)
+                struct_by_scrutinee(
+                    p2.ctx,
+                    p2.current,
+                    subst_apply(acc, scrutinee_ty),
+                    tag,
+                    Unpositioned
+                )
             }
         ) {
             Some(info) => {
@@ -7868,17 +7885,21 @@ let struct_by_scrutinee
     (ctx: TyContext)
     (current: String)
     (scrutinee_ty: ITy)
-    (name: String): Option[StructInfo]
-=
-    match scrutinee_ty {
-        ITStruct(sname, _) => match find_struct(ctx, sname) {
-            Some(info) => if bare_type_name_of(info.name) == name { Some(info) } else {
-                best_struct(ctx, current, name)
-            },
-            None => best_struct(ctx, current, name),
-        },
-        _ => best_struct(ctx, current, name),
+    (name: String)
+    (lookup: TypeLookup): Option[StructInfo]
+= {
+    let matched = match scrutinee_ty {
+        ITStruct(sname, _) if bare_type_name_of(sname) == name => find_struct(ctx, sname),
+        _ => None,
+    };
+    match matched {
+        Some(info) => Some(info),
+        None => Option.and_then(
+            select_type_name(ctx, current, name, lookup),
+            |identity| find_struct(ctx, identity)
+        ),
     }
+}
 
 let bare_type_name_of (qname: String): String = parser.bare_type_name(qname)
 
@@ -7886,27 +7907,30 @@ let bare_type_name_of (qname: String): String = parser.bare_type_name(qname)
 // it overrides the scrutinee, exactly as `resolve_pattern_variant` has
 // it for a variant. Naming the wrong struct should report the mismatch,
 // not be quietly corrected to the right one.
-let resolve_pattern_struct
-    (p2: Program2)
-    (acc: Subst)
-    (scrutinee_ty: ITy)
-    (path: Array[String]): Option[StructInfo]
-=
-    if path.len() >= 2 { best_struct(p2.ctx, p2.current, rewrite_type_path(parser.join_dot(path))) }
-    else { struct_by_scrutinee(p2.ctx, p2.current, subst_apply(acc, scrutinee_ty), path[0]) }
-
 let bind_struct_pattern
     (p2: Program2)
     (state: FreshState)
     (acc: Subst)
     (env: TyEnv)
-    (path: Array[String])
+    (path: parser.TypeName)
     (field_pats: Array[parser.FieldPatternNode])
     (rest: Bool)
     (scrutinee_ty: ITy): BindResult
 = {
-    let name = parser.join_dot(path);
-    match resolve_pattern_struct(p2, acc, scrutinee_ty, path) {
+    let name = parser.join_dot(path.segments);
+    let ty = subst_apply(acc, scrutinee_ty);
+    let selected = if path.segments.len() >= 2 {
+        best_struct(p2.ctx, p2.current, rewrite_type_path(name))
+    } else {
+        struct_by_scrutinee(
+            p2.ctx,
+            p2.current,
+            ty,
+            name,
+            WithChoices(path, |identity| pattern_choice(p2, state, acc, ty, identity, field_pats))
+        )
+    };
+    match selected {
         Some(info) => {
             check_struct_named(p2.ctx, p2.current, info.name);
             let fr = fresh_list(state, info.generics.len());

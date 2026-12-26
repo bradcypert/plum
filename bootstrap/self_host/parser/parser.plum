@@ -142,15 +142,25 @@ pub struct CallArgument {
     pub contextual_literal: Bool
 }
 
-// A literal can need the consumer's type for qualification even when no
-// fixed-width integer needs contextual inference. Follow only result positions.
+// A closure's parameter type can resolve a named pattern before fallback lookup.
+let has_named_pattern (pattern: PPattern): Bool = match pattern {
+    PStruct(_, _, _) => true,
+    PTuple(items) | PVariant(_, items, _) | POr(items) => Array.any(items, has_named_pattern),
+    _ => false,
+}
+
+// A literal or pattern can need the consumer's type for qualification even
+// when no fixed-width integer needs contextual inference.
 pub let has_contextual_literal (e: PExpr): Bool = match e {
     EStructLit(_, _, _, _) => true,
     EClosure(_, body, _) => has_contextual_literal(body),
-    EBlock(block) | EUnsafe(block) => Option.unwrap_or(
-        Option.map(block.tail, has_contextual_literal),
-        false
-    ),
+    EBlock(block) | EUnsafe(block) => Array.any(
+        block.stmts,
+        |stmt| match stmt {
+            SLet(_, pattern, _, _) => has_named_pattern(pattern),
+            _ => false,
+        }
+    ) || Option.unwrap_or(Option.map(block.tail, has_contextual_literal), false),
     EArray(items) | ETuple(items) => Array.any(items, has_contextual_literal),
     EField(receiver, _, _) => has_contextual_literal(receiver),
     ECall(_, _, _, _, contextual) => contextual,
@@ -158,7 +168,10 @@ pub let has_contextual_literal (e: PExpr): Bool = match e {
     EPipe(lhs, rhs, _) => lhs.contextual_literal || has_contextual_literal(rhs),
     EIf(_, yes, no) => has_contextual_literal(EBlock(yes))
         || Option.unwrap_or(Option.map(no, has_contextual_literal), false),
-    EMatch(_, arms, _, _) => Array.any(arms, |arm| has_contextual_literal(arm.body)),
+    EMatch(_, arms, _, _) => Array.any(
+        arms,
+        |arm| has_named_pattern(arm.pattern) || has_contextual_literal(arm.body)
+    ),
     ESelect(arms, _) => Array.any(arms, |arm| has_contextual_literal(arm.body)),
     _ => false,
 }
@@ -289,7 +302,7 @@ pub enum PPattern {
     PTuple(Array[PPattern]),
     // The constructor's offset also locates positional struct patterns.
     PVariant(Array[String], Array[PPattern], Int),
-    PStruct(Array[String], Array[FieldPatternNode], Bool),
+    PStruct(TypeName, Array[FieldPatternNode], Bool),
     POr(Array[PPattern]),
 }
 
@@ -1920,7 +1933,7 @@ let parse_path_shaped_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult
                 }
             }
         },
-        TokLBrace => parse_struct_pattern(tokens, path_r.next_pos, path_r.value),
+        TokLBrace => parse_struct_pattern(tokens, path_r.next_pos, type_name_at(pos, path_r)),
         _ => PatResult {
             value: PVariant(path_r.value, [], offset_at(pos)),
             next_pos: path_r.next_pos
@@ -1928,7 +1941,7 @@ let parse_path_shaped_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult
     }
 }
 
-let parse_struct_pattern (tokens: Array[lexer.Token]) (pos: Int) (path: Array[String]): PatResult = {
+let parse_struct_pattern (tokens: Array[lexer.Token]) (pos: Int) (path: TypeName): PatResult = {
     let open = pos + 1;
     let dotdot_b = bump_if(tokens, open, TokDotDot);
     if dotdot_b.matched {
@@ -3679,7 +3692,7 @@ pub let render_pattern (p: PPattern): String = match p {
     ),
     PStruct(path, fields, has_rest) => {
         let base = Array.concat(
-            ["struct", join_dot(path)],
+            ["struct", join_dot(path.segments)],
             Array.map(fields, |f| render_field_pattern(f))
         );
         let parts = if has_rest { base.push("..") } else { base };

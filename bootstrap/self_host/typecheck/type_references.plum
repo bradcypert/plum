@@ -13,9 +13,15 @@ let note_pattern_type_references
     if cursor < 0 { cursor }
     else {
         match source {
-            PStruct(parts, fields, _) => match typed {
+            PStruct(name, fields, _) => match typed {
                 TPStruct(identity, checked) => {
-                    let next = note_pattern_type_site(path, parts, parts, identity, cursor);
+                    let next = note_pattern_type_site(
+                        path,
+                        name.segments,
+                        name.segments,
+                        identity,
+                        cursor
+                    );
                     note_pattern_type_children(
                         path,
                         Array.map(fields, |f| f.pattern),

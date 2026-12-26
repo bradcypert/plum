@@ -1377,12 +1377,14 @@ def check_ambiguous_type_names(compiler):
             "left": 'let caption (): String = "é😀" pub struct Shade { pub value: Int }\r\n'
                     'pub struct Box[T] { pub value: T }\r\n'
                     'pub struct Pair { pub n: Int, pub label: String }\r\n'
+                    'pub struct Wrap { pub tag: Option[Int], pub coords: (Int, Bool), pub id: U8 }\r\n'
                     'pub struct Cell { pub x: Int, pub y: Int }\r\n'
                     'pub struct View[T] { pub item: Cell, pub value: T }\r\n'
                     'pub extern "C" struct Header { pub id: U32 }\r\n',
             "right": 'pub enum Shade { Dark }\n'
                      'pub enum Box { Empty }\n'
                      'pub struct Pair { pub n: Int, pub label: String }\n'
+                     'pub struct Wrap { pub tag: Option[String], pub coords: (Bool, Int), pub id: Int }\n'
                      'pub struct Cell { pub x: Int, y: Int }\n'
                      'pub struct View[T] { pub item: Cell, pub value: T }\n'
                      'pub extern "C" struct Header { other: U32 }\n',
@@ -1405,6 +1407,7 @@ def check_ambiguous_type_names(compiler):
         pairs = ["left.Pair", "right.Pair"]
         cells = ["left.Cell", "right.Cell"]
         views = ["left.View", "right.View"]
+        wraps = ["left.Wrap", "right.Wrap"]
         cases = (
             ('let caption (): String = "😀" let demo (x: Array[Shade]): Unit = ()\r\n',
              shades, shades),
@@ -1422,6 +1425,48 @@ def check_ambiguous_type_names(compiler):
             ("let align = NativeLayout.align_of[Header]()\n", headers, headers[:2]),
             ('let off = NativeLayout.offset_of[Header]("id")\n', headers, headers[:1]),
             ('let off = NativeLayout.offset_of[Header]("other")\n', headers, []),
+            ('let demo () = |s| match s { Wrap { tag: Some(1) } => 0, _ => 1 }\n', wraps, wraps[:1]),
+            ('let demo () = |s| match s { Wrap { tag: Some("ok") } => 0, _ => 1 }\n', wraps, wraps[1:]),
+            ('let demo () = |s| match s { Wrap { tag: Some(1, 2) } => 0 }\n', wraps, []),
+            ('let demo () = |s| match s { Wrap { coords: (true, 1) } => 0 }\n', wraps, wraps[1:]),
+            ('let demo () = |s| match s { Wrap { coords: (1, true, 2) } => 0 }\n', wraps, []),
+            ('let demo () = |s| match s { Wrap { id: 256 } => 0 }\n', wraps, wraps[1:]),
+            ('let demo () = |s| match s { Wrap { id: 1 | 2 } => 0 }\n', wraps, wraps),
+            ('let demo () = |s| match s { Wrap { id: 1 | false } => 0 }\n', wraps, []),
+            ('let demo[T] (s: T): Int = match s { Pair { n } => n }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n } => n }\n', pairs, pairs),
+            ('let demo () = |s| { let Pair { n, .. } = s; n }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair {} => 1 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { .. } => 1 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Cell { y: value } => value }\n', cells, cells[:1]),
+            ('let demo () = |s| match s { Pair { missing } => 0 }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n: true } => 0, _ => 1 }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n: 1, label: "ok" } => 0, _ => 1 }\n',
+             pairs, pairs),
+            ('let demo () = |s| match s { Shade { value } => value }\n', shades, shades[:1]),
+            ('let demo () = |s| match s { Header { value } => value }\n', headers, []),
+            ('let demo () = |s| match s { Header { .. } => 1 }\n', headers, headers[2:]),
+            ('use right as left;\nuse left as l;\nlet demo () = |s| match s { Cell { y } => y }\n',
+             cells, ["l.Cell"]),
+            ('let demo () = |s| match s { (1, Pair { n }) => n, _ => 0 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { n } => n, _ => 0 }\n', pairs, pairs),
+            ('let demo (s: Int): Int = match s { Pair { n } => n }\n', pairs, []),
+            ('let demo (s: (Int, Int)): Int = match s { (x, Pair { n }) => n }\n', pairs, []),
+            ('let demo () = |s| match s { Pair { n: _ } => 0 }\n', pairs, pairs),
+            ('let demo () = |s| match s { Pair { n: "bad" } => 0 }\n', pairs, []),
+            ('let demo () = |s| match s { Box { value: 1 } => 0, _ => 1 }\n', boxes, boxes[:1]),
+            ('let demo () = |s| match s { Box { value } => value }\n', boxes, []),
+            ('let demo () = |s| match s { View { item: Cell { y } } => y }\n', views, []),
+            ('let demo () = |s| match s { View { item: Cell { y }, value: 1 } => y }\n',
+             views, views[:1]),
+            ('let demo () = |s| match s { View { item: Cell { x }, value: 1 } => x }\n',
+             views, views),
+            ('let demo () = |s| match s { View { item: Cell { x: false }, value: 1 } => 0 }\n',
+             views, []),
+            ('let demo () = |s| match s { View { item: right.Cell { x }, value: 1 } => x }\n',
+             views, views[1:]),
+            ('let caption (): String = "é😀" let demo () = |s| match s {\r\n'
+             '    Pair { n, .. } => n\r\n}\r\n', pairs, pairs),
             ('let caption (): String = "😀" let demo () = Shade { value: 1 }\r\n', shades, shades[:1]),
             ("use right as left;\nuse left as l;\nlet demo () = Shade { value: 1 }\n",
              shades, ["l.Shade"]),
@@ -1563,6 +1608,18 @@ def check_ambiguous_type_batch(compiler, project, scratch, paths, definitions, c
             "textDocument": {**document, "text": clean, "version": 0}
         })
         assert check_disk(clean, 0) == []
+        for source in (
+            'let demo (s: left.Pair): Int = match s { Pair { n } => n }\n',
+            'let demo (s: right.Pair): Int = { let Pair { n } = s; n }\n',
+            'let demo (): (right.Pair) -> Int = |s| match s { Pair { n } => n }\n',
+            'let demo (): (left.Pair) -> Int = |s| { let Pair { n } = s; n }\n',
+            'let use_pair (f: (left.Pair) -> Int): Unit = ()\n'
+            'let demo () = use_pair(|s| match s { Pair { n } => n })\n',
+            'let demo (s: left.View[Int]): Int = match s { View { item: Cell { y } } => y }\n',
+        ):
+            assert check_disk(source, 0) == []
+        [wrong] = check_disk('let demo (s: left.Pair): Int = match s { right.Pair { n } => n }\n', 1)
+        assert 'left.Pair != right.Pair' in wrong['message'], wrong
         [handle] = check_disk("let demo () = third.Shade {}\n", 1)
         assert "handle Shade cannot be built" in handle["message"], handle
         path.write_bytes(clean.encode())

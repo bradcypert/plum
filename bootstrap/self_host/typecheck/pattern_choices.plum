@@ -1,0 +1,137 @@
+use parser;
+
+// A qualification can constrain a fresh scrutinee, but cannot change a
+// declared type parameter. Keep the candidate's bindings private.
+let pattern_choice
+    (p2: Program2)
+    (state: FreshState)
+    (acc: Subst)
+    (scrutinee: ITy)
+    (identity: String)
+    (fields: Array[parser.FieldPatternNode]): Bool
+=
+    match find_struct(p2.ctx, identity) {
+        Some(info) if !info.is_handle && type_is_visible(p2.current, info.module, info.is_pub) => {
+            let args = fresh_list(state, info.generics.len()).tys;
+            let ty = ITStruct(info.name, args);
+            let valid = Option.and_then(
+                choice_unify(acc, ty, scrutinee),
+                |s| check_pattern_fields(p2, s, info, args, fields)
+            );
+            match valid {
+                Some(s) => !has_unresolved_type(subst_apply(s, ty)),
+                None => false,
+            }
+        },
+        _ => false,
+    }
+
+// Named patterns can omit fields. Check each written field in order so
+// constraints on a shared type argument apply to subsequent subpatterns.
+let check_pattern_fields
+    (p2: Program2)
+    (acc: Subst)
+    (info: StructInfo)
+    (args: Array[ITy])
+    (fields: Array[parser.FieldPatternNode]): Option[Subst]
+= {
+    let mut result = Some(acc);
+    for field in fields {
+        match result {
+            Some(s) => {
+                result = match find_field_template(info.fields, field.name) {
+                    Some(declared) if type_is_visible(p2.current, info.module, declared.is_pub) =>
+                        check_pattern_choice(
+                            p2,
+                            s,
+                            field.pattern,
+                            instantiate_template(info.generics, args, declared.ty)
+                        ),
+                    _ => None,
+                };
+            },
+            None => (),
+        };
+    };
+    result
+}
+
+let check_pattern_choice
+    (p2: Program2)
+    (acc: Subst)
+    (pattern: parser.PPattern)
+    (expected: ITy): Option[Subst]
+= {
+    let ty = subst_apply(acc, expected);
+    match pattern {
+        PIdent(_, _) | PWildcard => Some(acc),
+        PInt(text, _) => check_literal_integer(acc, text, ty),
+        PFloat(_) => choice_unify(acc, ITFloat, ty),
+        PBool(_) => choice_unify(acc, ITBool, ty),
+        PStr(_) => choice_unify(acc, ITStr, ty),
+        PTuple(items) => match ty {
+            ITTuple(types) => check_pattern_items(p2, acc, items, types),
+            _ => None,
+        },
+        PStruct(path, fields, _) => match ty {
+            ITStruct(owner, args) => {
+                let name = parser.join_dot(path.segments);
+                let matches = if path.segments.len() == 1 { parser.bare_type_name(owner) == name }
+                else { rewrite_type_path_at(path.source_path, name) == owner };
+                match find_struct(p2.ctx, owner) {
+                    Some(info) if matches && !info.is_handle
+                        && type_is_visible(p2.current, info.module, info.is_pub) =>
+                        check_pattern_fields(p2, acc, info, args, fields),
+                    _ => None,
+                }
+            },
+            _ => None,
+        },
+        PVariant(parts, items, _) => match ty {
+            ITEnum(owner, args) => {
+                let tag = parts[parts.len() - 1];
+                let prefix = parser.join_dot(Array.slice(parts, 0, parts.len() - 1));
+                let matches = parts.len() == 1 || rewrite_type_path(prefix) == owner;
+                match find_enum(p2.ctx, owner) {
+                    Some(info) if matches && type_is_visible(p2.current, info.module, info.is_pub) =>
+                        match find_variant_in(p2.ctx, owner, tag) {
+                            Some(v) => check_pattern_items(
+                                p2,
+                                acc,
+                                items,
+                                Array.map(
+                                    v.payload,
+                                    |t| instantiate_template(v.enum_generics, args, t)
+                                )
+                            ),
+                            None => None,
+                        },
+                    _ => None,
+                }
+            },
+            _ => None,
+        },
+        // Binding alternatives require a separate agreement check.
+        POr(items) if or_pattern_category(items) == OrLiteral =>
+            check_pattern_items(p2, acc, items, Array.map(items, |_item| ty)),
+        _ => None,
+    }
+}
+
+let check_pattern_items
+    (p2: Program2)
+    (acc: Subst)
+    (items: Array[parser.PPattern])
+    (types: Array[ITy]): Option[Subst]
+= {
+    let mut result = if items.len() == types.len() { Some(acc) } else { None };
+    for i in 0..items.len() {
+        match result {
+            Some(s) => {
+                result = check_pattern_choice(p2, s, items[i], types[i]);
+            },
+            None => (),
+        };
+    };
+    result
+}
