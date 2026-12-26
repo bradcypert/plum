@@ -263,7 +263,8 @@ let infer_expected_closure
                 scope,
                 ptys,
                 expected_ret,
-                defer_mismatch || !fixed
+                defer_mismatch || !fixed,
+                UnverifiedResult
             )
         },
         _ => infer_expected_value(
@@ -668,20 +669,27 @@ let infer_inline_callee
     (acc: Subst)
     (callee: parser.PExpr)
     (arity: Int)
-    (supplied: Int)
+    (arguments: Array[parser.CallArgument])
     (expected: Option[ITy]): InferResult
-=
+= {
+    let params = fresh_list(state, arity);
+    let supplied = arguments.len();
+    let call = PatternCall {
+        env: env,
+        params: params.tys,
+        arguments: arguments
+    };
+    let scoped = Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 };
     match expected {
-        None => infer_expr(p2, state, env, acc, callee),
+        None => infer_expr_with_use(scoped, state, env, acc, callee, DirectResult),
         Some(want) => {
-            let params = fresh_list(state, arity);
             let result = fresh(params.state);
             let call_result = if supplied > 0 && supplied < arity {
                 ITFunction(Array.slice(params.tys, supplied, arity), result.ty)
             } else { result.ty };
             let seeded = seed_expected_result(acc, call_result, Some(want));
             infer_expected_value(
-                p2,
+                scoped,
                 result.state,
                 env,
                 seeded,
@@ -691,6 +699,7 @@ let infer_inline_callee
             )
         },
     }
+}
 
 let check_integer_negation (subst: Subst) (operand: ITy): Unit =
     match subst_apply(subst, operand) {

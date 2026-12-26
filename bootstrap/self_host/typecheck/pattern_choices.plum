@@ -22,6 +22,32 @@ struct PatternScope {
     site: PatternSite
 }
 
+// An inline closure is checked before its arguments. Retain their caller
+// scope for candidate checks without inferring arguments a second time.
+struct PatternCall {
+    env: TyEnv,
+    params: Array[ITy],
+    arguments: Array[parser.CallArgument]
+}
+
+let pattern_call_fits
+    (program: Program2)
+    (state: FreshState)
+    (acc: Subst)
+    (call: PatternCall): Option[Subst]
+= {
+    let count = call.arguments.len();
+    let check = LiteralCheck {
+        program: program,
+        env: call.env,
+        state: ref(state),
+        subst: acc
+    };
+    // A partial call leaves parameters for a later application to constrain.
+    if count != call.params.len() { None }
+    else { check_literal_values(check, Array.map(call.arguments, |arg| arg.value), call.params) }
+}
+
 let pattern_choice
     (scope: PatternScope)
     (state: FreshState)
@@ -33,20 +59,25 @@ let pattern_choice
         Some(info) if !info.is_handle => {
             let fresh = fresh_list(state, info.generics.len());
             // Unification rejects a rigid parameter and isolates candidate bindings.
-            match choice_unify(acc, ITStruct(identity, fresh.tys), scrutinee) {
-                Some(s) => check_pattern_site(scope, s, fresh.state),
-                None => false,
-            }
+            let initial = choice_unify(acc, ITStruct(identity, fresh.tys), scrutinee);
+            let mut valid = Option.and_then(initial, |s| check_pattern_site(scope, s, fresh.state));
+            for call in scope.program.pattern_calls {
+                valid = Option.and_then(
+                    valid,
+                    |s| pattern_call_fits(scope.program, fresh.state, s, call)
+                );
+            };
+            Option.is_some(valid)
         },
         _ => false,
     }
 
 struct PatternProbe { program: Program2, bindings: Ref[Array[EnvBinding]] }
 
-let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): Bool = {
+let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): Option[Subst] = {
     let probe = PatternProbe { program: scope.program, bindings: ref(tyenv_empty(()).bindings) };
     match scope.site {
-        NoPatternEdits => false,
+        NoPatternEdits => None,
         SinglePattern(ty, pattern, tail, consumer) => match check_pattern_choice(
             probe,
             acc,
@@ -58,12 +89,13 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): B
                     Some(body) => pattern_body_type(scope, probe, state, s, body),
                     None => Some(ITUnit),
                 };
-                !has_unresolved_type(subst_apply(s, ty)) && match result {
-                    Some(actual) => match_result_fits(scope, state, s, actual, consumer),
-                    None => false,
+                match result {
+                    Some(actual) if !has_unresolved_type(subst_apply(s, ty))
+                        && match_result_fits(scope, state, s, actual, consumer) => Some(s),
+                    _ => None,
                 }
             },
-            None => false,
+            None => None,
         },
         MatchPatterns(ty, arms, start, expected, consumer) => {
             let mut valid = Some(acc);
@@ -93,9 +125,9 @@ let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): B
                 };
             };
             match (valid, result) {
-                (Some(s), Some(actual)) => !has_unresolved_type(subst_apply(s, ty))
-                    && match_result_fits(scope, state, s, actual, consumer),
-                _ => false,
+                (Some(s), Some(actual)) if !has_unresolved_type(subst_apply(s, ty))
+                    && match_result_fits(scope, state, s, actual, consumer) => Some(s),
+                _ => None,
             }
         },
     }
