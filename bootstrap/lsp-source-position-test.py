@@ -1855,9 +1855,10 @@ def check_ambiguous_type_names(compiler):
             ('let demo () = |s| match s { Some(Mark(n)) => n, _ => 0 }\n', marks, marks[:1]),
             ('let demo () = |s| match s { Reset() => 1, _ => 0 }\n', resets, resets[1:]),
         )
-        for start in range(0, len(variants), 10):
+        # Each candidate can start a compiler check, including an alias retry.
+        for start in range(0, len(variants), 5):
             check_ambiguous_name_batch(compiler, project, scratch, paths, definitions,
-                                       variants[start:start + 10], "AMBIGUOUS_VARIANT")
+                                       variants[start:start + 5], "AMBIGUOUS_VARIANT")
 
 
 def check_ambiguous_name_controls(code, check_disk, change, clean):
