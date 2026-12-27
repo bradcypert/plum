@@ -1823,6 +1823,10 @@ def check_ambiguous_type_names(compiler):
             ('let demo () = [Ready, left.Zulu.Ready]\n', ready, ready[1:2]),
             ('let demo () = Ready.to_string()\n', ready, ready),
             ('let demo (left: Int) = Ready\n', ready, ready[2:]),
+            ('use left as l;\nlet demo (left: Int) = Ready\n',
+             ready, ["l.Amber.Ready", "l.Zulu.Ready", "right.Alpha.Ready"]),
+            ('use left as l;\nlet demo () = Mark(1)\n', marks, marks[:1]),
+            ('use left as l;\nlet demo (left: Int) = Mark("text")\n', marks, marks[1:]),
             # left.Zulu.Ready would typecheck as a field read, not the variant.
             ('let demo (left: Shadow) = Ready\n'
              'struct Fake { pub Ready: Int } struct Shadow { pub Zulu: Fake }\n', ready, ready[2:]),

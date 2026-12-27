@@ -215,21 +215,20 @@ let variant_fix
     ValidateVariants(validate) if diagnostic.navigable_source_path(location.path)
         && (Option.is_none(arity) || arity == Some(candidate.payload.len())) => {
             let owner = parser.display_type_name(candidate.enum_name);
-            match candidate_spelling(location.path, owner, parser.bare_type_name(owner)) {
-                Some(written) => {
-                    let replacement = parser.qualify_type(written, tag);
-                    if validate(location, tag, replacement, candidate.enum_name) {
-                        Some(
-                            replacement_fix(
-                                location.start,
-                                location.start + String.char_len(tag),
-                                replacement
-                            )
-                        )
-                    } else { None }
-                },
-                None => None,
-            }
+            let spellings = candidate_spellings(location.path, owner, parser.bare_type_name(owner));
+            let choices = Array.map(spellings, |written| parser.qualify_type(written, tag));
+            let accepted = Array.find(
+                choices,
+                |replacement| validate(location, tag, replacement, candidate.enum_name)
+            );
+            Option.map(
+                accepted,
+                |replacement| replacement_fix(
+                    location.start,
+                    location.start + String.char_len(tag),
+                    replacement
+                )
+            )
         },
     _ => None,
 }
@@ -317,7 +316,7 @@ let fail_ambiguous_type
             if unique && diagnostic.navigable_source_path(source.source_path) && source.start >= 0
                 && source.end > source.start
                 && accepts(identity) {
-                    match candidate_spelling(source.source_path, identity, name) {
+                    match Array.first(candidate_spellings(source.source_path, identity, name)) {
                         Some(written) => {
                             fixes = fixes.push(replacement_fix(source.start, source.end, written));
                         },
@@ -338,29 +337,27 @@ let fail_ambiguous_type
 
 // Prefer the canonical spelling. A local alias can redirect it, in which
 // case an imported alias or explicit package path can still name the type.
-let candidate_spelling (file: String) (identity: String) (name: String): Option[String] = {
+let candidate_spellings (file: String) (identity: String) (name: String): Array[String] = {
     let valid = |written| Array.all(written.split("."), lexer.is_source_identifier)
         && rewrite_type_path_at(file, written) == identity;
-    if valid(identity) { Some(identity) }
-    else {
-        let mut choices = [];
-        for binding in USES.get() {
-            if binding.path == file {
-                let written = parser.qualify_type(binding.local, name);
-                if valid(written) {
-                    choices = choices.push(written);
-                };
-            };
-        };
-        let scope = PACKAGES.get();
-        for module_name in Map.keys(scope.qualified) {
-            let written = parser.qualify_type(module_name, name);
-            if valid(written) {
+    let mut choices = [];
+    for binding in USES.get() {
+        if binding.path == file {
+            let written = parser.qualify_type(binding.local, name);
+            if written != identity && valid(written) && !Array.contains(choices, written) {
                 choices = choices.push(written);
             };
         };
-        Array.first(Array.sort_string(choices))
-    }
+    };
+    let scope = PACKAGES.get();
+    for module_name in Map.keys(scope.qualified) {
+        let written = parser.qualify_type(module_name, name);
+        if written != identity && valid(written) && !Array.contains(choices, written) {
+            choices = choices.push(written);
+        };
+    };
+    let aliases = Array.sort_string(choices);
+    if valid(identity) { Array.concat([identity], aliases) } else { aliases }
 }
 
 let fail_unresolved_type
