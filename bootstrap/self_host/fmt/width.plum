@@ -88,8 +88,17 @@ let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange
 // each token/gap once; nested groups never rescan their entire contents.
 struct FlatLayout {
     columns: Array[Int],
-    hard: Array[Int],
+    // Token indices in source order, with at most one entry per token.
+    hard_boundaries: Array[Int],
     suffix: Array[Int]
+}
+
+// Find the last hard boundary before end and check whether it is in [start, end).
+let flat_has_hard_boundary (flat: FlatLayout) (start: Int) (end: Int): Bool = {
+    let boundaries = flat.hard_boundaries;
+    // offset_index returns index zero even if end precedes every boundary.
+    if start >= end || boundaries.is_empty() || boundaries[0] >= end { false }
+    else { boundaries[offset_index(boundaries, end - 1, 0, boundaries.len())] >= start }
 }
 
 // Flatten an uncommented line break using the same token rules as spacing.
@@ -111,7 +120,7 @@ let measure_flat_layout
     (closes: Map[Int, Int]): FlatLayout
 = {
     let columns = [0];
-    let hard = [0];
+    let hard_boundaries: Array[Int] = [];
     for i in 0..lexed.tokens.len() {
         let gap_start = width_gap_start(lexed, i);
         let gap_end = lexed.byte_starts[i];
@@ -131,10 +140,9 @@ let measure_flat_layout
         };
         let token_width = width_token_columns(source, lexed, i);
         columns = columns.push(columns[i] + gap_width + token_width);
-        hard = hard.push(
-            hard[i] + if comment || width_token_has_lf(source, lexed, i)
-                || expanded_brace { 1 } else { 0 }
-        );
+        if comment || width_token_has_lf(source, lexed, i) || expanded_brace {
+            hard_boundaries = hard_boundaries.push(i);
+        };
     };
     // Reserve trailing delimiters/separators too: a child ending at column
     // 100 must leave room for the enclosing call's `))` and statement `;`.
@@ -150,7 +158,7 @@ let measure_flat_layout
     };
     FlatLayout {
         columns: columns,
-        hard: hard,
+        hard_boundaries: hard_boundaries,
         suffix: suffix
     }
 }
@@ -174,7 +182,12 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
             flat.columns,
             [0, 1, 2, 3, 4, 5, 18 + extra, 19 + extra, 31 + extra, 32 + extra, 32 + extra]
         );
-        assert_eq(flat.hard, [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2]);
+        assert_eq(flat.hard_boundaries, [5, 7]);
+        assert(!flat_has_hard_boundary(flat, 0, 5));
+        assert(flat_has_hard_boundary(flat, 5, 6));
+        assert(!flat_has_hard_boundary(flat, 6, 7));
+        assert(flat_has_hard_boundary(flat, 6, 8));
+        assert(!flat_has_hard_boundary(flat, 8, 10));
         assert_eq(flat.suffix, [0, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
     }
 }
@@ -190,7 +203,7 @@ let flat_span_size
 = flat.columns[end] - flat.columns[start + 1] + width_token_columns(source, lexed, start)
 
 let flat_group (x: WidthLayout) (open: Int) (close: Int): Bool =
-    !kept_token(x.kept, open) && x.flat.hard[close + 1] == x.flat.hard[open + 1]
+    !kept_token(x.kept, open) && !flat_has_hard_boundary(x.flat, open + 1, close + 1)
         && !(
             x.lexed.tokens[open] == TokLBrace
                 && width_line_start(x.source, x.lexed.byte_starts[open])
@@ -233,7 +246,7 @@ let hugging_payload (x: WidthLayout) (open: Int) (close: Int): Int = {
     // on a fresh argument line, wrap the outer arguments and keep it whole.
     else if flat_group(x, payload, close - 1)
         && x.indent.get() + 4 + flat_group_size(x, payload, close - 1) <= 100 { -1 }
-    else if x.flat.hard[payload] != x.flat.hard[open + 1]
+    else if flat_has_hard_boundary(x.flat, open + 1, payload)
         || width_gap_has_comment(x.source, x.lexed, payload)
         || width_gap_has_comment(x.source, x.lexed, close) { -1 }
     else if x.column.get() + 1 + x.flat.columns[payload + 1] - x.flat.columns[open + 1]
@@ -605,7 +618,7 @@ let width_range
                 flat_span_size(x.source, x.flat, x.lexed, i, link)
                     + x.flat.suffix[x.lexed.tokens.len() - link]
             } else { 0 };
-            let multiline_link = link > i && x.flat.hard[link] != x.flat.hard[i + 1];
+            let multiline_link = link > i && flat_has_hard_boundary(x.flat, i + 1, link);
             let gap_len = if chain { x.lexed.byte_starts[i] - width_gap_start(x.lexed, i) } else {
                 0
             };
