@@ -7,12 +7,20 @@ enum MatchResultUse {
     ExpectedResult(ITy),
     // A local annotation identifies a type without proving later uses.
     DiagnosticResult(ITy),
+    // Keep the annotation for diagnostics and the downstream use for edit checks.
+    AnnotatedResult(ITy, MatchResultUse),
     UnaryResult(parser.UOp, MatchResultUse),
     OperandResult(parser.BOp, Option[parser.PExpr], TyEnv, MatchResultUse),
     ClosureResult(Array[ITy], MatchResultUse),
     InlineResult(MatchResultUse),
     UnverifiedResult
 }
+
+let result_type_hint (consumer: MatchResultUse): Option[ITy] =
+    match consumer {
+        ExpectedResult(ty) | DiagnosticResult(ty) | AnnotatedResult(ty, _) => Some(ty),
+        _ => None,
+    }
 
 enum PatternSite {
     SinglePattern(ITy, parser.PPattern, Option[parser.PExpr], MatchResultUse),
@@ -43,7 +51,8 @@ let pattern_input_scope (program: Program2) (input: parser.PExpr): Program2 =
 struct PatternScope {
     program: Program2,
     env: TyEnv,
-    site: PatternSite
+    site: PatternSite,
+    payload: Option[VariantPayloadSite]
 }
 
 // Closures can be checked before other arguments. Retain their caller
@@ -111,10 +120,19 @@ let pattern_choice
         }
     }
 
-struct PatternProbe { program: Program2, bindings: Ref[Array[EnvBinding]] }
+struct PatternProbe {
+    program: Program2,
+    bindings: Ref[Array[EnvBinding]],
+    // Only the diagnostic probe may infer an unconstrained structural head.
+    fresh: Option[Ref[FreshState]]
+}
 
 let check_pattern_site (scope: PatternScope) (acc: Subst) (state: FreshState): Option[Subst] = {
-    let probe = PatternProbe { program: scope.program, bindings: ref(tyenv_empty(()).bindings) };
+    let probe = PatternProbe {
+        program: scope.program,
+        bindings: ref(tyenv_empty(()).bindings),
+        fresh: None
+    };
     match scope.site {
         NoPatternEdits => None,
         SinglePattern(ty, pattern, tail, consumer) => match check_pattern_choice(
@@ -226,6 +244,7 @@ let match_result_fits
     match consumer {
         DirectResult => true,
         UnverifiedResult | DiagnosticResult(_) => false,
+        AnnotatedResult(_, outer) => match_result_fits(scope, state, acc, actual, outer),
         ExpectedResult(want) => !has_unresolved_type(subst_apply(acc, want))
             && Option.is_some(choice_unify(acc, actual, want)),
         // A call unwraps one closure. A returned closure is itself a value.
@@ -355,6 +374,88 @@ let check_pattern_fields
     result
 }
 
+// A head mismatch can occur before any of its children are bound. Probe
+// the head's own type to retain constraints from the children in the message.
+// The probe cannot change the substitution used by the actual checker.
+let reported_pattern_type
+    (program: Program2)
+    (state: FreshState)
+    (acc: Subst)
+    (pattern: parser.PPattern)
+    (ty: ITy): ITy
+=
+    if !has_unresolved_type(ty) { ty }
+    else {
+        let probe = PatternProbe {
+            program: program,
+            bindings: ref([]),
+            fresh: Some(ref(state))
+        };
+        match check_pattern_choice(probe, acc, pattern, ty) {
+            Some(s) => subst_apply(s, ty),
+            None => ty,
+        }
+    }
+
+let pattern_probe_vars (state: Ref[FreshState]) (count: Int): Array[ITy] = {
+    let fr = fresh_list(state.get(), count);
+    state.set(fr.state);
+    fr.tys
+}
+
+let pattern_probe_struct
+    (p2: Program2)
+    (state: Ref[FreshState])
+    (written: String): Option[ITy]
+=
+    Option.and_then(
+        select_type_name(p2.ctx, p2.current, written, Speculative),
+        |identity|
+            Option.map(
+                find_struct(p2.ctx, identity),
+                |info|
+                    ITStruct(info.name, pattern_probe_vars(state, info.generics.len()))
+            )
+    )
+
+let pattern_probe_head
+    (p2: Program2)
+    (state: Ref[FreshState])
+    (pattern: parser.PPattern): Option[ITy]
+=
+    match pattern {
+        PTuple(items, _) => Some(ITTuple(pattern_probe_vars(state, items.len()))),
+        PStruct(path, _, _, _) =>
+            pattern_probe_struct(
+                p2,
+                state,
+                rewrite_type_path_at(path.source_path, parser.join_dot(path.segments))
+            ),
+        PVariant(parts, _, _) => {
+            let tag = parts[parts.len() - 1];
+            let variant = if parts.len() >= 2 {
+                let prefix = parser.join_dot(Array.slice(parts, 0, parts.len() - 1));
+                let owner = select_type_name(
+                    p2.ctx,
+                    p2.current,
+                    rewrite_type_path(prefix),
+                    Speculative
+                );
+                Option.and_then(owner, |name| find_variant_in(p2.ctx, name, tag))
+            } else {
+                let candidates = preferred_variants(p2, tag);
+                if candidates.len() == 1 { Some(candidates[0]) } else { None }
+            };
+            match variant {
+                Some(v) => Some(
+                    ITEnum(v.enum_name, pattern_probe_vars(state, v.enum_generics.len()))
+                ),
+                None => if parts.len() == 1 { pattern_probe_struct(p2, state, tag) } else { None },
+            }
+        },
+        _ => None,
+    }
+
 let check_pattern_choice
     (probe: PatternProbe)
     (acc: Subst)
@@ -362,6 +463,25 @@ let check_pattern_choice
     (expected: ITy): Option[Subst]
 = {
     let ty = subst_apply(acc, expected);
+    let inferred = match (ty, probe.fresh) {
+        (ITVar(_), Some(state)) => pattern_probe_head(probe.program, state, pattern),
+        _ => None,
+    };
+    match inferred {
+        Some(head) => Option.and_then(
+            choice_unify(acc, head, ty),
+            |s| check_pattern_choice(probe, s, pattern, head)
+        ),
+        None => check_pattern_shape(probe, acc, pattern, ty),
+    }
+}
+
+let check_pattern_shape
+    (probe: PatternProbe)
+    (acc: Subst)
+    (pattern: parser.PPattern)
+    (ty: ITy): Option[Subst]
+=
     match pattern {
         PWildcard => Some(acc),
         PIdent(name, offset) => {
@@ -373,14 +493,14 @@ let check_pattern_choice
             Some(acc)
         },
         PInt(text, _) => check_literal_integer(acc, text, ty),
-        PFloat(_) => choice_unify(acc, ITFloat, ty),
-        PBool(_) => choice_unify(acc, ITBool, ty),
-        PStr(_) => choice_unify(acc, ITStr, ty),
-        PTuple(items) => match ty {
+        PFloat(_, _) => choice_unify(acc, ITFloat, ty),
+        PBool(_, _) => choice_unify(acc, ITBool, ty),
+        PStr(_, _) => choice_unify(acc, ITStr, ty),
+        PTuple(items, _) => match ty {
             ITTuple(types) => check_pattern_items(probe, acc, items, types),
             _ => None,
         },
-        PStruct(path, fields, _) => match ty {
+        PStruct(path, fields, _, _) => match ty {
             ITStruct(owner, args) => {
                 let name = parser.join_dot(path.segments);
                 let matches = if path.segments.len() == 1 { parser.bare_type_name(owner) == name }
@@ -451,7 +571,6 @@ let check_pattern_choice
         },
         POr(items) => check_pattern_alternatives(probe, acc, items, ty),
     }
-}
 
 let check_pattern_items
     (probe: PatternProbe)
@@ -479,7 +598,7 @@ let check_pattern_alternatives
     (items: Array[parser.PPattern])
     (ty: ITy): Option[Subst]
 = {
-    let inner = PatternProbe { program: probe.program, bindings: ref([]) };
+    let inner = PatternProbe { bindings: ref([]), ..probe };
     let mut shared: Array[EnvBinding] = [];
     let mut valid = Some(acc);
     for i in 0..items.len() {

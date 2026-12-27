@@ -2118,7 +2118,7 @@ let def_signature (def: parser.LetDefNode): String =
 // next to a hundred correct signatures.
 let render_sig_pattern (p: parser.PPattern): String =
     match p {
-        PTuple(elems) => "(".concat(sig_pattern_list(elems, 0, "")).concat(")"),
+        PTuple(elems, _) => "(".concat(sig_pattern_list(elems, 0, "")).concat(")"),
         _ => parser.render_pattern(p),
     }
 
@@ -3244,7 +3244,7 @@ let takes_no_args (params: Array[parser.ParamNode]): Bool =
     else {
         match params[0] {
             ParamPatternTy(pat, _, _) => match pat {
-                PTuple(elems) => Array.is_empty(elems),
+                PTuple(elems, _) => Array.is_empty(elems),
                 _ => false
             },
             _ => false,

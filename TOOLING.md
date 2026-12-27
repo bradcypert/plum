@@ -64,6 +64,11 @@ in `data.enumName`, and the payload counts in `data.expected` and
 missing, it underlines the closing `)` of a call or the tag in a pattern.
 If that call has no parentheses, Plum underlines the tag. The diagnostic
 links to the variant declaration when source is available.
+`VARIANT_PAYLOAD_TYPE_MISMATCH` reports the resolved enum and tag in
+`data.enumName` and `data.tag`, the one-based payload index in `data.payload`,
+and the checked types in `data.expected` and `data.actual`. It underlines
+the argument in a call or the mismatching subpattern in a pattern, and
+links to the variant declaration when source is available.
 `UNKNOWN_VARIANT` underlines the tag in a reference, constructor call
 or pattern when the qualifier, expected type or scrutinee identifies the
 enum. It includes `data.tag` and the resolved `data.enumName`. Close matches

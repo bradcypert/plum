@@ -173,6 +173,60 @@ let named_declaration_link
 let variant_qualification (candidate: VariantLookup) (tag: String): String =
     parser.qualify_type(parser.display_type_name(candidate.enum_name), tag)
 
+let variant_declaration_links
+    (variant: VariantLookup)
+    (tag: String): Array[diagnostic.RelatedLocation]
+=
+    match named_declaration_link(
+        variant_qualification(variant, tag),
+        type_declaration_location(variant.path, tag, variant.name_offset)
+    ) {
+        Some(link) => [link],
+        None => [],
+    }
+
+struct VariantPayloadOwner { variant: VariantLookup, tag: String }
+
+struct VariantPayloadSite { owner: VariantPayloadOwner, index: Int }
+
+let fail_variant_payload_type
+    (site: VariantPayloadSite)
+    (location: Option[diagnostic.Location])
+    (expected_ty: ITy)
+    (actual_ty: ITy): Unit
+= {
+    let owner = parser.display_type_name(site.owner.variant.enum_name);
+    let expected = diagnostic_type_name(render_ty(expected_ty));
+    let actual = diagnostic_type_name(render_ty(actual_ty));
+    let index = site.index + 1;
+    let qualified = variant_qualification(site.owner.variant, site.owner.tag);
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "VARIANT_PAYLOAD_TYPE_MISMATCH",
+        message: "${qualified} expects ${expected} for payload ${index}, but this payload is ${actual}",
+        location: location,
+        data: JsonObject([
+            JsonEntry { key: "tag", value: JsonString(site.owner.tag) },
+            JsonEntry { key: "enumName", value: JsonString(owner) },
+            JsonEntry { key: "payload", value: JsonNumber(index.to_float()) },
+            JsonEntry { key: "expected", value: JsonString(expected) },
+            JsonEntry { key: "actual", value: JsonString(actual) },
+        ]),
+        fixes: [],
+        related: variant_declaration_links(site.owner.variant, site.owner.tag)
+    })
+}
+
+let pattern_type_location (pattern: parser.PPattern): Option[diagnostic.Location] =
+    match pattern {
+        PInt(_, span) | PFloat(_, span) | PStr(_, span) | PBool(_, span)
+            | PTuple(_, span) | PStruct(_, _, _, span) => type_error_location(
+                span.start,
+                Some(span.end)
+            ),
+        PVariant(_, _, source) => type_error_location(source.span.start, Some(source.span.end)),
+        _ => type_error_location(current_err_offset(()), None),
+    }
+
 let fail_variant_arity
     (variant: VariantLookup)
     (tag: String)
@@ -180,10 +234,6 @@ let fail_variant_arity
     (message: String)
     (location: Option[diagnostic.Location]): Unit
 = {
-    let related = named_declaration_link(
-        variant_qualification(variant, tag),
-        type_declaration_location(variant.path, tag, variant.name_offset)
-    );
     fail_type_diagnostic(diagnostic.Diagnostic {
         code: "VARIANT_ARITY_MISMATCH",
         message: message,
@@ -198,10 +248,7 @@ let fail_variant_arity
             JsonEntry { key: "actual", value: JsonNumber(actual.to_float()) },
         ]),
         fixes: [],
-        related: match related {
-            Some(link) => [link],
-            None => [],
-        }
+        related: variant_declaration_links(variant, tag)
     })
 }
 
