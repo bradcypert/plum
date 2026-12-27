@@ -4033,6 +4033,7 @@ let infer_call_shapes
                                                     env,
                                                     acc,
                                                     method_name,
+                                                    member_offset,
                                                     args,
                                                     v,
                                                     expected
@@ -4113,6 +4114,7 @@ let infer_call_shapes
                                 env,
                                 acc,
                                 method_name,
+                                member_offset,
                                 args,
                                 v,
                                 expected
@@ -4853,6 +4855,7 @@ let infer_named_call
                             env,
                             acc,
                             name,
+                            offset,
                             args,
                             v,
                             expected
@@ -7710,14 +7713,14 @@ let bind_pattern_ty
             pattern: TPBool(v)
         },
         PTuple(elems) => bind_tuple_pattern(scope, state, acc, env, elems, scrutinee_ty),
-        PVariant(path, arg_pats, offset) => bind_variant_pattern(
+        PVariant(path, arg_pats, source) => bind_variant_pattern(
             scope,
             state,
             acc,
             env,
             path,
             arg_pats,
-            offset,
+            source,
             scrutinee_ty
         ),
         PStruct(path, field_pats, rest) => bind_struct_pattern(
@@ -7768,6 +7771,7 @@ let or_pattern_category_rest
 // disambiguate, plus mixed and empty lists that cannot take the literal
 // fast path.
 pub let test_or_pattern_categories (): Unit = {
+    let source = parser.VariantPatternSource { tag_offset: -1, payload_spans: [] };
     assert(
         match or_pattern_category([PInt("1", -1), PFloat(2.0), PStr("yes"), PBool(true)]) {
             OrLiteral => true,
@@ -7776,14 +7780,14 @@ pub let test_or_pattern_categories (): Unit = {
     );
     assert(
         match or_pattern_category(
-            [PVariant(["None"], [], -1), PVariant(["Some"], [PIdent("x", 0)], -1)]
+            [PVariant(["None"], [], source), PVariant(["Some"], [PIdent("x", 0)], source)]
         ) {
             OrTagShaped => true,
             _ => false
         }
     );
     assert(
-        match or_pattern_category([PVariant(["Pair"], [PWildcard, PWildcard], -1)]) {
+        match or_pattern_category([PVariant(["Pair"], [PWildcard, PWildcard], source)]) {
             OrTagShaped => true,
             _ => false
         }
@@ -7818,7 +7822,9 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PVariant(["None"], [], -1), POr([PVariant(["None"], [], -1)])]) {
+        match or_pattern_category(
+            [PVariant(["None"], [], source), POr([PVariant(["None"], [], source)])]
+        ) {
             OrStructural => true,
             _ => false
         }
@@ -8106,10 +8112,11 @@ let bind_variant_pattern
     (env: TyEnv)
     (path: Array[String])
     (arg_pats: Array[parser.PPattern])
-    (offset: Int)
+    (source: parser.VariantPatternSource)
     (scrutinee_ty: ITy): BindResult
 = {
     let p2 = scope.program;
+    let offset = source.tag_offset;
     let tag = path[path.len() - 1];
     match resolve_pattern_variant(p2, acc, scrutinee_ty, path, tag, offset, arg_pats.len()) {
         Some(v) => {
@@ -8127,8 +8134,13 @@ let bind_variant_pattern
                 |t| instantiate_template(v.enum_generics, fr.tys, t)
             );
             if arg_pats.len() != payload.len() {
-                fail_tc(
-                    "variant ${tag} has ${payload.len()} payload(s), pattern binds ${arg_pats.len()}"
+                let location = pattern_arity_location(source, payload.len(), tag);
+                fail_variant_arity(
+                    v,
+                    tag,
+                    arg_pats.len(),
+                    "variant ${tag} has ${payload.len()} payload(s), pattern binds ${arg_pats.len()}",
+                    location
                 )
             } else { () };
             let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, payload, 0, []);

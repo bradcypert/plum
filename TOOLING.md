@@ -58,6 +58,12 @@ writes and the spread base. A named pattern uses the matched value's type
 first. When the name is still ambiguous, a qualification must fit that type
 and the written field patterns. When Plum cannot verify a choice, it keeps
 the declaration link and omits the edit.
+`VARIANT_ARITY_MISMATCH` reports the tag in `data.tag`, the resolved enum
+in `data.enumName`, and the payload counts in `data.expected` and
+`data.actual`. It underlines the first extra payload. When a payload is
+missing, it underlines the closing `)` of a call or the tag in a pattern.
+If that call has no parentheses, Plum underlines the tag. The diagnostic
+links to the variant declaration when source is available.
 `UNKNOWN_VARIANT` underlines the tag in a reference, constructor call
 or pattern when the qualifier, expected type or scrutinee identifies the
 enum. It includes `data.tag` and the resolved `data.enumName`. Close matches

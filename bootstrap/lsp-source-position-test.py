@@ -198,6 +198,7 @@ def check(compiler):
     check_type_diagnostics(compiler)
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
+    check_variant_arity_diagnostics(compiler)
     check_type_arity_diagnostics(compiler)
     check_ambiguous_type_names(compiler)
     check_ambiguous_type_choices(compiler)
@@ -2330,7 +2331,6 @@ def check_call_arity_diagnostics(compiler):
              "let demo (): Int = Namespace.add(1)()\n", ")", 1, 0, "b: Int"),
             ("let demo (): Int = (|a: Int, remaining: Int| a + remaining)(1)()\n",
              ")", 1, 0, "remaining"),
-            ("enum State { Ready(Int) }\nlet demo (): State = Ready()\n", ")", 1, 0, None),
             ('let demo (): Unit = 42 |> println("extra")\n', "42", 1, 2, None),
             ('let demo (): Int = "abc".hash(42)\n', "42", 0, 1, None),
             ('let demo (): String = "a".concat()\n', ")", 2, 1, None),
@@ -2383,6 +2383,118 @@ def check_call_arity_diagnostics(compiler):
                         "location": {"uri": uri(path), "range": {
                             "start": diagnostic_position(source, param_start),
                             "end": diagnostic_position(source, param_end),
+                        }},
+                    }], editor
+
+            client.notify("didChange", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            assert client.request("shutdown") is None
+            client.send("exit")
+            client.proc.wait(timeout=10)
+            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait()
+
+
+def check_variant_arity_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-variant-arity-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        module = project / "events"
+        module.mkdir()
+        declaration = module / "events.plum"
+        definitions = 'let label (): String = "é😀"\r\npub enum Event[T] { Pair(T, T), Empty }\r\n'
+        declaration.write_bytes(definitions.encode())
+
+        local = "enum State { Ready(Int), Done }\n"
+        imported = "use events as e;\r\n"
+        clean = imported + "let demo (): e.Event[Int] = e.Event.Pair(1, 2)\r\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            (local + "let demo (): State = Ready()\n",
+             ")", "Ready", "State", 1, 0, path),
+            (local + "let demo () = Ready(1, 2 + 3)\n",
+             "2 + 3", "Ready", "State", 1, 2, path),
+            (imported + 'let demo (): e.Event[Int] = { let label = "😀"; e.Event.Pair(1) }\r\n',
+             ")", "Pair", "events.Event", 2, 1, declaration),
+            (imported + "let demo () = 1 |> e.Event.Pair\r\n",
+             "Pair", "Pair", "events.Event", 2, 1, declaration),
+            (imported + "let demo () = 42 |> e.Event.Empty\r\n",
+             "42", "Empty", "events.Event", 0, 1, declaration),
+            (imported + "let demo () = e.Event.Empty(e.Event.Pair(1, 2))\r\n",
+             "e.Event.Pair(1, 2)", "Empty", "events.Event", 0, 1, declaration),
+            (imported + "let demo () = Some(e.Event.Pair(1))\r\n",
+             "))", "Pair", "events.Event", 2, 1, declaration),
+            (local + "let demo (v: State): Int = match v { Ready => 1, Done => 0 }\n",
+             "Ready", "Ready", "State", 1, 0, path),
+            (imported + "let demo (v: e.Event[Int]): Int = match v { e.Event.Pair() => 1, _ => 0 }\r\n",
+             "Pair", "Pair", "events.Event", 2, 0, declaration),
+            (imported + 'let demo (v: e.Event[Int]): Int = { let label = "😀"; '
+             'match v { e.Event.Pair(x, y, (1, false)) => x, _ => 0 } }\r\n',
+             "(1, false)", "Pair", "events.Event", 2, 3, declaration),
+            (imported + "let demo (v: Option[e.Event[Int]]): Int = match v { Some(e.Event.Pair(x)) => x, _ => 0 }\r\n",
+             "Pair", "Pair", "events.Event", 2, 1, declaration),
+            (imported + "let demo (v: Option[e.Event[Int]]): Int = match v { Some(e.Event.Empty(_)) => 1, _ => 0 }\r\n",
+             "_)", "Empty", "events.Event", 0, 1, declaration),
+            ("let demo (): Option[Int] = Some()\n",
+             ")", "Some", "Option", 1, 0, None),
+        )
+        client = Client(compiler, scratch)
+        try:
+            client.request("initialize", {"capabilities": {
+                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+            }})
+            client.notify("didOpen", path, clean)
+            client.request("textDocument/formatting")
+            assert client.notifications[-1]["params"]["diagnostics"] == []
+            for source, marker, tag, owner, expected, actual, declared in cases:
+                start = source.rindex(marker)
+                # Include the following token in the marker for nested delimiters.
+                highlighted = marker[0] if marker in ("))", "_)") else marker
+                end = start + len(highlighted)
+                client.notify("didChange", path, source)
+                client.request("textDocument/formatting")
+                [editor] = client.notifications[-1]["params"]["diagnostics"]
+                assert editor["code"] == "VARIANT_ARITY_MISMATCH", editor
+                assert editor["data"] == {
+                    "tag": tag, "enumName": owner, "expected": expected, "actual": actual,
+                }, editor
+                assert editor["range"] == {
+                    "start": diagnostic_position(source, start), "end": diagnostic_position(source, end),
+                }, (source, editor)
+                assert path.read_bytes() == clean.encode()
+
+                path.write_bytes(source.encode())
+                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+                path.write_bytes(clean.encode())
+                for field in ("code", "data", "message"):
+                    assert report[field] == editor[field], report
+                location = report["location"]
+                assert (location["start"], location["end"]) == (start, end), (source, report)
+                if declared is None:
+                    assert "related" not in report and "relatedInformation" not in editor
+                else:
+                    text = source if declared == path else definitions
+                    tag_start = text.index(tag)
+                    tag_end = tag_start + len(tag)
+                    message = f"{owner}.{tag} declared here"
+                    [related] = report["related"]
+                    assert related["message"] == message, related
+                    related_loc = related["location"]
+                    related_path = bytes.fromhex(related_loc["pathHex"]).replace(b"\\", b"/")
+                    assert related_path.endswith(f"/project/{declared.relative_to(project).as_posix()}".encode()), related
+                    assert (related_loc["start"], related_loc["end"]) == (tag_start, tag_end), related
+                    assert editor["relatedInformation"] == [{
+                        "message": message,
+                        "location": {"uri": uri(declared), "range": {
+                            "start": diagnostic_position(text, tag_start),
+                            "end": diagnostic_position(text, tag_end),
                         }},
                     }], editor
 

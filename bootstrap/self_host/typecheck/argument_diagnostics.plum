@@ -117,6 +117,15 @@ let call_argument_location (arg: parser.CallArgument): Option[diagnostic.Locatio
         None => argument_location(arg.value),
     }
 
+let call_arity_location
+    (args: parser.Arguments)
+    (expected: Int)
+    (fallback: Option[diagnostic.Location]): Option[diagnostic.Location]
+=
+    if args.values.len() > expected { call_argument_location(args.values[expected]) }
+    else if args.close >= 0 { type_error_location(args.close, Some(args.close + 1)) }
+    else { fallback }
+
 let fail_call_arity
     (message: String)
     (expected: Int)
@@ -125,9 +134,11 @@ let fail_call_arity
 = {
     let actual = args.values.len();
     let missing = actual < expected;
-    let location = if !missing { call_argument_location(args.values[expected]) }
-    else if args.close >= 0 { type_error_location(args.close, Some(args.close + 1)) }
-    else { type_error_location(current_err_offset(()), None) };
+    let location = call_arity_location(
+        args,
+        expected,
+        type_error_location(current_err_offset(()), None)
+    );
     fail_type_diagnostic(diagnostic.Diagnostic {
         code: "CALL_ARITY_MISMATCH",
         message: message,
@@ -140,6 +151,19 @@ let fail_call_arity
         related: if missing { parameter_note(parameter_declaration(source, actual)) } else { [] }
     })
 }
+
+let pattern_arity_location
+    (source: parser.VariantPatternSource)
+    (expected: Int)
+    (tag: String): Option[diagnostic.Location]
+=
+    if expected < source.payload_spans.len() {
+        let span = source.payload_spans[expected];
+        if span.start >= 0 && span.end > span.start {
+            type_error_location(span.start, Some(span.end))
+        }
+        else { identifier_error_location(tag, source.tag_offset) }
+    } else { identifier_error_location(tag, source.tag_offset) }
 
 let argument_type_data (index: Int) (expected: String) (actual: String): JsonValue = JsonObject([
     JsonEntry { key: "argument", value: JsonNumber((index + 1).to_float()) },
