@@ -1864,8 +1864,8 @@ let infer_expr_inner
         EFloat(v) => ir_leaf(ITFloat, acc, state, TFloat(v)),
         EStr(v) => ir_leaf(ITStr, acc, state, TStr(v)),
         EBool(v) => ir_leaf(ITBool, acc, state, TBool(v)),
-        EIdent(name, off) => infer_ident(p2, state, env, acc, name, off),
-        ETuple(elems) => infer_tuple(p2, state, env, acc, elems),
+        EIdent(name, off) => infer_ident(p2, state, env, acc, name, off, consumer),
+        ETuple(elems) => infer_tuple(p2, state, env, acc, elems, consumer),
         EUnary(op, inner) => infer_unary(p2, state, env, acc, op, inner, consumer),
         // Desugared, not inferred directly: `|>` has no type of its
         // own, it just rearranges a call (parser.plum::desugar_pipe).
@@ -1905,14 +1905,17 @@ let infer_expr_inner
             consumer
         ),
         EBlock(block) => infer_block(p2, state, env, acc, block, consumer),
-        EIf(cond, then_branch, else_branch) => infer_if(
+        EIf(cond, then_branch, else_branch) => infer_if_expected(
             p2,
             state,
             env,
             acc,
             cond,
             then_branch,
-            else_branch
+            else_branch,
+            None,
+            false,
+            consumer
         ),
         EMatch(scrutinee, arms, close, start) => infer_match_expected(
             p2,
@@ -1957,7 +1960,7 @@ let infer_expr_inner
             ir_unsupported(acc, state, "generic instantiation")
         },
         EIndex(base, idx) => infer_index(p2, state, env, acc, base, idx, None),
-        EArray(elems) => infer_array_lit(p2, state, env, acc, elems),
+        EArray(elems) => infer_array_lit(p2, state, env, acc, elems, consumer),
         EClosure(params, body, scope) => {
             let fr = fresh_list(state, params.len());
             infer_closure(
@@ -1973,6 +1976,9 @@ let infer_expr_inner
                 false,
                 match consumer {
                     InlineResult(result) => result,
+                    ExpectedResult(ITFunction(args, ret)) if args.len() == params.len() => ExpectedResult(
+                        ret
+                    ),
                     _ => ClosureResult(fr.tys, consumer),
                 }
             )
@@ -2006,7 +2012,13 @@ let infer_expr_inner
         // Channels ARE supported -- `channel[T]()`, `send`, `recv`. Only
         // `select` is not, and saying "select/channels" sent people
         // looking for a channel bug that was not there.
-        ESelect(arms, _) => infer_select(p2, state, env, acc, arms, None, false),
+        ESelect(arms, _) => {
+            let expected = match consumer {
+                ExpectedResult(ITEnum(name, args)) => Some(ITEnum(name, args)),
+                _ => None,
+            };
+            infer_select(p2, state, env, acc, arms, expected, false)
+        },
     }
 
 let infer_expr_for_return
@@ -2101,7 +2113,8 @@ let infer_ident
     (env: TyEnv)
     (acc: Subst)
     (name: String)
-    (offset: Int): InferResult
+    (offset: Int)
+    (consumer: MatchResultUse): InferResult
 =
     match tyenv_lookup(env, name) {
         // `subst_apply(acc, ..)`, NOT the raw stored type. A binding is
@@ -2203,6 +2216,7 @@ let infer_ident
                         match variant {
                             Some(v) => infer_variant_ref_v(p2, state, acc, name, v),
                             None => {
+                                check_expected_variant(p2, acc, consumer, name, offset);
                                 fail_unresolved_name(p2, env, acc, name, ValueLookup, offset);
                                 ir_unsupported(acc, state, "unbound name ".concat(name))
                             },
@@ -2320,12 +2334,17 @@ let infer_tuple
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (elems: Array[parser.PExpr]): InferResult
+    (elems: Array[parser.PExpr])
+    (consumer: MatchResultUse): InferResult
 =
     if Array.is_empty(elems) { ir_leaf(ITUnit, acc, state, TUnitLit) }
     else {
         let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
-        let r = infer_list(scoped, state, env, acc, elems, 0, [], []);
+        let expected = match consumer {
+            ExpectedResult(ITTuple(types)) if types.len() == elems.len() => types,
+            _ => [],
+        };
+        let r = infer_list(scoped, state, env, acc, elems, expected, 0, [], []);
         ir_leaf(ITTuple(r.tys), r.subst, r.state, TTupleLit(r.texprs))
     }
 
@@ -2342,6 +2361,7 @@ let infer_list
     (env: TyEnv)
     (acc: Subst)
     (exprs: Array[parser.PExpr])
+    (expected: Array[ITy])
     (i: Int)
     (tys: Array[ITy])
     (texprs: Array[TExpr]): InferListResult
@@ -2355,8 +2375,21 @@ let infer_list
         }
     }
     else {
-        let r = infer_expr(p2, state, env, acc, exprs[i]);
-        infer_list(p2, r.state, env, r.subst, exprs, i + 1, tys.push(r.ty), texprs.push(r.texpr))
+        let use_site = if i < expected.len() { ExpectedResult(expected[i]) } else {
+            UnverifiedResult
+        };
+        let r = infer_expr_with_use(p2, state, env, acc, exprs[i], use_site);
+        infer_list(
+            p2,
+            r.state,
+            env,
+            r.subst,
+            exprs,
+            expected,
+            i + 1,
+            tys.push(r.ty),
+            texprs.push(r.texpr)
+        )
     }
 
 // `Array[T]` is represented as `ITStruct("Array", [T])` — see `context.
@@ -2368,7 +2401,8 @@ let infer_array_lit
     (state: FreshState)
     (env: TyEnv)
     (acc: Subst)
-    (elems: Array[parser.PExpr]): InferResult
+    (elems: Array[parser.PExpr])
+    (consumer: MatchResultUse): InferResult
 =
     if Array.is_empty(elems) {
         let f = fresh(state);
@@ -2376,7 +2410,13 @@ let infer_array_lit
     } else {
         let anchor = integer_array_anchor(elems, 0);
         let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
-        let seed = infer_expr(scoped, state, env, acc, elems[anchor]);
+        let use_site = match consumer {
+            ExpectedResult(ITStruct("Array", types)) if types.len() == 1 => ExpectedResult(
+                types[0]
+            ),
+            _ => UnverifiedResult,
+        };
+        let seed = infer_expr_with_use(scoped, state, env, acc, elems[anchor], use_site);
         let r = infer_integer_array_elems(
             scoped,
             seed.state,
@@ -2397,7 +2437,7 @@ let infer_array_lit
     }
 
 // Unifies every entry of `tys` against the FIRST one — the array-
-// literal-elements counterpart to `infer_if`'s two-branch unification,
+// literal-elements counterpart to `infer_if_expected`'s two-branch unification,
 // just folded over N entries instead of 2.
 struct UnifyAllResult { ty: ITy, subst: Subst }
 
@@ -3241,7 +3281,8 @@ let enum_path_name (base: parser.PExpr): Option[String] =
 let has_bare_variant (p2: Program2) (name: String): Bool =
     lexer.is_capitalized(name) && !Array.is_empty(variant_candidates(p2.ctx, name))
 
-// Resolve the enum portion of a constructor or pattern, leaving its tag intact.
+// A missing member can also be a method or associated function. A
+// lowercase member is a possible tag only for enums that declare one.
 let variant_in_type
     (p2: Program2)
     (written: String)
@@ -3250,12 +3291,42 @@ let variant_in_type
 =
     match best_enum(p2.ctx, p2.current, rewrite_type_path(written)) {
         Some(info) => {
-            let variant = find_variant_in(p2.ctx, info.name, tag);
-            if Option.is_some(variant) { note_qualified_variant(offset, info.name) };
+            let variant = enum_variant(info, tag);
+            if Option.is_some(variant) { note_resolved_variant(offset, info.name) }
+            else if (
+                lexer.is_capitalized(tag)
+                    || Array.any(info.variants, |v| !lexer.is_capitalized(v.tag))
+            )
+                && !module_in_program(p2, resolve_module(written))
+                && Option.is_none(find_sig(p2, written)) && Option.is_none(builtin_sig(written)) {
+                    fail_unknown_variant(p2, info, tag, offset)
+                };
             variant
         },
         None => None,
     }
+
+// A bare capitalized name can also be a function or a value. Only use
+// its expected enum once the ordinary name and variant lookups have failed.
+let check_expected_variant
+    (p2: Program2)
+    (acc: Subst)
+    (consumer: MatchResultUse)
+    (tag: String)
+    (offset: Int): Unit
+=
+    if lexer.is_capitalized(tag) && !Array.contains(parser.std_module_names(), tag) {
+        match consumer {
+            ExpectedResult(want) => match subst_apply(acc, want) {
+                ITEnum(owner, _) | ITFunction(_, ITEnum(owner, _)) => match find_enum(p2.ctx, owner) {
+                    Some(info) => fail_unknown_variant(p2, info, tag, offset),
+                    None => (),
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    } else { () }
 
 // `Shade.Light` -- a variant said with its enum, which is the way to
 // say which `Light` you mean when two enums declare one. The enum name
@@ -3613,6 +3684,7 @@ let resolve_variant
     if Array.is_empty(cands) { None }
     else {
         if cands.len() > 1 { fail_ambiguous_variant(arity, tag, offset, cands) };
+        note_resolved_variant(offset, cands[0].enum_name);
         Some(cands[0])
     }
 }
@@ -3802,7 +3874,7 @@ let infer_call_shapes
                     expected
                 )
             },
-            None => infer_named_call(p2, state, env, acc, name, offset, args, expected),
+            None => infer_named_call(p2, state, env, acc, name, offset, args, expected, consumer),
         },
         // Resolve a bound receiver before trying any namespace, including
         // the Array operations whose callback types are inferred specially.
@@ -4736,7 +4808,8 @@ let infer_named_call
     (name: String)
     (offset: Int)
     (args: parser.Arguments)
-    (expected: Option[ITy]): InferResult
+    (expected: Option[ITy])
+    (consumer: MatchResultUse): InferResult
 =
     if name == "println" { infer_println_call(p2, state, env, acc, args) }
     else {
@@ -4785,6 +4858,13 @@ let infer_named_call
                             expected
                         ),
                         None => {
+                            // Ordinary calls can skip contextual literal inference,
+                            // retaining the result type only in the consumer.
+                            let context = match expected {
+                                Some(want) => ExpectedResult(want),
+                                None => consumer,
+                            };
+                            check_expected_variant(p2, acc, context, name, offset);
                             fail_unresolved_name(
                                 p2,
                                 env,
@@ -6558,16 +6638,12 @@ let unify_branch_result
     BranchResult { ty: subst_apply(combined, ty), subst: combined }
 }
 
-let infer_if
-    (p2: Program2)
-    (state: FreshState)
-    (env: TyEnv)
-    (acc: Subst)
-    (cond: parser.PExpr)
-    (then_branch: parser.PBlock)
-    (else_branch: Option[parser.PExpr]): InferResult
-=
-    infer_if_expected(p2, state, env, acc, cond, then_branch, else_branch, None, false)
+// A branch can have a known result type even when literal inference was
+// skipped. Carry that context to name lookup without seeding unification.
+let branch_use (consumer: MatchResultUse): MatchResultUse = match consumer {
+    ExpectedResult(_) => consumer,
+    _ => UnverifiedResult,
+}
 
 let infer_if_expected
     (p2: Program2)
@@ -6578,7 +6654,8 @@ let infer_if_expected
     (then_branch: parser.PBlock)
     (else_branch: Option[parser.PExpr])
     (expected: Option[ITy])
-    (defer_mismatch: Bool): InferResult
+    (defer_mismatch: Bool)
+    (consumer: MatchResultUse): InferResult
 = {
     let branches = unchecked_patterns(p2);
     let cr = infer_expr(branches, state, env, acc, cond);
@@ -6601,7 +6678,7 @@ let infer_if_expected
             false,
             ExpectedResult(t)
         ),
-        None => infer_block(branches, cr.state, env, s1, then_branch, UnverifiedResult)
+        None => infer_block(branches, cr.state, env, s1, then_branch, branch_use(consumer))
     };
     match else_branch {
         Some(e) => {
@@ -7502,15 +7579,25 @@ let infer_match_arms
             },
         };
         let hint = Option.map(result_ty, |ty| branch_hint(expected, ty, gr.subst));
-        let bodyr = infer_optional_expected_value(
-            nested,
-            gr.state,
-            br.env,
-            gr.subst,
-            arms[i].body,
-            hint,
-            defer_mismatch
-        );
+        let bodyr = match hint {
+            Some(ty) => infer_expected_value(
+                nested,
+                gr.state,
+                br.env,
+                gr.subst,
+                arms[i].body,
+                ty,
+                defer_mismatch
+            ),
+            None => infer_expr_with_use(
+                nested,
+                gr.state,
+                br.env,
+                gr.subst,
+                arms[i].body,
+                branch_use(consumer)
+            ),
+        };
         let previous = if defer_mismatch && i == 0 { None } else { result_ty };
         let result = unify_branch_result(previous, bodyr.ty, bodyr.subst, "match arms: ");
         infer_match_arms(
@@ -7978,20 +8065,8 @@ let bind_pattern_list
 // because taking it apart means naming the type. That is a coherent
 // position -- it is how a handle type behaves -- and it is why the
 // PATTERN paths check visibility as well as the construction ones.
-// What the SCRUTINEE's type already says, before any search by tag.
-// `match s { Light => ... }` on an `inner.Shade` means that enum's
-// `Light` however many other enums declare one, and the type is
-// known here in every case that matters -- it is what the arm is
-// about to be unified against. Falls through to the flat scan only
-// when the scrutinee is still a variable, or is an enum with no such
-// tag, where the flat scan's answer produces the error message this
-// has always produced.
-let variant_by_scrutinee (ctx: TyContext) (scrutinee_ty: ITy) (tag: String): Option[VariantLookup] =
-    match scrutinee_ty {
-        ITEnum(name, _) => find_variant_in(ctx, name, tag),
-        _ => None
-    }
-
+// A known scrutinee fixes the enum. Searching other enums for an unknown
+// tag here would make unrelated declarations change the diagnostic.
 // `Shade.Light` in a pattern: the qualifier is the whole answer, and
 // it overrides the scrutinee -- naming the wrong enum should report
 // the mismatch, not be quietly corrected to the right one.
@@ -8003,16 +8078,26 @@ let resolve_pattern_variant
     (tag: String)
     (offset: Int)
     (arity: Int): Option[VariantLookup]
-=
-    if path.len() >= 2 {
-        variant_in_type(p2, parser.join_dot(Array.slice(path, 0, path.len() - 1)), tag, offset)
-    }
-    else {
-        match variant_by_scrutinee(p2.ctx, subst_apply(acc, scrutinee_ty), tag) {
-            Some(v) => Some(v),
-            None => resolve_variant(p2, tag, offset, Some(arity)),
+= {
+    let owner = if path.len() >= 2 {
+        let written = parser.join_dot(Array.slice(path, 0, path.len() - 1));
+        best_enum(p2.ctx, p2.current, rewrite_type_path(written))
+    } else {
+        match subst_apply(acc, scrutinee_ty) {
+            ITEnum(name, _) => find_enum(p2.ctx, name),
+            _ => None,
         }
+    };
+    match owner {
+        Some(info) => {
+            let variant = enum_variant(info, tag);
+            if Option.is_some(variant) { note_resolved_variant(offset, info.name) }
+            else { fail_unknown_variant(p2, info, tag, offset) };
+            variant
+        },
+        None => if path.len() >= 2 { None } else { resolve_variant(p2, tag, offset, Some(arity)) },
     }
+}
 
 let bind_variant_pattern
     (scope: PatternScope)
@@ -8128,7 +8213,7 @@ let bind_variant_pattern
     }
 }
 
-// The same rule as `variant_by_scrutinee`, for the two struct pattern
+// The same scrutinee preference applies to the two struct pattern
 // forms. Two modules may each declare a `Point`, and which one a
 // pattern means is not a question about who is looking -- the
 // scrutinee already answered it.

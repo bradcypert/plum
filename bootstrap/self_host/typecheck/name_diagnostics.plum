@@ -198,7 +198,7 @@ pub let verified_variant (): Bool = match VARIANT_CHECK.get() {
     _ => false,
 }
 
-let note_qualified_variant (offset: Int) (owner: String): Unit =
+let note_resolved_variant (offset: Int) (owner: String): Unit =
     match VARIANT_CHECK.get() {
         ExpectVariant(path, at, expected) if offset == at && owner == expected && path
             == err_path(()) =>
@@ -206,31 +206,66 @@ let note_qualified_variant (offset: Int) (owner: String): Unit =
         _ => (),
     }
 
+let verified_variant_fix
+    (location: diagnostic.Location)
+    (tag: String)
+    (owner: String)
+    (choices: Array[String]): Option[diagnostic.Fix]
+= match VARIANT_CHECK.get() {
+    ValidateVariants(validate) if diagnostic.navigable_source_path(location.path) => {
+        let accepted = Array.find(
+            choices,
+            |replacement| validate(location, tag, replacement, owner)
+        );
+        Option.map(
+            accepted,
+            |replacement| replacement_fix(
+                location.start,
+                location.start + String.char_len(tag),
+                replacement
+            )
+        )
+    },
+    _ => None,
+}
+
 let variant_fix
     (location: diagnostic.Location)
     (tag: String)
     (candidate: VariantLookup)
     (arity: Option[Int]): Option[diagnostic.Fix]
-= match VARIANT_CHECK.get() {
-    ValidateVariants(validate) if diagnostic.navigable_source_path(location.path)
-        && (Option.is_none(arity) || arity == Some(candidate.payload.len())) => {
-            let owner = parser.display_type_name(candidate.enum_name);
-            let spellings = candidate_spellings(location.path, owner, parser.bare_type_name(owner));
-            let choices = Array.map(spellings, |written| parser.qualify_type(written, tag));
-            let accepted = Array.find(
-                choices,
-                |replacement| validate(location, tag, replacement, candidate.enum_name)
-            );
-            Option.map(
-                accepted,
-                |replacement| replacement_fix(
-                    location.start,
-                    location.start + String.char_len(tag),
-                    replacement
-                )
-            )
-        },
-    _ => None,
+=
+    if Option.is_some(arity) && arity != Some(candidate.payload.len()) { None }
+    else {
+        let owner = parser.display_type_name(candidate.enum_name);
+        let spellings = candidate_spellings(location.path, owner, parser.bare_type_name(owner));
+        let choices = Array.map(spellings, |written| parser.qualify_type(written, tag));
+        verified_variant_fix(location, tag, candidate.enum_name, choices)
+    }
+
+let fail_unknown_variant (p2: Program2) (info: EnumInfo) (tag: String) (offset: Int): Unit = {
+    let owner = parser.display_type_name(info.name);
+    let location = identifier_error_location(tag, offset);
+    let suggestions = if type_is_visible(p2.current, info.module, info.is_pub) {
+        nearby_identifiers(tag, Array.map(info.variants, |v| v.tag), 2, |_name| true)
+    } else { [] };
+    let fix = match location {
+        Some(loc) if offset >= 0 && suggestions.len() == 1
+            && Array.filter(info.variants, |v| v.tag == suggestions[0]).len() == 1 =>
+            verified_variant_fix(loc, tag, info.name, suggestions),
+        _ => None,
+    };
+    fail_suggested_name(
+        "UNKNOWN_VARIANT",
+        "enum ${owner} has no variant named ${tag}",
+        location,
+        [
+            JsonEntry { key: "tag", value: JsonString(tag) },
+            JsonEntry { key: "enumName", value: JsonString(owner) },
+        ],
+        suggestions,
+        fix
+    )
 }
 
 let fail_ambiguous_variant
@@ -751,12 +786,20 @@ let identifier_suggestions
     (name: String)
     (names: Array[String])
     (can_replace: (String) -> Bool): Array[String]
+=
+    nearby_identifiers(name, names, 3, can_replace)
+
+let nearby_identifiers
+    (name: String)
+    (names: Array[String])
+    (min_length: Int)
+    (can_replace: (String) -> Bool): Array[String]
 = {
     let written = chars_of(name);
     let nearby = Array.filter(
         names,
         |candidate|
-            candidate.len() >= 3 && candidate.len() >= name.len() - 1
+            candidate.len() >= min_length && candidate.len() >= name.len() - 1
                 && candidate.len() <= name.len() + 1 && !candidate.contains(".")
                 && one_name_edit(written, chars_of(candidate))
     );

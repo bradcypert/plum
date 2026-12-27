@@ -5836,7 +5836,10 @@ let check_variant_edit (argv: Array[String]): Unit = {
         tag: argv[4],
         replacement: argv[5]
     };
-    let offset = edit.start + String.char_len(edit.replacement) - String.char_len(edit.tag);
+    // A qualification inserts a prefix. A typo repair replaces just the tag,
+    // whose new length can differ from the original.
+    let tag = parser.bare_type_name(edit.replacement);
+    let offset = edit.start + String.char_len(edit.replacement) - String.char_len(tag);
     typecheck.expect_variant(edit.path, offset, argv[6]);
     check_project_with_edit(argv[1], Some(edit));
     if typecheck.verified_variant(()) { println("verified") }

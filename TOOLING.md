@@ -58,6 +58,12 @@ writes and the spread base. A named pattern uses the matched value's type
 first. When the name is still ambiguous, a qualification must fit that type
 and the written field patterns. When Plum cannot verify a choice, it keeps
 the declaration link and omits the edit.
+`UNKNOWN_VARIANT` underlines the tag in a reference, constructor call
+or pattern when the qualifier, expected type or scrutinee identifies the
+enum. It includes `data.tag` and the resolved `data.enumName`. Close matches
+in that enum appear in `data.suggestions`. For a single match Plum checks
+the edited project and confirms that the tag resolves to the same enum
+before offering a quick fix. The edit preserves the qualifier and payload.
 `AMBIGUOUS_VARIANT` underlines the bare tag in a reference, constructor
 call or pattern. It includes the tag in `data.name`, sorted qualifications
 in `data.candidates` and links to the variant declarations. Plum checks
