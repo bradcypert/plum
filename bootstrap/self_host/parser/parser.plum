@@ -300,10 +300,15 @@ pub enum PPattern {
     // -1 for a pattern the parser synthesized.
     PIdent(String, Int),
     PTuple(Array[PPattern]),
-    // The constructor's offset also locates positional struct patterns.
-    PVariant(Array[String], Array[PPattern], Int),
+    PVariant(Array[String], Array[PPattern], VariantPatternSource),
     PStruct(TypeName, Array[FieldPatternNode], Bool),
     POr(Array[PPattern]),
+}
+
+pub struct VariantPatternSource {
+    // The tag also locates positional struct patterns.
+    pub tag_offset: Int,
+    pub payload_spans: Array[ExprSpan]
 }
 
 pub struct GenericParamNode {
@@ -1353,7 +1358,8 @@ let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
                     let elems_r = parse_tuple_param_elems_acc(
                         tokens,
                         comma_bump.next_pos,
-                        [first.value]
+                        [first.value],
+                        None
                     );
                     ParamResult {
                         value: ParamPatternTy(
@@ -1386,22 +1392,41 @@ let parse_param (tokens: Array[lexer.Token]) (pos: Int): ParamResult =
         },
     }
 
-struct PatternListResult { value: Array[PPattern], next_pos: Int }
+struct ParenthesizedPatterns {
+    value: Array[PPattern],
+    next_pos: Int,
+    spans: Option[Array[ExprSpan]]
+}
 
 let parse_tuple_param_elems_acc
     (tokens: Array[lexer.Token])
     (pos: Int)
-    (acc: Array[PPattern]): PatternListResult
+    (acc: Array[PPattern])
+    (spans: Option[Array[ExprSpan]]): ParenthesizedPatterns
 =
-    if check(tokens, pos, TokRParen) { PatternListResult { value: acc, next_pos: pos } }
+    if check(tokens, pos, TokRParen) {
+        ParenthesizedPatterns {
+            value: acc,
+            next_pos: pos,
+            spans: spans
+        }
+    }
     else {
         let r = parse_pattern(tokens, pos);
         let new_acc = acc.push(r.value);
+        let new_spans = match spans {
+            Some(saved) => Some(saved.push(span_at_tokens(pos, r.next_pos))),
+            None => None,
+        };
         let b = bump_if(tokens, r.next_pos, TokComma);
         if !b.matched || check(tokens, b.next_pos, TokRParen) {
-            PatternListResult { value: new_acc, next_pos: b.next_pos }
+            ParenthesizedPatterns {
+                value: new_acc,
+                next_pos: b.next_pos,
+                spans: new_spans
+            }
         }
-        else { parse_tuple_param_elems_acc(tokens, b.next_pos, new_acc) }
+        else { parse_tuple_param_elems_acc(tokens, b.next_pos, new_acc, new_spans) }
     }
 
 // --- Struct / enum / extern / use declarations ---
@@ -1879,19 +1904,16 @@ struct PatResult { value: PPattern, next_pos: Int }
 pub let parse_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult = {
     let first = parse_primary_pattern(tokens, pos);
     if !check(tokens, first.next_pos, TokPipe) { first }
-    else {
-        let r = parse_or_pattern_acc(tokens, first.next_pos, [first.value]);
-        PatResult { value: POr(r.value), next_pos: r.next_pos }
-    }
+    else { parse_or_pattern_acc(tokens, first.next_pos, [first.value]) }
 }
 
 let parse_or_pattern_acc
     (tokens: Array[lexer.Token])
     (pos: Int)
-    (acc: Array[PPattern]): PatternListResult
+    (acc: Array[PPattern]): PatResult
 = {
     let b = bump_if(tokens, pos, TokPipe);
-    if !b.matched { PatternListResult { value: acc, next_pos: pos } }
+    if !b.matched { PatResult { value: POr(acc), next_pos: pos } }
     else {
         let r = parse_primary_pattern(tokens, b.next_pos);
         parse_or_pattern_acc(tokens, r.next_pos, acc.push(r.value))
@@ -1948,24 +1970,21 @@ let parse_path_shaped_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult
     let tag_offset = offset_at(path_r.next_pos - 1);
     match tokens[path_r.next_pos] {
         TokLParen => {
-            let open = path_r.next_pos + 1;
-            if check(tokens, open, TokRParen) {
-                PatResult {
-                    value: PVariant(path_r.value, [], tag_offset),
-                    next_pos: open + 1
-                }
-            }
-            else {
-                let args_r = parse_tuple_param_elems_acc(tokens, open, []);
-                PatResult {
-                    value: PVariant(path_r.value, args_r.value, tag_offset),
-                    next_pos: expect(tokens, args_r.next_pos, TokRParen, "')'")
-                }
+            let args_r = parse_tuple_param_elems_acc(tokens, path_r.next_pos + 1, [], Some([]));
+            PatResult {
+                value: PVariant(path_r.value, args_r.value, VariantPatternSource {
+                    tag_offset: tag_offset,
+                    payload_spans: Option.unwrap_or(args_r.spans, [])
+                }),
+                next_pos: expect(tokens, args_r.next_pos, TokRParen, "')'")
             }
         },
         TokLBrace => parse_struct_pattern(tokens, path_r.next_pos, type_name_at(pos, path_r)),
         _ => PatResult {
-            value: PVariant(path_r.value, [], tag_offset),
+            value: PVariant(path_r.value, [], VariantPatternSource {
+                tag_offset: tag_offset,
+                payload_spans: []
+            }),
             next_pos: path_r.next_pos
         },
     }
@@ -2075,7 +2094,7 @@ let parse_tuple_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult = {
             }
         }
         else {
-            let r = parse_tuple_param_elems_acc(tokens, comma_b.next_pos, [first.value]);
+            let r = parse_tuple_param_elems_acc(tokens, comma_b.next_pos, [first.value], None);
             PatResult {
                 value: PTuple(r.value),
                 next_pos: expect(tokens, r.next_pos, TokRParen, "')'")

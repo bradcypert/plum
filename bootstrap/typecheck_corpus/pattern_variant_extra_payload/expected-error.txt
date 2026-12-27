@@ -1,2 +1,2 @@
 error: variant A has 1 payload(s), pattern binds 2
-main.plum:4:5
+main.plum:4:10

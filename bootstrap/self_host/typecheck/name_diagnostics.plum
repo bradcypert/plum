@@ -161,7 +161,7 @@ let ambiguity_data (name: String) (names: Array[JsonValue]): JsonValue = JsonObj
     JsonEntry { key: "candidates", value: JsonArray(names) },
 ])
 
-let ambiguity_link
+let named_declaration_link
     (identity: String)
     (location: Option[diagnostic.Location]): Option[diagnostic.RelatedLocation]
 =
@@ -172,6 +172,38 @@ let ambiguity_link
 
 let variant_qualification (candidate: VariantLookup) (tag: String): String =
     parser.qualify_type(parser.display_type_name(candidate.enum_name), tag)
+
+let fail_variant_arity
+    (variant: VariantLookup)
+    (tag: String)
+    (actual: Int)
+    (message: String)
+    (location: Option[diagnostic.Location]): Unit
+= {
+    let related = named_declaration_link(
+        variant_qualification(variant, tag),
+        type_declaration_location(variant.path, tag, variant.name_offset)
+    );
+    fail_type_diagnostic(diagnostic.Diagnostic {
+        code: "VARIANT_ARITY_MISMATCH",
+        message: message,
+        location: location,
+        data: JsonObject([
+            JsonEntry { key: "tag", value: JsonString(tag) },
+            JsonEntry {
+                key: "enumName",
+                value: JsonString(parser.display_type_name(variant.enum_name))
+            },
+            JsonEntry { key: "expected", value: JsonNumber(variant.payload.len().to_float()) },
+            JsonEntry { key: "actual", value: JsonNumber(actual.to_float()) },
+        ]),
+        fixes: [],
+        related: match related {
+            Some(link) => [link],
+            None => [],
+        }
+    })
+}
 
 // A diagnostic worker can check a proposed edit in a fresh compiler process.
 // The trial must resolve the edited tag itself, even if a shadowing value
@@ -313,7 +345,7 @@ let fail_ambiguous_variant
             };
         };
         let location = type_declaration_location(candidate.path, tag, candidate.name_offset);
-        match ambiguity_link(identity, location) {
+        match named_declaration_link(identity, location) {
             Some(link) => {
                 related = related.push(link);
             },
@@ -348,7 +380,7 @@ let fail_ambiguous_type
         let candidate = sorted[i];
         let identity = candidate.name;
         let location = type_declaration_location(candidate.path, name, candidate.offset);
-        match ambiguity_link(identity, location) {
+        match named_declaration_link(identity, location) {
             Some(link) => {
                 related = related.push(link);
             },

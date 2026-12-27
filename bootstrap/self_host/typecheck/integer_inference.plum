@@ -553,6 +553,7 @@ let infer_variant_call_expected
     (env: TyEnv)
     (acc: Subst)
     (tag: String)
+    (offset: Int)
     (args: parser.Arguments)
     (v: VariantLookup)
     (expected: Option[ITy]): InferResult
@@ -563,11 +564,12 @@ let infer_variant_call_expected
     let seeded = seed_expected_result(acc, ret, expected);
     let payload = Array.map(v.payload, |t| instantiate_template(v.enum_generics, fr.tys, t));
     if payload.len() != args.values.len() {
-        fail_call_arity(
+        fail_variant_arity(
+            v,
+            tag,
+            args.values.len(),
             "variant ${tag} expects ${payload.len()} argument(s), found ${args.values.len()}",
-            payload.len(),
-            args,
-            None
+            call_arity_location(args, payload.len(), identifier_error_location(tag, offset))
         );
     };
     let ar = infer_call_args(
