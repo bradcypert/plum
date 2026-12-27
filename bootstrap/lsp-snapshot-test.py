@@ -224,6 +224,7 @@ def check(compiler):
                     assert target and target["uri"] == uri(file), (token, target)
             client.notify("didClose", old)
             client.notify("didClose", new)
+            client.request("textDocument/formatting")  # Finish snapshot reads before writing a.
 
             # Both member types and locals come from the current buffer.
             old_members = 'struct Old { old: Int }\nlet consume (): Int = { let value = Old { old: 1 }; value.old }\n'

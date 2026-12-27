@@ -2197,7 +2197,7 @@ let infer_ident
                     ),
                     None => {
                         let variant = if lexer.is_capitalized(name) {
-                            resolve_variant(p2, name, offset)
+                            resolve_variant(p2, name, offset, None)
                         }
                         else { None };
                         match variant {
@@ -3216,7 +3216,7 @@ let infer_field
                 let r = infer_reference_global(p2, state, acc, g);
                 ir_leaf(r.ty, r.subst, r.state, TGlobalRef(g.module, name))
             },
-            None => match qualified_variant(p2, env, base, name) {
+            None => match qualified_variant(p2, env, base, name, offset) {
                 Some(v) => infer_variant_ref_v(p2, state, acc, name, v),
                 None => infer_field_read(p2, state, env, acc, base, name, offset),
             },
@@ -3242,9 +3242,18 @@ let has_bare_variant (p2: Program2) (name: String): Bool =
     lexer.is_capitalized(name) && !Array.is_empty(variant_candidates(p2.ctx, name))
 
 // Resolve the enum portion of a constructor or pattern, leaving its tag intact.
-let variant_in_type (p2: Program2) (written: String) (tag: String): Option[VariantLookup] =
+let variant_in_type
+    (p2: Program2)
+    (written: String)
+    (tag: String)
+    (offset: Int): Option[VariantLookup]
+=
     match best_enum(p2.ctx, p2.current, rewrite_type_path(written)) {
-        Some(info) => find_variant_in(p2.ctx, info.name, tag),
+        Some(info) => {
+            let variant = find_variant_in(p2.ctx, info.name, tag);
+            if Option.is_some(variant) { note_qualified_variant(offset, info.name) };
+            variant
+        },
         None => None,
     }
 
@@ -3260,7 +3269,8 @@ let qualified_variant
     (p2: Program2)
     (env: TyEnv)
     (base: parser.PExpr)
-    (tag: String): Option[VariantLookup]
+    (tag: String)
+    (offset: Int): Option[VariantLookup]
 =
     match base {
         EIdent(ns, _) =>
@@ -3272,9 +3282,9 @@ let qualified_variant
                     variant_candidates(p2.ctx, tag),
                     |v| parser.bare_type_name(v.enum_name) == ns
                 ) { None }
-            else { variant_in_type(p2, ns, tag) },
+            else { variant_in_type(p2, ns, tag, offset) },
         _ => match module_path_of(p2, env, base) {
-            Some(ns) => variant_in_type(p2, ns, tag),
+            Some(ns) => variant_in_type(p2, ns, tag, offset),
             None => None,
         },
     }
@@ -3593,11 +3603,16 @@ let preferred_variants (p2: Program2) (tag: String): Array[VariantLookup] = {
     }
 }
 
-let resolve_variant (p2: Program2) (tag: String) (offset: Int): Option[VariantLookup] = {
+let resolve_variant
+    (p2: Program2)
+    (tag: String)
+    (offset: Int)
+    (arity: Option[Int]): Option[VariantLookup]
+= {
     let cands = preferred_variants(p2, tag);
     if Array.is_empty(cands) { None }
     else {
-        if cands.len() > 1 { fail_ambiguous_variant(tag, offset, cands) };
+        if cands.len() > 1 { fail_ambiguous_variant(arity, tag, offset, cands) };
         Some(cands[0])
     }
 }
@@ -3659,7 +3674,7 @@ let infer_variant
     (arg_tys: Array[ITy])
     (arg_texprs: Array[TExpr]): InferResult
 =
-    match resolve_variant(p2, tag, -1) {
+    match resolve_variant(p2, tag, -1, None) {
         Some(v) => infer_variant_v(p2, state, acc, tag, arg_tys, arg_texprs, v),
         None => {
             fail_tc(unbound_message(tag));
@@ -3932,7 +3947,13 @@ let infer_call_shapes
                                         // lookups, so a declared `Ns.name` still
                                         // wins, and before the method fallback,
                                         // whose error would name the wrong thing.
-                                        None => match qualified_variant(p2, env, base, method_name) {
+                                        None => match qualified_variant(
+                                            p2,
+                                            env,
+                                            base,
+                                            method_name,
+                                            member_offset
+                                        ) {
                                             Some(v) => {
                                                 infer_variant_call_expected(
                                                     p2,
@@ -4013,7 +4034,7 @@ let infer_call_shapes
                             ir_unsupported(acc, state, "no ${method_name} in ${ns}")
                         }
                     } else {
-                        match variant_in_type(p2, ns, method_name) {
+                        match variant_in_type(p2, ns, method_name, member_offset) {
                             Some(v) => infer_variant_call_expected(
                                 p2,
                                 state,
@@ -4749,7 +4770,7 @@ let infer_named_call
                     ir_leaf(ITRef(subst_apply(r.subst, r.ty)), r.subst, r.state, TRefNew(r.texpr))
                 } else {
                     let variant = if lexer.is_capitalized(name) {
-                        resolve_variant(p2, name, offset)
+                        resolve_variant(p2, name, offset, Some(args.values.len()))
                     }
                     else { None };
                     match variant {
@@ -7980,15 +8001,16 @@ let resolve_pattern_variant
     (scrutinee_ty: ITy)
     (path: Array[String])
     (tag: String)
-    (offset: Int): Option[VariantLookup]
+    (offset: Int)
+    (arity: Int): Option[VariantLookup]
 =
     if path.len() >= 2 {
-        variant_in_type(p2, parser.join_dot(Array.slice(path, 0, path.len() - 1)), tag)
+        variant_in_type(p2, parser.join_dot(Array.slice(path, 0, path.len() - 1)), tag, offset)
     }
     else {
         match variant_by_scrutinee(p2.ctx, subst_apply(acc, scrutinee_ty), tag) {
             Some(v) => Some(v),
-            None => resolve_variant(p2, tag, offset),
+            None => resolve_variant(p2, tag, offset, Some(arity)),
         }
     }
 
@@ -8004,7 +8026,7 @@ let bind_variant_pattern
 = {
     let p2 = scope.program;
     let tag = path[path.len() - 1];
-    match resolve_pattern_variant(p2, acc, scrutinee_ty, path, tag, offset) {
+    match resolve_pattern_variant(p2, acc, scrutinee_ty, path, tag, offset, arg_pats.len()) {
         Some(v) => {
             check_enum_named(p2.ctx, p2.current, v.enum_name);
             let fr = fresh_list(state, v.enum_generics.len());

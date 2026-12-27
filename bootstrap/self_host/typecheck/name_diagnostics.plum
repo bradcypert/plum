@@ -173,7 +173,68 @@ let ambiguity_link
 let variant_qualification (candidate: VariantLookup) (tag: String): String =
     parser.qualify_type(parser.display_type_name(candidate.enum_name), tag)
 
+// A diagnostic worker can check a proposed edit in a fresh compiler process.
+// The trial must resolve the edited tag itself, even if a shadowing value
+// or function would also make the edited program typecheck.
+enum VariantCheck {
+    NoVariantCheck,
+    ValidateVariants((diagnostic.Location, String, String, String) -> Bool),
+    ExpectVariant(String, Int, String),
+    VerifiedVariant
+}
+
+let VARIANT_CHECK: Ref[VariantCheck] = ref(NoVariantCheck)
+
+pub let validate_variant_fixes
+    (validate: (diagnostic.Location, String, String, String) -> Bool): Unit
+=
+    VARIANT_CHECK.set(ValidateVariants(validate))
+
+pub let expect_variant (path: String) (offset: Int) (owner: String): Unit =
+    VARIANT_CHECK.set(ExpectVariant(path, offset, owner))
+
+pub let verified_variant (): Bool = match VARIANT_CHECK.get() {
+    VerifiedVariant => true,
+    _ => false,
+}
+
+let note_qualified_variant (offset: Int) (owner: String): Unit =
+    match VARIANT_CHECK.get() {
+        ExpectVariant(path, at, expected) if offset == at && owner == expected && path
+            == err_path(()) =>
+            VARIANT_CHECK.set(VerifiedVariant),
+        _ => (),
+    }
+
+let variant_fix
+    (location: diagnostic.Location)
+    (tag: String)
+    (candidate: VariantLookup)
+    (arity: Option[Int]): Option[diagnostic.Fix]
+= match VARIANT_CHECK.get() {
+    ValidateVariants(validate) if diagnostic.navigable_source_path(location.path)
+        && (Option.is_none(arity) || arity == Some(candidate.payload.len())) => {
+            let owner = parser.display_type_name(candidate.enum_name);
+            let spellings = candidate_spellings(location.path, owner, parser.bare_type_name(owner));
+            let choices = Array.map(spellings, |written| parser.qualify_type(written, tag));
+            let accepted = Array.find(
+                choices,
+                |replacement| validate(location, tag, replacement, candidate.enum_name)
+            );
+            Option.map(
+                accepted,
+                |replacement| replacement_fix(
+                    location.start,
+                    location.start + String.char_len(tag),
+                    replacement
+                )
+            )
+        },
+    _ => None,
+}
+
 let fail_ambiguous_variant
+    (arity: Option[Int])
     (tag: String)
     (offset: Int)
     (candidates: Array[VariantLookup]): Unit
@@ -187,12 +248,24 @@ let fail_ambiguous_variant
     );
     let mut names = [];
     let mut related = [];
-    let mut previous = "";
-    for candidate in sorted {
+    let mut fixes = [];
+    let site = identifier_error_location(tag, offset);
+    for i in 0..sorted.len() {
+        let candidate = sorted[i];
         let identity = variant_qualification(candidate, tag);
-        if identity != previous {
+        if i == 0 || variant_qualification(sorted[i - 1], tag) != identity {
             names = names.push(JsonString(identity));
-            previous = identity;
+            if i + 1 == sorted.len() || variant_qualification(sorted[i + 1], tag) != identity {
+                match site {
+                    Some(loc) if offset >= 0 => {
+                        fixes = Array.concat(
+                            fixes,
+                            diagnostic.single_fix(variant_fix(loc, tag, candidate, arity))
+                        );
+                    },
+                    _ => (),
+                };
+            };
         };
         let location = type_declaration_location(candidate.path, tag, candidate.name_offset);
         match ambiguity_link(identity, location) {
@@ -208,9 +281,9 @@ let fail_ambiguous_variant
     fail_type_diagnostic(diagnostic.Diagnostic {
         code: "AMBIGUOUS_VARIANT",
         message: message,
-        location: identifier_error_location(tag, offset),
+        location: site,
         data: ambiguity_data(tag, names),
-        fixes: [],
+        fixes: fixes,
         related: related
     })
 }
@@ -243,7 +316,7 @@ let fail_ambiguous_type
             if unique && diagnostic.navigable_source_path(source.source_path) && source.start >= 0
                 && source.end > source.start
                 && accepts(identity) {
-                    match candidate_spelling(source.source_path, identity, name) {
+                    match Array.first(candidate_spellings(source.source_path, identity, name)) {
                         Some(written) => {
                             fixes = fixes.push(replacement_fix(source.start, source.end, written));
                         },
@@ -264,29 +337,27 @@ let fail_ambiguous_type
 
 // Prefer the canonical spelling. A local alias can redirect it, in which
 // case an imported alias or explicit package path can still name the type.
-let candidate_spelling (file: String) (identity: String) (name: String): Option[String] = {
+let candidate_spellings (file: String) (identity: String) (name: String): Array[String] = {
     let valid = |written| Array.all(written.split("."), lexer.is_source_identifier)
         && rewrite_type_path_at(file, written) == identity;
-    if valid(identity) { Some(identity) }
-    else {
-        let mut choices = [];
-        for binding in USES.get() {
-            if binding.path == file {
-                let written = parser.qualify_type(binding.local, name);
-                if valid(written) {
-                    choices = choices.push(written);
-                };
-            };
-        };
-        let scope = PACKAGES.get();
-        for module_name in Map.keys(scope.qualified) {
-            let written = parser.qualify_type(module_name, name);
-            if valid(written) {
+    let mut choices = [];
+    for binding in USES.get() {
+        if binding.path == file {
+            let written = parser.qualify_type(binding.local, name);
+            if written != identity && valid(written) && !Array.contains(choices, written) {
                 choices = choices.push(written);
             };
         };
-        Array.first(Array.sort_string(choices))
-    }
+    };
+    let scope = PACKAGES.get();
+    for module_name in Map.keys(scope.qualified) {
+        let written = parser.qualify_type(module_name, name);
+        if written != identity && valid(written) && !Array.contains(choices, written) {
+            choices = choices.push(written);
+        };
+    };
+    let aliases = Array.sort_string(choices);
+    if valid(identity) { Array.concat([identity], aliases) } else { aliases }
 }
 
 let fail_unresolved_type

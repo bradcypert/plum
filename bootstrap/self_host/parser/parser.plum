@@ -1940,23 +1940,27 @@ let parse_primary_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult =
 let parse_path_shaped_pattern (tokens: Array[lexer.Token]) (pos: Int): PatResult = {
     let path_r = parse_dotted_path_acc(tokens, pos, []);
     note_type_site(pos, path_r.value, TypePatternSite);
+    let tag_offset = offset_at(path_r.next_pos - 1);
     match tokens[path_r.next_pos] {
         TokLParen => {
             let open = path_r.next_pos + 1;
             if check(tokens, open, TokRParen) {
-                PatResult { value: PVariant(path_r.value, [], offset_at(pos)), next_pos: open + 1 }
+                PatResult {
+                    value: PVariant(path_r.value, [], tag_offset),
+                    next_pos: open + 1
+                }
             }
             else {
                 let args_r = parse_tuple_param_elems_acc(tokens, open, []);
                 PatResult {
-                    value: PVariant(path_r.value, args_r.value, offset_at(pos)),
+                    value: PVariant(path_r.value, args_r.value, tag_offset),
                     next_pos: expect(tokens, args_r.next_pos, TokRParen, "')'")
                 }
             }
         },
         TokLBrace => parse_struct_pattern(tokens, path_r.next_pos, type_name_at(pos, path_r)),
         _ => PatResult {
-            value: PVariant(path_r.value, [], offset_at(pos)),
+            value: PVariant(path_r.value, [], tag_offset),
             next_pos: path_r.next_pos
         },
     }
