@@ -11,7 +11,7 @@ struct Expansion {
     source: String,
     lines: Array[Int],
     lexed: lexer.LexedSource,
-    closes: Map[Int, Int],
+    closes: DelimiterIndex,
     breaks: Ref[Map[Int, LineBreak]],
     newline: String,
     generation: Ref[Int],
@@ -68,13 +68,12 @@ let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSou
     parser.set_source_context(path, normalized, lexed.starts, lexed.ends);
     let items = parser.parse_program(lexed.tokens).items;
     let bytes = normalized.as_bytes();
-    let closes: Map[Int, Int] = Map.new(());
     let breaks: Map[Int, LineBreak] = Map.new(());
     let x = Expansion {
         source: normalized,
         lines: lexer.source_lf_line_starts(bytes),
         lexed: lexed,
-        closes: matching_groups(lexed.tokens, 0, [], closes),
+        closes: matching_groups(lexed.tokens),
         breaks: ref(breaks),
         generation: ref(0),
         newline: if normalized.contains("\r\n") { "\r\n" } else { "\n" }
@@ -83,29 +82,80 @@ let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSou
     render_expansion(x, input.kept.is_empty())
 }
 
-// Index braces, parentheses and brackets once so nested records and types
-// do not require repeated whole-file scans.
-let matching_groups
-    (tokens: Array[lexer.Token])
-    (i: Int)
-    (stack: Array[Int])
-    (acc: Map[Int, Int]): Map[Int, Int]
-=
-    if i >= tokens.len() { acc }
-    else {
+struct DelimiterIndex {
+    tokens: Array[lexer.Token],
+    // Every opener has a sorted slot, with -1 for an unmatched end.
+    opens: Array[Int],
+    ends: Array[Int]
+}
+
+let opens_group (tok: lexer.Token): Bool =
+    tok == TokLBrace || tok == TokLParen || tok == TokLBracket
+
+// Openers arrive in token order. Each stack entry is a slot in the
+// index, so closing a group fills its end directly.
+let matching_groups (tokens: Array[lexer.Token]): DelimiterIndex = {
+    let opens: Array[Int] = [];
+    let ends: Array[Int] = [];
+    let stack: Array[Int] = [];
+    let depth = 0;
+    for i in 0..tokens.len() {
         let tok = tokens[i];
-        if tok == TokLBrace || tok == TokLParen || tok == TokLBracket {
-            matching_groups(tokens, i + 1, stack.push(i), acc)
-        } else if (tok == TokRBrace || tok == TokRParen || tok == TokRBracket) && !stack.is_empty() {
-            let open = stack[stack.len() - 1];
-            matching_groups(
-                tokens,
-                i + 1,
-                stack.slice(0, stack.len() - 1),
-                Map.insert(acc, open, i)
-            )
-        } else { matching_groups(tokens, i + 1, stack, acc) }
+        if opens_group(tok) {
+            let slot = opens.len();
+            stack = if depth == stack.len() { stack.push(slot) } else { stack.set(depth, slot) };
+            depth = depth + 1;
+            opens = opens.push(i);
+            ends = ends.push(-1);
+        } else if depth > 0 && (tok == TokRBrace || tok == TokRParen || tok == TokRBracket) {
+            depth = depth - 1;
+            ends = ends.set(stack[depth], i);
+        };
+    };
+    DelimiterIndex {
+        tokens: tokens,
+        opens: opens,
+        ends: ends
     }
+}
+
+let group_end (groups: DelimiterIndex) (open: Int): Option[Int] =
+    if open < 0 || open >= groups.tokens.len() || !opens_group(groups.tokens[open]) { None }
+    else {
+        // Every opening token was indexed, so the predecessor is an exact hit.
+        let slot = offset_index(groups.opens, open, 0, groups.opens.len());
+        let end = groups.ends[slot];
+        if end < 0 { None } else { Some(end) }
+    }
+
+pub let test_matching_groups_preserves_incomplete_delimiters (): Unit = {
+    let tokens = lexer.tokenize_byte_spans(") { f ([ x ]) } [ { z ] ( q", "<test>").tokens;
+    let groups = matching_groups(tokens);
+    let expected = [
+        None,
+        Some(8),
+        None,
+        Some(7),
+        Some(6),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(12),
+        None,
+        None,
+        None,
+        None,
+        None
+    ];
+    assert_eq(tokens.len(), expected.len());
+    for i in 0..tokens.len() {
+        assert_eq(group_end(groups, i), expected[i]);
+    };
+    assert_eq(group_end(groups, -1), None);
+    assert_eq(group_end(groups, tokens.len()), None);
+}
 
 let token_index (x: Expansion) (offset: Int): Int =
     offset_index(x.lexed.starts, offset, 0, x.lexed.starts.len())
@@ -227,7 +277,7 @@ let expand_expr (x: Expansion) (e: parser.PExpr) (top: Bool): Unit =
             };
             if !fields.is_empty() && fields[0].offset >= 0 {
                 let open = token_index(x, fields[0].offset) - 1;
-                match Map.get(x.closes, open) {
+                match group_end(x.closes, open) {
                     Some(close) => {
                         let starts = Array.map(fields, |f| f.offset);
                         let all = match spread {
@@ -310,7 +360,7 @@ let needs_room (x: Expansion) (open: Int) (close: Int): Bool =
 let record_starts (x: Expansion) (i: Int) (close: Int) (acc: Array[Int]): Array[Int] =
     if i >= close { acc }
     else {
-        match Map.get(x.closes, i) {
+        match group_end(x.closes, i) {
             Some(end) => record_starts(x, end + 1, close, acc),
             None => if x.lexed.tokens[i] == TokComma && i + 1 < close {
                 record_starts(x, i + 1, close, acc.push(x.lexed.starts[i + 1]))
@@ -321,7 +371,7 @@ let record_starts (x: Expansion) (i: Int) (close: Int) (acc: Array[Int]): Array[
 let expand_record (x: Expansion) (open: Int) (compact: Int): Unit =
     if open < 0 || x.lexed.tokens[open] != TokLBrace { () }
     else {
-        match Map.get(x.closes, open) {
+        match group_end(x.closes, open) {
             None => (),
             Some(close) => if close == open + 1 { () }
             else {
@@ -552,7 +602,7 @@ pub let test_expanded_gap_preserves_raw_comment_and_crlf (): Unit = {
 let spread_start (x: Expansion) (i: Int) (close: Int) (acc: Array[Int]): Array[Int] =
     if i + 1 >= close { acc }
     else {
-        match Map.get(x.closes, i) {
+        match group_end(x.closes, i) {
             Some(end) => spread_start(x, end + 1, close, acc),
             None => if x.lexed.tokens[i] == TokComma && x.lexed.tokens[i + 1] == TokDotDot {
                 acc.push(x.lexed.starts[i + 1])

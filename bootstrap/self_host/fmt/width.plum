@@ -5,7 +5,7 @@ let WIDTH_LIMIT: Int = 100
 struct WidthLayout {
     source: ByteLineSource,
     lexed: lexer.ByteLexedSource,
-    closes: Map[Int, Int],
+    closes: DelimiterIndex,
     headers: Map[Int, Int],
     flat: FlatLayout,
     kept: Array[lexer.TokenRange],
@@ -63,8 +63,7 @@ let width_token_columns (source: ByteLineSource) (lexed: lexer.ByteLexedSource) 
 let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange]): String = {
     let lexed = lexer.tokenize_layout_spans(src, path);
     let source = byte_line_source(src.as_bytes());
-    let empty: Map[Int, Int] = Map.new(());
-    let closes = matching_groups(lexed.tokens, 0, [], empty);
+    let closes = matching_groups(lexed.tokens);
     let headers: Map[Int, Int] = Map.new(());
     let flat = measure_flat_layout(source, lexed, closes);
     let x = WidthLayout {
@@ -134,7 +133,7 @@ let flattened_gap_width (tokens: Array[lexer.Token]) (i: Int): Int = {
 let measure_flat_layout
     (source: ByteLineSource)
     (lexed: lexer.ByteLexedSource)
-    (closes: Map[Int, Int]): FlatLayout
+    (closes: DelimiterIndex): FlatLayout
 = {
     let columns = [0];
     let hard_boundaries: Array[Int] = [];
@@ -150,7 +149,7 @@ let measure_flat_layout
         } else if comment || next_lf_byte(source.bytes, gap_start, gap_end) == gap_end {
             lexer.source_units_in(source.bytes, gap_start, gap_end)
         } else { flattened_gap_width(lexed.tokens, i) };
-        let expanded_brace = lexed.tokens[i] == TokLBrace && match Map.get(closes, i) {
+        let expanded_brace = lexed.tokens[i] == TokLBrace && match group_end(closes, i) {
             Some(close) => width_line_start(source, lexed.byte_starts[i])
                 != width_line_start(source, lexed.byte_starts[close]),
             None => false
@@ -198,8 +197,7 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
         };
         assert_eq(interpolated, interpolation != "");
         let source = byte_line_source(src.as_bytes());
-        let empty: Map[Int, Int] = Map.new(());
-        let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens, 0, [], empty));
+        let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
         let extra = interpolation.len();
         assert_eq(
             flat.columns,
@@ -224,8 +222,7 @@ pub let test_width_suffix_caps_long_delimiter_runs (): Unit = {
     let src = "f(".repeat(count + 1).concat("x").concat(")".repeat(count)).concat("// keep\n)");
     let lexed = lexer.tokenize_byte_spans(src, "<test>");
     let source = byte_line_source(src.as_bytes());
-    let empty: Map[Int, Int] = Map.new(());
-    let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens, 0, [], empty));
+    let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
     let token_count = lexed.tokens.len();
     let first_close = (count + 1) * 2 + 1;
     assert_eq(
@@ -274,7 +271,7 @@ let final_payload (x: WidthLayout) (at: Int) (close: Int): Int =
         || x.lexed.tokens[at] == TokMatch || x.lexed.tokens[at] == TokSelect
         || x.lexed.tokens[at] == TokFor { -1 }
     else {
-        match Map.get(x.closes, at) {
+        match group_end(x.closes, at) {
             Some(end) => if end == close - 1 { at }
             else { final_payload(x, end + 1, close) },
             None => final_payload(x, at + 1, close)
@@ -310,7 +307,7 @@ let final_callback (x: WidthLayout) (at: Int) (payload: Int): Bool =
     else {
         final_callback(
             x,
-            match Map.get(x.closes, at) {
+            match group_end(x.closes, at) {
                 Some(end) => end + 1,
                 None => at + 1
             },
@@ -332,7 +329,7 @@ let hugging_prefix_end (x: WidthLayout) (start: Int) (at: Int) (payload: Int): I
         hugging_prefix_end(
             x,
             start,
-            match Map.get(x.closes, at) {
+            match group_end(x.closes, at) {
                 Some(end) => end + 1,
                 None => at + 1
             },
@@ -345,7 +342,7 @@ let hugging_prefix_end (x: WidthLayout) (start: Int) (at: Int) (payload: Int): I
 let signature_breaks
     (source: ByteLineSource)
     (lexed: lexer.ByteLexedSource)
-    (closes: Map[Int, Int])
+    (closes: DelimiterIndex)
     (flat: FlatLayout)
     (i: Int)
     (acc: Map[Int, Int]): Map[Int, Int]
@@ -381,7 +378,7 @@ let signature_breaks
             lexed,
             closes,
             flat,
-            match Map.get(closes, i) {
+            match group_end(closes, i) {
                 Some(e) => e + 1,
                 None => i + 1
             },
@@ -389,14 +386,14 @@ let signature_breaks
         )
     }
 
-let header_equals (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int) (end: Int): Int =
+let header_equals (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: Int) (end: Int): Int =
     if i >= lexed.tokens.len() || lexed.byte_starts[i] >= end { -1 }
     else if lexed.tokens[i] == TokEq { i }
     else {
         header_equals(
             lexed,
             closes,
-            match Map.get(closes, i) {
+            match group_end(closes, i) {
                 Some(e) => e + 1,
                 None => i + 1
             },
@@ -404,17 +401,17 @@ let header_equals (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int
         )
     }
 
-let signature_params_start (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int): Int = {
+let signature_params_start (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: Int): Int = {
     let after_name = if lexed.tokens[i] == TokDot { i + 2 } else { i };
     if lexed.tokens[after_name] == TokLBracket {
-        Map.get(closes, after_name).unwrap_or(after_name) + 1
+        group_end(closes, after_name).unwrap_or(after_name) + 1
     } else { after_name }
 }
 
 let header_parameters
     (source: ByteLineSource)
     (lexed: lexer.ByteLexedSource)
-    (closes: Map[Int, Int])
+    (closes: DelimiterIndex)
     (flat: FlatLayout)
     (i: Int)
     (eq: Int)
@@ -442,7 +439,7 @@ let header_parameters
                 i,
                 Map.insert(acc, i, 4)
             ),
-            _ => match Map.get(closes, i) {
+            _ => match group_end(closes, i) {
                 Some(e) => header_parameters(
                     source,
                     lexed,
@@ -571,14 +568,14 @@ pub let test_width_preserves_prefix_and_literal_bytes (): Unit = {
 
 // A closure's parameter commas are not argument separators. A pipe following
 // an operand is bitwise OR; only a pipe in operand position opens a closure.
-let closure_end (lexed: lexer.ByteLexedSource) (closes: Map[Int, Int]) (i: Int) (end: Int): Int =
+let closure_end (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: Int) (end: Int): Int =
     if i >= end { end }
     else if lexed.tokens[i] == TokPipe { i }
     else {
         closure_end(
             lexed,
             closes,
-            match Map.get(closes, i) {
+            match group_end(closes, i) {
                 Some(e) => e + 1,
                 None => i + 1
             },
@@ -632,7 +629,7 @@ let link_end (x: WidthLayout) (i: Int) (end: Int): Int =
     else {
         link_end(
             x,
-            match Map.get(x.closes, i) {
+            match group_end(x.closes, i) {
                 Some(e) => e + 1,
                 None => i + 1
             },
@@ -697,7 +694,7 @@ let width_range
             if tok == TokElse && !if_indents.is_empty() {
                 if_indents = if_indents.slice(0, if_indents.len() - 1);
             };
-            match Map.get(x.closes, i) {
+            match group_end(x.closes, i) {
                 Some(close) => {
                     let anchor = x.indent.get();
                     let nonempty = close > i + 1;
