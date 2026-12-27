@@ -838,6 +838,10 @@ def check_identifier_diagnostics(compiler):
              "priintln", "function", "unbound function: priintln", ["println"]),
             ('enum Signal { Waiting }\nlet demo () = Waiitng\n',
              "Waiitng", "variable", "unbound variant/function: Waiitng", ["Waiting"]),
+            ('enum Choice { Alpha }\nlet demo (): Int = { let x: Choice = { let y: Int = Lost; y }; 0 }\n',
+             "Lost", "variable", "unbound variant/function: Lost", []),
+            ('enum Choice { Alpha }\nlet demo (): Choice = { let y: Int = Lost; y }\n',
+             "Lost", "variable", "unbound variant/function: Lost", []),
             ('use sibling;\nlet demo () = HiddneCase\n',
              "HiddneCase", "variable", "unbound variant/function: HiddneCase", []),
             ('enum Left { Collision }\nenum Right { Collision }\nlet demo () = Collisoin\n',
@@ -969,11 +973,17 @@ def check_identifier_diagnostics(compiler):
             field_case(source, source.rindex(name), name, receiver, suggestions)
             for source, name, receiver, suggestions in dotted_paths
         ]
-        check_identifier_cases(compiler, project, scratch, path, clean, cases)
+        # Keep live sessions within the guarded compiler's process deadline.
+        for start in range(0, len(cases), 20):
+            check_identifier_cases(compiler, project, scratch, path, clean, cases[start:start + 20])
 
         choice = 'enum Choice { Alpha(Int), Beta }\r\nenum Other { Alphi, Signal }\r\n'
         variants = (
             (choice + 'let demo (): Int = { let x: Choice = Beeta; 0 }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): Int = { let x: Choice = { let y: Other = Alphj; y }; 0 }\n',
+             "Alphj", "Other", ["Alphi"], None),
+            (choice + 'let demo (): Int = { let x: Choice = { let y: Int = 0; Beeta }; 0 }\n',
              "Beeta", "Choice", ["Beta"], ""),
             (choice + 'let demo (): Int = { let x: Choice = Alhpa(1); 0 }\n',
              "Alhpa", "Choice", ["Alpha"], ""),

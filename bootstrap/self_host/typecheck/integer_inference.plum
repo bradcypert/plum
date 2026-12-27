@@ -59,9 +59,14 @@ let infer_expected_with_context
     (consumer: MatchResultUse): InferResult
 = {
     let expected = subst_apply(acc, expected0);
-    let use_site = match (consumer, expected) {
-        (UnverifiedResult, ITEnum(_, _)) | (UnverifiedResult, ITFunction(_, ITEnum(_, _))) =>
-            DiagnosticResult(expected),
+    // An inner annotation supersedes a hint inherited from an outer binding.
+    // A conflicting result type cannot verify an edit against the outer use.
+    let use_site = match consumer {
+        ExpectedResult(want) if want != expected0 => DiagnosticResult(expected),
+        UnverifiedResult | DiagnosticResult(_) => match expected {
+            ITEnum(_, _) | ITFunction(_, ITEnum(_, _)) => DiagnosticResult(expected),
+            _ => UnverifiedResult,
+        },
         _ => consumer,
     };
     if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
