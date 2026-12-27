@@ -3281,8 +3281,8 @@ let enum_path_name (base: parser.PExpr): Option[String] =
 let has_bare_variant (p2: Program2) (name: String): Bool =
     lexer.is_capitalized(name) && !Array.is_empty(variant_candidates(p2.ctx, name))
 
-// A missing member can also be a method or associated function. A
-// lowercase member is a possible tag only for enums that declare one.
+// A missing member can also be a method or associated function. Only
+// diagnose a lowercase member as a tag if it resembles a lowercase variant.
 let variant_in_type
     (p2: Program2)
     (written: String)
@@ -3293,13 +3293,13 @@ let variant_in_type
         Some(info) => {
             let variant = enum_variant(info, tag);
             if Option.is_some(variant) { note_resolved_variant(offset, info.name) }
-            else if (
-                lexer.is_capitalized(tag)
-                    || Array.any(info.variants, |v| !lexer.is_capitalized(v.tag))
-            )
-                && !module_in_program(p2, resolve_module(written))
+            else if !module_in_program(p2, resolve_module(written))
                 && Option.is_none(find_sig(p2, written)) && Option.is_none(builtin_sig(written)) {
-                    fail_unknown_variant(p2, info, tag, offset)
+                    let suggestions = variant_suggestions(p2, info, tag);
+                    if lexer.is_capitalized(tag)
+                        || Array.any(suggestions, |s| !lexer.is_capitalized(s)) {
+                            report_unknown_variant(info, tag, offset, suggestions)
+                        };
                 };
             variant
         },
@@ -3317,7 +3317,7 @@ let check_expected_variant
 =
     if lexer.is_capitalized(tag) && !Array.contains(parser.std_module_names(), tag) {
         match consumer {
-            ExpectedResult(want) => match subst_apply(acc, want) {
+            ExpectedResult(want) | DiagnosticResult(want) => match subst_apply(acc, want) {
                 ITEnum(owner, _) | ITFunction(_, ITEnum(owner, _)) => match find_enum(p2.ctx, owner) {
                     Some(info) => fail_unknown_variant(p2, info, tag, offset),
                     None => (),
@@ -6641,7 +6641,7 @@ let unify_branch_result
 // A branch can have a known result type even when literal inference was
 // skipped. Carry that context to name lookup without seeding unification.
 let branch_use (consumer: MatchResultUse): MatchResultUse = match consumer {
-    ExpectedResult(_) => consumer,
+    ExpectedResult(_) | DiagnosticResult(_) => consumer,
     _ => UnverifiedResult,
 }
 

@@ -59,8 +59,13 @@ let infer_expected_with_context
     (consumer: MatchResultUse): InferResult
 = {
     let expected = subst_apply(acc, expected0);
+    let use_site = match (consumer, expected) {
+        (UnverifiedResult, ITEnum(_, _)) | (UnverifiedResult, ITFunction(_, ITEnum(_, _))) =>
+            DiagnosticResult(expected),
+        _ => consumer,
+    };
     if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
-        infer_expr_with_use(p2, state, env, acc, e, consumer)
+        infer_expr_with_use(p2, state, env, acc, e, use_site)
     } else {
         match e {
             EInt(text, offset) => match expected {
@@ -77,7 +82,7 @@ let infer_expected_with_context
                 let r = infer_expected_value(p2, state, env, acc, inner, expected, defer_mismatch);
                 let s = seed_expected_result(r.subst, r.ty, Some(expected));
                 infer_typed_unary(op, InferResult { subst: s, ..r })
-            } else { infer_expr_with_use(p2, state, env, acc, e, consumer) },
+            } else { infer_expr_with_use(p2, state, env, acc, e, use_site) },
             EUnsafe(block) => {
                 let was = UNSAFE.get();
                 UNSAFE.set(true);
@@ -120,7 +125,7 @@ let infer_expected_with_context
                         defer_mismatch,
                         consumer
                     )
-                } else { infer_expr_with_use(p2, state, env, acc, e, consumer) },
+                } else { infer_expr_with_use(p2, state, env, acc, e, use_site) },
             EBlock(block) => infer_expected_block(
                 p2,
                 state,
@@ -261,7 +266,7 @@ let infer_expected_with_context
                 close,
                 Some(expected)
             ),
-            _ => infer_expr_with_use(p2, state, env, acc, e, consumer),
+            _ => infer_expr_with_use(p2, state, env, acc, e, use_site),
         }
     }
 }

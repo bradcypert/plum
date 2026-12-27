@@ -105,6 +105,13 @@ def check(compiler):
             }, diagnostic
             assert diagnostic["message"] == "`Result` has no associated function `add_then`", diagnostic
 
+            member = "enum E { alpha, Beta }\nlet demo () = E.add_then(1)\n"
+            client.notify("didChange", path, member)
+            client.request("textDocument/formatting")
+            [diagnostic] = client.notifications[-1]["params"]["diagnostics"]
+            assert diagnostic["code"] == "TYPE_ERROR", diagnostic
+            assert diagnostic["message"] == "`E` has no associated function `add_then`", diagnostic
+
             client.notify("didChange", path, fixed)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == [], client.notifications[-1]
@@ -966,6 +973,12 @@ def check_identifier_diagnostics(compiler):
 
         choice = 'enum Choice { Alpha(Int), Beta }\r\nenum Other { Alphi, Signal }\r\n'
         variants = (
+            (choice + 'let demo (): Int = { let x: Choice = Beeta; 0 }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): Int = { let x: Choice = Alhpa(1); 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo (): Int = { let x: Choice = Alhpa(true); 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], None),
             (choice + 'let demo (): Array[Choice] = [Beeta]\n',
              "Beeta", "Choice", ["Beta"], ""),
             (choice + 'let demo (): (Choice, Bool) = (Beeta, false)\n',

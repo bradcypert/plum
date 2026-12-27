@@ -5,6 +5,8 @@ use parser;
 enum MatchResultUse {
     DirectResult,
     ExpectedResult(ITy),
+    // A local annotation identifies a type without proving later uses.
+    DiagnosticResult(ITy),
     UnaryResult(parser.UOp, MatchResultUse),
     OperandResult(parser.BOp, Option[parser.PExpr], TyEnv, MatchResultUse),
     ClosureResult(Array[ITy], MatchResultUse),
@@ -223,7 +225,7 @@ let match_result_fits
 =
     match consumer {
         DirectResult => true,
-        UnverifiedResult => false,
+        UnverifiedResult | DiagnosticResult(_) => false,
         ExpectedResult(want) => !has_unresolved_type(subst_apply(acc, want))
             && Option.is_some(choice_unify(acc, actual, want)),
         // A call unwraps one closure. A returned closure is itself a value.

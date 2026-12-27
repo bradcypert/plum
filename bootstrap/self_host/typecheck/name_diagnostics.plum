@@ -243,12 +243,22 @@ let variant_fix
         verified_variant_fix(location, tag, candidate.enum_name, choices)
     }
 
-let fail_unknown_variant (p2: Program2) (info: EnumInfo) (tag: String) (offset: Int): Unit = {
+let variant_suggestions (p2: Program2) (info: EnumInfo) (tag: String): Array[String] =
+    if type_is_visible(p2.current, info.module, info.is_pub) {
+        nearby_identifiers(tag, Array.map(info.variants, |v| v.tag), 2, |_name| true)
+    } else { [] }
+
+let fail_unknown_variant (p2: Program2) (info: EnumInfo) (tag: String) (offset: Int): Unit =
+    report_unknown_variant(info, tag, offset, variant_suggestions(p2, info, tag))
+
+let report_unknown_variant
+    (info: EnumInfo)
+    (tag: String)
+    (offset: Int)
+    (suggestions: Array[String]): Unit
+= {
     let owner = parser.display_type_name(info.name);
     let location = identifier_error_location(tag, offset);
-    let suggestions = if type_is_visible(p2.current, info.module, info.is_pub) {
-        nearby_identifiers(tag, Array.map(info.variants, |v| v.tag), 2, |_name| true)
-    } else { [] };
     let fix = match location {
         Some(loc) if offset >= 0 && suggestions.len() == 1
             && Array.filter(info.variants, |v| v.tag == suggestions[0]).len() == 1 =>
