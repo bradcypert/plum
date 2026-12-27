@@ -949,14 +949,11 @@ let join_but_last (parts: Array[String]) (i: Int) (acc: String): String =
     else if acc == "" { join_but_last(parts, i + 1, parts[i]) }
     else { join_but_last(parts, i + 1, acc.concat(".").concat(parts[i])) }
 
+let enum_variant (info: EnumInfo) (tag: String): Option[VariantLookup] =
+    Option.map(find_variant_acc(info.variants, tag, 0), |v| variant_lookup(info, v))
+
 pub let find_variant_in (ctx: TyContext) (enum_name: String) (tag: String): Option[VariantLookup] =
-    match find_enum(ctx, enum_name) {
-        None => None,
-        Some(info) => match find_variant_acc(info.variants, tag, 0) {
-            Some(v) => Some(variant_lookup(info, v)),
-            None => None,
-        },
-    }
+    Option.and_then(find_enum(ctx, enum_name), |info| enum_variant(info, tag))
 
 // --- AST annotation -> `ITy` ---
 

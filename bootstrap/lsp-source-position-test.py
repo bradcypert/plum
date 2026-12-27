@@ -105,6 +105,13 @@ def check(compiler):
             }, diagnostic
             assert diagnostic["message"] == "`Result` has no associated function `add_then`", diagnostic
 
+            member = "enum E { alpha, Beta }\nlet demo () = E.add_then(1)\n"
+            client.notify("didChange", path, member)
+            client.request("textDocument/formatting")
+            [diagnostic] = client.notifications[-1]["params"]["diagnostics"]
+            assert diagnostic["code"] == "TYPE_ERROR", diagnostic
+            assert diagnostic["message"] == "`E` has no associated function `add_then`", diagnostic
+
             client.notify("didChange", path, fixed)
             client.request("textDocument/formatting")
             assert client.notifications[-1]["params"]["diagnostics"] == [], client.notifications[-1]
@@ -792,6 +799,7 @@ def check_identifier_diagnostics(compiler):
             "pub let suggset (n: Int): Int = n\n"
             "let adjutx (n: Int): Int = n\n"
             "enum HiddenSignal { HiddenCase }\n"
+            "pub enum Event[T] { Start(T), Stop }\n"
             "pub struct Card { pub name: String, naze: String, secret: String }\n"
             "pub struct Folder { pub card: Card }\n"
         )
@@ -828,8 +836,12 @@ def check_identifier_diagnostics(compiler):
              "aapply", "function", "unbound function: aapply", ["apply"]),
             ('let demo (): Unit = priintln("hello")\n',
              "priintln", "function", "unbound function: priintln", ["println"]),
-            ('enum Signal { Waiting }\nlet demo (): Signal = Waiitng\n',
+            ('enum Signal { Waiting }\nlet demo () = Waiitng\n',
              "Waiitng", "variable", "unbound variant/function: Waiitng", ["Waiting"]),
+            ('enum Choice { Alpha }\nlet demo (): Int = { let x: Choice = { let y: Int = Lost; y }; 0 }\n',
+             "Lost", "variable", "unbound variant/function: Lost", []),
+            ('enum Choice { Alpha }\nlet demo (): Choice = { let y: Int = Lost; y }\n',
+             "Lost", "variable", "unbound variant/function: Lost", []),
             ('use sibling;\nlet demo () = HiddneCase\n',
              "HiddneCase", "variable", "unbound variant/function: HiddneCase", []),
             ('enum Left { Collision }\nenum Right { Collision }\nlet demo () = Collisoin\n',
@@ -961,99 +973,98 @@ def check_identifier_diagnostics(compiler):
             field_case(source, source.rindex(name), name, receiver, suggestions)
             for source, name, receiver, suggestions in dotted_paths
         ]
-        client = Client(compiler, scratch)
-        document = {"uri": uri(path)}
+        # Keep live sessions within the guarded compiler's process deadline.
+        for start in range(0, len(cases), 20):
+            check_identifier_cases(compiler, project, scratch, path, clean, cases[start:start + 20])
 
-        def change(source, version):
-            client.send("textDocument/didChange", {
-                "textDocument": {**document, "version": version},
-                "contentChanges": [{"text": source}],
-            })
-            client.request("textDocument/formatting")
-            notice = client.notifications[-1]["params"]
-            assert notice["uri"] == document["uri"], notice
-            return notice["diagnostics"]
-
-        def actions(diagnostic):
-            return client.request("textDocument/codeAction", {
-                "textDocument": document,
-                "range": diagnostic["range"],
-                "context": {"only": ["quickfix"], "diagnostics": [diagnostic]},
-            })
-
-        try:
-            client.request("initialize", {
-                "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
-            })
-            client.send("textDocument/didOpen", {
-                "textDocument": {**document, "text": clean, "version": 0}
-            })
-            for i, (source, start, name, code, message, data, suggestions, suffix) in enumerate(cases):
-                version = i * 2 + 1
-                end = start + len(name)
-                [editor] = change(source, version)
-                assert editor["code"] == code, editor
-                if suggestions:
-                    quoted = [f"`{candidate}`" for candidate in suggestions]
-                    alternatives = " or ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
-                    message += f". Did you mean {alternatives}?"
-                    data["suggestions"] = suggestions
-                editor_data = {key: value for key, value in editor["data"].items() if key != "fix"}
-                assert editor["message"] == message and editor_data == data, editor
-                assert editor["range"] == {
-                    "start": diagnostic_position(source, start),
-                    "end": diagnostic_position(source, end),
-                }, editor
-                assert path.read_bytes() == clean.encode()
-
-                path.write_bytes(source.encode())
-                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
-                if code == "UNKNOWN_FIELD":
-                    terminal = subprocess.run([compiler, "check", native_path(project)],
-                                              capture_output=True, timeout=60, text=True, encoding="utf-8")
-                    output = terminal.stdout + terminal.stderr
-                    line = source.count("\n", 0, start) + 1
-                    prefix = source[source.rfind("\n", 0, start) + 1:start]
-                    cells = len(prefix) + prefix.count("😀")
-                    assert terminal.returncode == 1 and message in output, output
-                    assert f"main.plum:{line}:{len(prefix) + 1}" in output, output
-                    assert " " * len(str(line)) + " | " + " " * cells + "^" in output.splitlines(), output
-                path.write_bytes(clean.encode())
-                for field in ("code", "message"):
-                    assert report[field] == editor[field], report
-                assert report["data"] == editor_data, report
-                location = report["location"]
-                assert (location["start"], location["end"]) == (start, end), report
-
-                if len(suggestions) == 1 and suffix is not None:
-                    replacement = suggestions[0] + suffix
-                    title = f"Replace with `{replacement}`"
-                    assert report["fix"] == {
-                        "title": title,
-                        "edits": [{"start": start, "end": end, "text": replacement}],
-                    }, report
-                    [action] = actions(editor)
-                    assert action["title"] == title and action["kind"] == "quickfix", action
-                    assert action["edit"]["documentChanges"] == [{
-                        "textDocument": {**document, "version": version},
-                        "edits": [{"range": editor["range"], "newText": replacement}],
-                    }], action
-                    assert change(source[:start] + replacement + source[end:], version + 1) == []
-                    assert actions(editor) == []
-                else:
-                    assert "fix" not in report and "fix" not in editor["data"], (report, editor)
-                    assert actions(editor) == []
-                assert path.read_bytes() == clean.encode()
-
-            assert change(clean, len(cases) * 2 + 1) == []
-            assert client.request("shutdown") is None
-            client.send("exit")
-            client.proc.wait(timeout=10)
-            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
-        finally:
-            if client.proc.poll() is None:
-                client.proc.kill()
-                client.proc.wait()
+        choice = 'enum Choice { Alpha(Int), Beta }\r\nenum Other { Alphi, Signal }\r\n'
+        variants = (
+            (choice + 'let demo (): Int = { let x: Choice = Beeta; 0 }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): Int = { let x: Choice = { let y: Other = Alphj; y }; 0 }\n',
+             "Alphj", "Other", ["Alphi"], None),
+            (choice + 'let demo (): Int = { let x: Choice = { let y: Int = 0; Beeta }; 0 }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): Int = { let x: Choice = Alhpa(1); 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo (): Int = { let x: Choice = Alhpa(true); 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            (choice + 'let demo (): Array[Choice] = [Beeta]\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): (Choice, Bool) = (Beeta, false)\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): (Bool) -> Choice = |b| Beeta\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): Choice = { let (tx, rx) = channel[Int](); '
+             'select { msg = rx => Beeta, else => Beta } }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (): Choice = if true { Beeta } else { Beta }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            (choice + 'let demo (v: Bool): Choice = match v { true => Beeta, _ => Beta }\n',
+             "Beeta", "Choice", ["Beta"], ""),
+            ('enum State { alpha, Beta }\nlet demo () = State.alhpa\n',
+             "alhpa", "State", ["alpha"], ""),
+            ('enum Signal { Waiting }\nlet demo (): Signal = Waiitng\n',
+             "Waiitng", "Signal", ["Waiting"], ""),
+            (choice + 'let demo () = { let label = "😀"; Choice.Alhpa }\r\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo (): (Int) -> Choice = Alhpa\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo (): Choice = Alhpa(1)\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo () = Choice.Alha(1)\n',
+             "Alha", "Choice", ["Alpha"], ""),
+            (choice + 'let demo () = Choice.Alphaa(1)\n',
+             "Alphaa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo () = Choice.Alhpa(true)\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            (choice + 'let demo () = Choice.Alhpa()\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            (choice + 'let demo (): Choice = Choice.Alhpa\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            ('enum State { Read, Read }\nlet demo () = State.Red\n',
+             "Red", "State", ["Read"], None),
+            (choice + 'let demo () = Choice.Signal\n',
+             "Signal", "Choice", [], None),
+            (choice + 'let demo () = Choice.Alhpa(1)\nlet Choice.Alpha (x: Int): Int = x\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            ('enum State { Read, Ready }\nlet demo () = State.Red\n',
+             "Red", "State", ["Read"], ""),
+            ('enum State { Read, Real }\nlet demo () = State.Ream\n',
+             "Ream", "State", ["Read", "Real"], None),
+            ('use sibling as s;\nlet demo (): s.Event[Int] = s.Event.Strat(1)\n',
+             "Strat", "sibling.Event", ["Start"], ""),
+            ('use sibling as s;\nlet demo (): s.Event[String] = s.Event.Strat(1)\n',
+             "Strat", "sibling.Event", ["Start"], None),
+            (choice + 'let demo (v: Choice): Int = match v { Alhpa(n) => n, _ => 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo (v: Choice): Int = match v { Choice.Alhpa(n) => n, _ => 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], ""),
+            (choice + 'let demo (v: Choice): Int = match v { Alhpa(n) => n }\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            (choice + 'let demo (v: Choice): Int = match v { Alhpa => 1, _ => 0 }\n',
+             "Alhpa", "Choice", ["Alpha"], None),
+            (choice + 'let demo (v: Choice): Int = match v { Signal => 1, _ => 0 }\n',
+             "Signal", "Choice", [], None),
+            ('use sibling as s;\nlet demo (v: Option[s.Event[Int]]): Int = '
+             'match v { Some(Strat(n)) => n, _ => 0 }\n',
+             "Strat", "sibling.Event", ["Start"], ""),
+            ('let demo (): Option[Int] = Option.Smoe(1)\n',
+             "Smoe", "Option", ["Some"], ""),
+            ('let demo (): Result[Int, String] = Result.Okk(1)\n',
+             "Okk", "Result", ["Ok"], ""),
+            ('use sibling;\nlet demo () = sibling.HiddenSignal.HiddneCase\n',
+             "HiddneCase", "sibling.HiddenSignal", [], None),
+        )
+        cases = [
+            (source, source.rindex(tag), tag, "UNKNOWN_VARIANT",
+             f"enum {owner} has no variant named {tag}", {"tag": tag, "enumName": owner},
+             suggestions, suffix)
+            for source, tag, owner, suggestions, suffix in variants
+        ]
+        # Each edit runs a compiler check. Keep each session within sh's deadline.
+        for start in range(0, len(cases), 8):
+            check_identifier_cases(compiler, project, scratch, path, clean, cases[start:start + 8])
 
         # Dotted lowering keeps the field's declared type identity even
         # when an imported module defines a struct with the same name.
@@ -1073,6 +1084,102 @@ def check_identifier_diagnostics(compiler):
             fixed = shadowed[:start] + replacement + shadowed[start + len(name):]
             (sibling / "sibling.plum").write_bytes(fixed.encode())
             assert cli_json_report(compiler, 0, native_path(project), "--diagnostics=json")["diagnostics"] == []
+
+
+def check_identifier_cases(compiler, project, scratch, path, clean, cases):
+    client = Client(compiler, scratch)
+    document = {"uri": uri(path)}
+
+    def change(source, version):
+        client.send("textDocument/didChange", {
+            "textDocument": {**document, "version": version},
+            "contentChanges": [{"text": source}],
+        })
+        client.request("textDocument/formatting")
+        notice = client.notifications[-1]["params"]
+        assert notice["uri"] == document["uri"], notice
+        return notice["diagnostics"]
+
+    def actions(diagnostic):
+        return client.request("textDocument/codeAction", {
+            "textDocument": document,
+            "range": diagnostic["range"],
+            "context": {"only": ["quickfix"], "diagnostics": [diagnostic]},
+        })
+
+    try:
+        client.request("initialize", {
+            "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
+        })
+        client.send("textDocument/didOpen", {
+            "textDocument": {**document, "text": clean, "version": 0}
+        })
+        for i, (source, start, name, code, message, data, suggestions, suffix) in enumerate(cases):
+            version = i * 2 + 1
+            end = start + len(name)
+            [editor] = change(source, version)
+            assert editor["code"] == code, editor
+            if suggestions:
+                quoted = [f"`{candidate}`" for candidate in suggestions]
+                alternatives = " or ".join(filter(None, (", ".join(quoted[:-1]), quoted[-1])))
+                message += f". Did you mean {alternatives}?"
+                data["suggestions"] = suggestions
+            editor_data = {key: value for key, value in editor["data"].items() if key != "fix"}
+            assert editor["message"] == message and editor_data == data, editor
+            assert editor["range"] == {
+                "start": diagnostic_position(source, start),
+                "end": diagnostic_position(source, end),
+            }, editor
+            assert path.read_bytes() == clean.encode()
+
+            path.write_bytes(source.encode())
+            [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+            if code == "UNKNOWN_FIELD":
+                terminal = subprocess.run([compiler, "check", native_path(project)],
+                                          capture_output=True, timeout=60, text=True, encoding="utf-8")
+                output = terminal.stdout + terminal.stderr
+                line = source.count("\n", 0, start) + 1
+                prefix = source[source.rfind("\n", 0, start) + 1:start]
+                cells = len(prefix) + prefix.count("😀")
+                assert terminal.returncode == 1 and message in output, output
+                assert f"main.plum:{line}:{len(prefix) + 1}" in output, output
+                assert " " * len(str(line)) + " | " + " " * cells + "^" in output.splitlines(), output
+            path.write_bytes(clean.encode())
+            for field in ("code", "message"):
+                assert report[field] == editor[field], report
+            assert report["data"] == editor_data, report
+            location = report["location"]
+            assert (location["start"], location["end"]) == (start, end), report
+
+            if len(suggestions) == 1 and suffix is not None:
+                replacement = suggestions[0] + suffix
+                title = f"Replace with `{replacement}`"
+                assert report["fix"] == {
+                    "title": title,
+                    "edits": [{"start": start, "end": end, "text": replacement}],
+                }, report
+                [action] = actions(editor)
+                assert action["title"] == title and action["kind"] == "quickfix", action
+                assert action["edit"]["documentChanges"] == [{
+                    "textDocument": {**document, "version": version},
+                    "edits": [{"range": editor["range"], "newText": replacement}],
+                }], action
+                assert change(source[:start] + replacement + source[end:], version + 1) == []
+                assert actions(editor) == []
+            else:
+                assert "fix" not in report and "fix" not in editor["data"], (report, editor)
+                assert actions(editor) == []
+            assert path.read_bytes() == clean.encode()
+
+        assert change(clean, len(cases) * 2 + 1) == []
+        assert client.request("shutdown") is None
+        client.send("exit")
+        client.proc.wait(timeout=10)
+        assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+    finally:
+        if client.proc.poll() is None:
+            client.proc.kill()
+            client.proc.wait()
 
 
 def check_unresolved_type_annotations(compiler):
