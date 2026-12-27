@@ -59,7 +59,7 @@ let width_token_columns (source: ByteLineSource) (lexed: lexer.ByteLexedSource) 
 }
 
 let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange]): String = {
-    let lexed = lexer.tokenize_byte_spans(src, path);
+    let lexed = lexer.tokenize_layout_spans(src, path);
     let source = byte_line_source(src.as_bytes());
     let empty: Map[Int, Int] = Map.new(());
     let closes = matching_groups(lexed.tokens, 0, [], empty);
