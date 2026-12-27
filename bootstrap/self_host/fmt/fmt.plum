@@ -731,8 +731,10 @@ pub let test_spacing_preserves_source_runs (): Unit = {
     check_spacing("a+\tb  + c", "a + b + c");
 }
 
-let format_once (path: String) (src: String): String = {
-    let lexed = lexer.tokenize_spanned_at(src, path);
+let format_once (path: String) (src: String): String =
+    indent_layout(path, src, lexer.tokenize_spanned_at(src, path))
+
+let indent_layout (path: String) (src: String) (lexed: lexer.LexedSource): String = {
     parser.set_source_context(path, src, lexed.starts, lexed.ends);
     let source = indent_source(src, lexed);
     parser.record_spans_where(|start, end| crosses_line(source, start, end));
