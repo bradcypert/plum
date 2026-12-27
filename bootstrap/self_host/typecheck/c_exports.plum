@@ -42,7 +42,7 @@ let check_c_export_header
 }
 
 let is_c_void_param (param: parser.ParamNode): Bool = match param {
-    ParamPatternTy(PTuple(elems), None, _) => Array.is_empty(elems),
+    ParamPatternTy(PTuple(elems, _), None, _) => Array.is_empty(elems),
     _ => false,
 }
 

@@ -199,6 +199,7 @@ def check(compiler):
     check_argument_diagnostics(compiler)
     check_call_arity_diagnostics(compiler)
     check_variant_arity_diagnostics(compiler)
+    check_variant_payload_type_diagnostics(compiler)
     check_type_arity_diagnostics(compiler)
     check_ambiguous_type_names(compiler)
     check_ambiguous_type_choices(compiler)
@@ -2445,70 +2446,179 @@ def check_variant_arity_diagnostics(compiler):
             ("let demo (): Option[Int] = Some()\n",
              ")", "Some", "Option", 1, 0, None),
         )
-        client = Client(compiler, scratch)
-        try:
-            client.request("initialize", {"capabilities": {
-                "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
-            }})
-            client.notify("didOpen", path, clean)
-            client.request("textDocument/formatting")
-            assert client.notifications[-1]["params"]["diagnostics"] == []
-            for source, marker, tag, owner, expected, actual, declared in cases:
-                start = source.rindex(marker)
-                # Include the following token in the marker for nested delimiters.
-                highlighted = marker[0] if marker in ("))", "_)") else marker
-                end = start + len(highlighted)
-                client.notify("didChange", path, source)
-                client.request("textDocument/formatting")
-                [editor] = client.notifications[-1]["params"]["diagnostics"]
-                assert editor["code"] == "VARIANT_ARITY_MISMATCH", editor
-                assert editor["data"] == {
-                    "tag": tag, "enumName": owner, "expected": expected, "actual": actual,
-                }, editor
-                assert editor["range"] == {
-                    "start": diagnostic_position(source, start), "end": diagnostic_position(source, end),
-                }, (source, editor)
-                assert path.read_bytes() == clean.encode()
+        check_variant_diagnostic_cases(compiler, project, scratch, path, clean, [
+            (
+                source, marker, 1 if marker in ("))", "_)") else len(marker),
+                "VARIANT_ARITY_MISMATCH",
+                {"tag": tag, "enumName": owner, "expected": expected, "actual": actual},
+                None if declared is None else (declared, source if declared == path else definitions),
+            )
+            for source, marker, tag, owner, expected, actual, declared in cases
+        ])
 
-                path.write_bytes(source.encode())
-                [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
-                path.write_bytes(clean.encode())
-                for field in ("code", "data", "message"):
-                    assert report[field] == editor[field], report
-                location = report["location"]
-                assert (location["start"], location["end"]) == (start, end), (source, report)
-                if declared is None:
-                    assert "related" not in report and "relatedInformation" not in editor
-                else:
-                    text = source if declared == path else definitions
-                    tag_start = text.index(tag)
-                    tag_end = tag_start + len(tag)
-                    message = f"{owner}.{tag} declared here"
-                    [related] = report["related"]
-                    assert related["message"] == message, related
-                    related_loc = related["location"]
-                    related_path = bytes.fromhex(related_loc["pathHex"]).replace(b"\\", b"/")
-                    assert related_path.endswith(f"/project/{declared.relative_to(project).as_posix()}".encode()), related
-                    assert (related_loc["start"], related_loc["end"]) == (tag_start, tag_end), related
-                    assert editor["relatedInformation"] == [{
-                        "message": message,
-                        "location": {"uri": uri(declared), "range": {
-                            "start": diagnostic_position(text, tag_start),
-                            "end": diagnostic_position(text, tag_end),
-                        }},
-                    }], editor
 
-            client.notify("didChange", path, clean)
+def check_variant_payload_type_diagnostics(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-variant-payload-type-") as directory:
+        root = Path(directory)
+        project, scratch = root / "project", root / "scratch"
+        project.mkdir()
+        scratch.mkdir()
+        path = project / "main.plum"
+        module = project / "events"
+        module.mkdir()
+        declaration = module / "events.plum"
+        definitions = ('let label (): String = "é😀"\r\n'
+                       'pub enum Inner { End }\r\n'
+                       'pub enum Other { Nope }\r\n'
+                       'pub struct Cell[T] { pub item: T }\r\n'
+                       'pub enum Event[T] { Pair(T, T), Tuple((T, Bool)), Record(Cell[T]), Nested(Inner), '
+                       'Callback((U8) -> U8), Fn((Int) -> Int), Work((Int) -> Event[Int]) }\r\n')
+        declaration.write_bytes(definitions.encode())
+        imported = "use events as e;\r\n"
+        clean = imported + "let demo (): e.Event[Int] = e.Event.Pair(1, 2)\r\n"
+        path.write_bytes(clean.encode())
+        cases = (
+            ('let demo () = e.Event.Pair(1, "wrong")\r\n',
+             '"wrong"', "Pair", 2, "Int", "String"),
+            ('let demo (): e.Event[Int] = e.Event.Pair("wrong", 1)\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo (): Option[e.Event[Int]] = { let label = "😀"; Some(e.Event.Pair("wrong", 1)) }\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo () = { let value: e.Event[Int] = e.Event.Pair("wrong", 1); value }\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo () = { let value: e.Event[Int] = e.Event.Pair("wrong", 1); '
+             'value == e.Event.Pair(0, 0) }\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo () = { let value: Array[(e.Event[Int], Bool)] = '
+             '[(e.Event.Pair("wrong", 1), true)]; value }\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo () = { let f: (Int) -> e.Event[Int] = |n| e.Event.Pair("wrong", n); f }\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let take (value: e.Event[Int]): Unit = ()\r\n'
+             'let demo () = take(e.Event.Pair("wrong", 1))\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo (wide: Int): e.Event[U8] = e.Event.Pair(1, wide)\r\n',
+             'wide', "Pair", 2, "U8", "Int"),
+            ('let demo () = { let label = "😀"; Some(e.Event.Pair(1, "wrong")) }\r\n',
+             '"wrong"', "Pair", 2, "Int", "String"),
+            ('let demo (): e.Event[Int] = "wrong" |> e.Event.Pair(1)\r\n',
+             '"wrong"', "Pair", 2, "Int", "String"),
+            ('let demo (): e.Event[Int] = e.Event.Callback(|n| "wrong")\r\n',
+             '|n| "wrong"', "Callback", 1, "(U8) -> U8", "(U8) -> String"),
+            ('let demo (): e.Event[Int] = e.Event.Fn(|a, b| if a { b + 1 } else { 0 })\r\n',
+             '|a, b| if a { b + 1 } else { 0 }', "Fn", 1, "(Int) -> Int", "(Bool, Int) -> Int"),
+            ('let demo () = e.Event.Work(|n| e.Event.Pair("wrong", n))\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo (v: e.Event[Int]): Int = match v { e.Event.Pair(1, "wrong") => 1, _ => 0 }\r\n',
+             '"wrong"', "Pair", 2, "Int", "String"),
+            ('let demo (v: Option[e.Event[Bool]]): Int = '
+             'match v { Some(e.Event.Pair(-0, _)) => 1, _ => 0 }\r\n',
+             '-0', "Pair", 1, "Bool", "Int"),
+            ('let demo (v: e.Event[Int]): Int = { let label = "😀"; '
+             'match v { e.Event.Tuple((1, "éscaped\\\\t")) => 1, _ => 0 } }\r\n',
+             '"éscaped\\\\t"', "Tuple", 1, "Bool", "String"),
+            ('let demo (v: e.Event[Int]): Int = '
+             'match v { e.Event.Record(e.Cell { item: 2.5 }) => 1, _ => 0 }\r\n',
+             '2.5', "Record", 1, "Int", "Float"),
+            ('let demo (v: e.Event[Int]): Int = '
+             'match v { e.Event.Pair((1 | "wrong"), 2) => 1, _ => 0 }\r\n',
+             '"wrong"', "Pair", 1, "Int", "String"),
+            ('let demo (v: e.Event[Int]): Int = '
+             'match v { e.Event.Nested(e.Other.Nope) => 1, _ => 0 }\r\n',
+             'e.Other.Nope', "Nested", 1, "events.Inner", "events.Other"),
+            ('let demo (v: e.Event[Bool]): Int = '
+             'match v { e.Event.Pair(_, ((1, "wrong"), true)) => 1, _ => 0 }\r\n',
+             '((1, "wrong"), true)', "Pair", 2, "Bool", "((Int, String), Bool)"),
+            ('let demo (v: e.Event[Bool]): Int = '
+             'match v { e.Event.Pair(_, e.Cell { item: (1, "wrong") }) => 1, _ => 0 }\r\n',
+             'e.Cell { item: (1, "wrong") }', "Pair", 2, "Bool", "events.Cell[(Int, String)]"),
+            ('let demo (v: e.Event[Bool]): Int = '
+             'match v { e.Event.Pair(_, e.Event.Pair("a", "b")) => 1, _ => 0 }\r\n',
+             'e.Event.Pair("a", "b")', "Pair", 2, "Bool", "events.Event[String]"),
+        )
+        cases = [
+            (
+                imported + source, highlighted, len(highlighted), "VARIANT_PAYLOAD_TYPE_MISMATCH",
+                {"tag": tag, "enumName": "events.Event", "payload": payload,
+                 "expected": expected, "actual": actual},
+                (declaration, definitions),
+            )
+            for source, highlighted, tag, payload, expected, actual in cases
+        ] + [
+            (
+                'let demo (v: Option[Int]): Int = match v { Some(false) => 1, _ => 0 }\n',
+                'false', 5, "VARIANT_PAYLOAD_TYPE_MISMATCH",
+                {"tag": "Some", "enumName": "Option", "payload": 1, "expected": "Int", "actual": "Bool"},
+                None,
+            ),
+        ]
+        for start in range(0, len(cases), 10):
+            check_variant_diagnostic_cases(compiler, project, scratch, path, clean, cases[start:start + 10])
+
+
+def check_variant_diagnostic_cases(compiler, project, scratch, path, clean, cases):
+    client = Client(compiler, scratch)
+    try:
+        client.request("initialize", {"capabilities": {
+            "textDocument": {"publishDiagnostics": {"relatedInformation": True}},
+        }})
+        client.notify("didOpen", path, clean)
+        client.request("textDocument/formatting")
+        assert client.notifications[-1]["params"]["diagnostics"] == []
+        for source, marker, width, code, data, declared in cases:
+            start = source.rindex(marker)
+            end = start + width
+            client.notify("didChange", path, source)
             client.request("textDocument/formatting")
-            assert client.notifications[-1]["params"]["diagnostics"] == []
-            assert client.request("shutdown") is None
-            client.send("exit")
-            client.proc.wait(timeout=10)
-            assert client.proc.returncode == 0, client.proc.stderr.read().decode()
-        finally:
-            if client.proc.poll() is None:
-                client.proc.kill()
-                client.proc.wait()
+            [editor] = client.notifications[-1]["params"]["diagnostics"]
+            assert editor["code"] == code, (source, editor)
+            assert editor["data"] == data, (source, editor)
+            assert editor["range"] == {
+                "start": diagnostic_position(source, start), "end": diagnostic_position(source, end),
+            }, (source, editor)
+            assert path.read_bytes() == clean.encode()
+
+            path.write_bytes(source.encode())
+            [report] = cli_json_report(compiler, 1, native_path(project), "--diagnostics=json")["diagnostics"]
+            path.write_bytes(clean.encode())
+            for field in ("code", "data", "message"):
+                assert report[field] == editor[field], report
+            location = report["location"]
+            assert (location["start"], location["end"]) == (start, end), (source, report)
+            if declared is None:
+                assert "related" not in report and "relatedInformation" not in editor
+            else:
+                declared_path, text = declared
+                tag = data["tag"]
+                tag_start = text.index(tag)
+                tag_end = tag_start + len(tag)
+                message = f'{data["enumName"]}.{tag} declared here'
+                [related] = report["related"]
+                assert related["message"] == message, related
+                related_loc = related["location"]
+                related_path = bytes.fromhex(related_loc["pathHex"]).replace(b"\\", b"/")
+                assert related_path.endswith(f"/project/{declared_path.relative_to(project).as_posix()}".encode()), related
+                assert (related_loc["start"], related_loc["end"]) == (tag_start, tag_end), related
+                assert editor["relatedInformation"] == [{
+                    "message": message,
+                    "location": {"uri": uri(declared_path), "range": {
+                        "start": diagnostic_position(text, tag_start),
+                        "end": diagnostic_position(text, tag_end),
+                    }},
+                }], editor
+
+        client.notify("didChange", path, clean)
+        client.request("textDocument/formatting")
+        assert client.notifications[-1]["params"]["diagnostics"] == []
+        assert client.request("shutdown") is None
+        client.send("exit")
+        client.proc.wait(timeout=10)
+        assert client.proc.returncode == 0, client.proc.stderr.read().decode()
+    finally:
+        if client.proc.poll() is None:
+            client.proc.kill()
+            client.proc.wait()
+
 
 
 def check_type_diagnostics(compiler):

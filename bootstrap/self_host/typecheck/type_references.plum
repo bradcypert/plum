@@ -13,7 +13,7 @@ let note_pattern_type_references
     if cursor < 0 { cursor }
     else {
         match source {
-            PStruct(name, fields, _) => match typed {
+            PStruct(name, fields, _, _) => match typed {
                 TPStruct(identity, checked) => {
                     let next = note_pattern_type_site(
                         path,
@@ -48,7 +48,7 @@ let note_pattern_type_references
                 },
                 _ => cursor,
             },
-            PTuple(children) => match typed {
+            PTuple(children, _) => match typed {
                 TPTuple(checked) => note_pattern_type_children(path, children, checked, cursor),
                 _ => cursor
             },

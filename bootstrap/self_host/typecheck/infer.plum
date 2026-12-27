@@ -634,7 +634,7 @@ let resolve_param_ty
         ParamPatternTy(pattern, ann, _) => match ann {
             Some(t) => resolve_ann_seen(ctx, viewer, in_scope, t),
             None => match pattern {
-                PTuple(elems) => if Array.is_empty(elems) { ITUnit } else {
+                PTuple(elems, _) => if Array.is_empty(elems) { ITUnit } else {
                     {
                         fail_tc("destructuring parameters aren't supported yet");
                         ITUnit
@@ -838,7 +838,7 @@ let bind_param (env: TyEnv) (p: parser.ParamNode) (ty: ITy): TyEnv =
         ParamIdent(name, off) => bind_local(env, name, ty, off),
         ParamPatternTy(pattern, _, _) => match pattern {
             PIdent(name, off) => bind_local(env, name, ty, off),
-            PTuple(elems) => if Array.is_empty(elems) { env } else {
+            PTuple(elems, _) => if Array.is_empty(elems) { env } else {
                 {
                     fail_tc("destructuring parameters aren't supported yet");
                     env
@@ -1650,7 +1650,7 @@ let typed_params
     else {
         let param = TParam {
             name: match params[i] {
-                ParamPatternTy(PTuple(_), _, _) => "(unit${i})",
+                ParamPatternTy(PTuple(_, _), _, _) => "(unit${i})",
                 p => parameter_name(p),
             },
             ty: subst_apply(subst, tys[i])
@@ -1979,6 +1979,11 @@ let infer_expr_inner
                     ExpectedResult(ITFunction(args, ret)) if args.len() == params.len() => ExpectedResult(
                         ret
                     ),
+                    DiagnosticResult(ITFunction(args, ret)) if args.len() == params.len() => DiagnosticResult(
+                        ret
+                    ),
+                    AnnotatedResult(ITFunction(args, ret), outer) if args.len() == params.len() =>
+                        AnnotatedResult(ret, ClosureResult(fr.tys, outer)),
                     _ => ClosureResult(fr.tys, consumer),
                 }
             )
@@ -2013,8 +2018,8 @@ let infer_expr_inner
         // `select` is not, and saying "select/channels" sent people
         // looking for a channel bug that was not there.
         ESelect(arms, _) => {
-            let expected = match consumer {
-                ExpectedResult(ITEnum(name, args)) => Some(ITEnum(name, args)),
+            let expected = match result_type_hint(consumer) {
+                Some(ITEnum(name, args)) => Some(ITEnum(name, args)),
                 _ => None,
             };
             infer_select(p2, state, env, acc, arms, expected, false)
@@ -2329,6 +2334,12 @@ let find_global_in_module
 // against `let usage (): Unit` failed as "() != Unit": the argument
 // inferred as `ITTuple([])` while the parameter resolved to `ITUnit`
 // (`resolve_param_ty` already maps the Unit PATTERN that way).
+let element_result_use (consumer: MatchResultUse) (ty: ITy): MatchResultUse =
+    match consumer {
+        ExpectedResult(_) => ExpectedResult(ty),
+        _ => DiagnosticResult(ty),
+    }
+
 let infer_tuple
     (p2: Program2)
     (state: FreshState)
@@ -2340,11 +2351,12 @@ let infer_tuple
     if Array.is_empty(elems) { ir_leaf(ITUnit, acc, state, TUnitLit) }
     else {
         let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
-        let expected = match consumer {
-            ExpectedResult(ITTuple(types)) if types.len() == elems.len() => types,
+        let expected = match result_type_hint(consumer) {
+            Some(ITTuple(types)) if types.len() == elems.len() => types,
             _ => [],
         };
-        let r = infer_list(scoped, state, env, acc, elems, expected, 0, [], []);
+        let uses = Array.map(expected, |ty| element_result_use(consumer, ty));
+        let r = infer_list(scoped, state, env, acc, elems, uses, 0, [], []);
         ir_leaf(ITTuple(r.tys), r.subst, r.state, TTupleLit(r.texprs))
     }
 
@@ -2361,7 +2373,7 @@ let infer_list
     (env: TyEnv)
     (acc: Subst)
     (exprs: Array[parser.PExpr])
-    (expected: Array[ITy])
+    (expected: Array[MatchResultUse])
     (i: Int)
     (tys: Array[ITy])
     (texprs: Array[TExpr]): InferListResult
@@ -2375,9 +2387,7 @@ let infer_list
         }
     }
     else {
-        let use_site = if i < expected.len() { ExpectedResult(expected[i]) } else {
-            UnverifiedResult
-        };
+        let use_site = if i < expected.len() { expected[i] } else { UnverifiedResult };
         let r = infer_expr_with_use(p2, state, env, acc, exprs[i], use_site);
         infer_list(
             p2,
@@ -2410,8 +2420,9 @@ let infer_array_lit
     } else {
         let anchor = integer_array_anchor(elems, 0);
         let scoped = if elems.len() > 1 { unchecked_patterns(p2) } else { p2 };
-        let use_site = match consumer {
-            ExpectedResult(ITStruct("Array", types)) if types.len() == 1 => ExpectedResult(
+        let use_site = match result_type_hint(consumer) {
+            Some(ITStruct("Array", types)) if types.len() == 1 => element_result_use(
+                consumer,
                 types[0]
             ),
             _ => UnverifiedResult,
@@ -3316,8 +3327,8 @@ let check_expected_variant
     (offset: Int): Unit
 =
     if lexer.is_capitalized(tag) && !Array.contains(parser.std_module_names(), tag) {
-        match consumer {
-            ExpectedResult(want) | DiagnosticResult(want) => match subst_apply(acc, want) {
+        match result_type_hint(consumer) {
+            Some(want) => match subst_apply(acc, want) {
                 ITEnum(owner, _) | ITFunction(_, ITEnum(owner, _)) => match find_enum(p2.ctx, owner) {
                     Some(info) => fail_unknown_variant(p2, info, tag, offset),
                     None => (),
@@ -4036,7 +4047,7 @@ let infer_call_shapes
                                                     member_offset,
                                                     args,
                                                     v,
-                                                    expected
+                                                    variant_call_expectation(expected, consumer)
                                                 )
                                             },
                                             // `Os.exit(3)` where the file DOES
@@ -4117,7 +4128,7 @@ let infer_call_shapes
                                 member_offset,
                                 args,
                                 v,
-                                expected
+                                variant_call_expectation(expected, consumer)
                             ),
                             None => infer_method_call_expected(
                                 p2,
@@ -4802,6 +4813,17 @@ let infer_namespaced_method_with_receiver
     }
 }
 
+// Plain calls can skip contextual literal inference while still carrying
+// the consumer's expected result. Seed only a compatible variant return.
+let variant_call_expectation
+    (expected: Option[ITy])
+    (consumer: MatchResultUse): Option[ITy]
+=
+    match expected {
+        Some(_) => expected,
+        None => result_type_hint(consumer),
+    }
+
 let infer_named_call
     (p2: Program2)
     (state: FreshState)
@@ -4858,7 +4880,7 @@ let infer_named_call
                             offset,
                             args,
                             v,
-                            expected
+                            variant_call_expectation(expected, consumer)
                         ),
                         None => {
                             // Ordinary calls can skip contextual literal inference,
@@ -5221,6 +5243,7 @@ struct CallArgsResult {
 // presenting their errors as function argument diagnostics.
 enum ArgumentList {
     CallArguments(Array[parser.CallArgument], String, Option[ParameterSource]),
+    VariantArguments(Array[parser.CallArgument], String, VariantLookup),
     MethodArguments(Array[parser.CallArgument], FnSig, InferResult),
     LiteralElements(Array[parser.PExpr]),
     // Use hints for widths, but let the enclosing call check the actual literal type.
@@ -5248,7 +5271,7 @@ let infer_call_args
     (texprs: Array[TExpr]): CallArgsResult
 = {
     let count = match args {
-        CallArguments(items, _, _) | MethodArguments(items, _, _) => items.len(),
+        CallArguments(items, _, _) | VariantArguments(items, _, _) | MethodArguments(items, _, _) => items.len(),
         LiteralElements(items) | ContextualElements(items) => items.len(),
     };
     if i >= count || i >= param_tys.len() {
@@ -5260,7 +5283,8 @@ let infer_call_args
     }
     else {
         let arg = match args {
-            CallArguments(items, _, _) | MethodArguments(items, _, _) => items[i].value,
+            CallArguments(items, _, _) | VariantArguments(items, _, _)
+                | MethodArguments(items, _, _) => items[i].value,
             LiteralElements(items) | ContextualElements(items) => items[i],
         };
         let defer_mismatch = match args {
@@ -5286,15 +5310,16 @@ let infer_call_args
         // Even a concrete callback can constrain a captured variable used
         // by later arguments. Check those arguments only in the candidate probe.
         let scoped = match args {
-            CallArguments(items, _, _) | MethodArguments(items, _, _) if i + 1 < param_tys.len() => {
-                let call = PatternCall {
-                    env: env,
-                    params: param_tys,
-                    arguments: items,
-                    first: i + 1
-                };
-                Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
-            },
+            CallArguments(items, _, _) | VariantArguments(items, _, _)
+                | MethodArguments(items, _, _) if i + 1 < param_tys.len() => {
+                    let call = PatternCall {
+                        env: env,
+                        params: param_tys,
+                        arguments: items,
+                        first: i + 1
+                    };
+                    Program2 { pattern_calls: p2.pattern_calls.push(call), ..p2 }
+                },
             LiteralElements(_) | ContextualElements(_) if count > 1 => unchecked_patterns(p2),
             _ => p2,
         };
@@ -5310,10 +5335,28 @@ let infer_call_args
             ContextualElements(_) =>
                 infer_deferred_value(scoped, state, env, acc, arg, param_tys[i]),
             _ => match subst_apply(acc, param_tys[i]) {
-                ITFunction(ptys, ret) => if has_fixed_ty(ITFunction(ptys, ret))
-                    || parser.has_contextual_literal(arg) {
-                        infer_expected(scoped, state, env, acc, arg, ITFunction(ptys, ret))
-                    } else { infer_closure_seeded(scoped, state, env, acc, arg, ptys) },
+                ITFunction(ptys, ret) => {
+                    let want = ITFunction(ptys, ret);
+                    let variant = match args {
+                        VariantArguments(_, _, _) => true,
+                        _ => false,
+                    };
+                    if variant {
+                        infer_expected_closure(
+                            scoped,
+                            state,
+                            env,
+                            acc,
+                            arg,
+                            ptys,
+                            ret,
+                            true,
+                            ExpectedResult(ret)
+                        )
+                    } else if has_fixed_ty(want) || parser.has_contextual_literal(arg) {
+                        infer_expected(scoped, state, env, acc, arg, want)
+                    } else { infer_closure_seeded(scoped, state, env, acc, arg, ptys) }
+                },
                 want => infer_expected_value(scoped, state, env, acc, arg, want, defer_mismatch),
             },
         };
@@ -5346,6 +5389,15 @@ let check_inferred_argument
         Err(e) => {
             let callback = callback_return_mismatch(actual, expected);
             match args {
+                VariantArguments(items, tag, variant) => fail_variant_payload_type(
+                    VariantPayloadSite {
+                        owner: VariantPayloadOwner { variant: variant, tag: tag },
+                        index: i
+                    },
+                    call_argument_location(items[i]),
+                    expected,
+                    actual
+                ),
                 CallArguments(items, callee, source) =>
                     fail_call_argument(items[i], callee, source, i, expected, actual, callback),
                 MethodArguments(items, sig, _) => fail_call_argument(
@@ -6520,7 +6572,8 @@ let infer_stmts
                     PatternScope {
                         program: pattern_input_scope(p2, value),
                         env: env,
-                        site: site
+                        site: site,
+                        payload: None
                     },
                     r.state,
                     checked.subst,
@@ -6645,6 +6698,7 @@ let unify_branch_result
 // skipped. Carry that context to name lookup without seeding unification.
 let branch_use (consumer: MatchResultUse): MatchResultUse = match consumer {
     ExpectedResult(_) | DiagnosticResult(_) => consumer,
+    AnnotatedResult(ty, _) => DiagnosticResult(ty),
     _ => UnverifiedResult,
 }
 
@@ -6747,7 +6801,8 @@ let infer_for
                 PatternScope {
                     program: p2,
                     env: env,
-                    site: NoPatternEdits
+                    site: NoPatternEdits,
+                    payload: None
                 },
                 hr.state,
                 s2,
@@ -6783,7 +6838,8 @@ let infer_for
                 PatternScope {
                     program: p2,
                     env: env,
-                    site: NoPatternEdits
+                    site: NoPatternEdits,
+                    payload: None
                 },
                 ef.state,
                 s1,
@@ -7328,7 +7384,8 @@ let infer_select_arm
                 PatternScope {
                     program: p2,
                     env: env,
-                    site: NoPatternEdits
+                    site: NoPatternEdits,
+                    payload: None
                 },
                 ef.state,
                 s1,
@@ -7542,7 +7599,8 @@ let infer_match_arms
         let scope = PatternScope {
             program: p2,
             env: env,
-            site: MatchPatterns(scrutinee_ty, arms, result_ty, consumer)
+            site: MatchPatterns(scrutinee_ty, arms, result_ty, consumer),
+            payload: None
         };
         let br = bind_pattern_ty(scope, state, acc, env, arms[i].pattern, scrutinee_ty);
         if REFERENCES_ON.get() {
@@ -7670,11 +7728,11 @@ let bind_pattern_ty
             state: state,
             pattern: TPIdent(name, off)
         },
-        PInt(v, offset) => {
+        PInt(v, span) => {
             let ty = subst_apply(acc, scrutinee_ty);
             match ty {
                 ITInteger(k) => {
-                    let r = infer_integer_literal(k, v, offset, acc, state);
+                    let r = infer_integer_literal(k, v, span.start, acc, state);
                     let bits = match r.texpr.node {
                         TInt(n) => n,
                         _ => 0
@@ -7688,31 +7746,39 @@ let bind_pattern_ty
                 },
                 _ => BindResult {
                     env: env,
-                    subst: unify_pattern_prim(acc, scrutinee_ty, ITInt),
+                    subst: unify_pattern_type(scope, state, acc, scrutinee_ty, ITInt, pattern),
                     state: state,
-                    pattern: TPInt(integer_literal_value(v, offset))
+                    pattern: TPInt(integer_literal_value(v, span.start))
                 },
             }
         },
-        PFloat(v) => BindResult {
+        PFloat(v, _) => BindResult {
             env: env,
-            subst: unify_pattern_prim(acc, scrutinee_ty, ITFloat),
+            subst: unify_pattern_type(scope, state, acc, scrutinee_ty, ITFloat, pattern),
             state: state,
             pattern: TPFloat(v)
         },
-        PStr(v) => BindResult {
+        PStr(v, _) => BindResult {
             env: env,
-            subst: unify_pattern_prim(acc, scrutinee_ty, ITStr),
+            subst: unify_pattern_type(scope, state, acc, scrutinee_ty, ITStr, pattern),
             state: state,
             pattern: TPStr(v)
         },
-        PBool(v) => BindResult {
+        PBool(v, _) => BindResult {
             env: env,
-            subst: unify_pattern_prim(acc, scrutinee_ty, ITBool),
+            subst: unify_pattern_type(scope, state, acc, scrutinee_ty, ITBool, pattern),
             state: state,
             pattern: TPBool(v)
         },
-        PTuple(elems) => bind_tuple_pattern(scope, state, acc, env, elems, scrutinee_ty),
+        PTuple(elems, _) => bind_tuple_pattern(
+            scope,
+            state,
+            acc,
+            env,
+            elems,
+            pattern,
+            scrutinee_ty
+        ),
         PVariant(path, arg_pats, source) => bind_variant_pattern(
             scope,
             state,
@@ -7721,9 +7787,10 @@ let bind_pattern_ty
             path,
             arg_pats,
             source,
+            pattern,
             scrutinee_ty
         ),
-        PStruct(path, field_pats, rest) => bind_struct_pattern(
+        PStruct(path, field_pats, rest, _) => bind_struct_pattern(
             scope,
             state,
             acc,
@@ -7731,6 +7798,7 @@ let bind_pattern_ty
             path,
             field_pats,
             rest,
+            pattern,
             scrutinee_ty
         ),
         POr(alts) => bind_or_pattern(scope, state, acc, env, alts, scrutinee_ty),
@@ -7749,9 +7817,9 @@ let or_pattern_category (alts: Array[parser.PPattern]): OrPatternCategory =
 let or_alternative_category (pattern: parser.PPattern): OrPatternCategory =
     match pattern {
         PInt(_, _) => OrLiteral,
-        PFloat(_) => OrLiteral,
-        PStr(_) => OrLiteral,
-        PBool(_) => OrLiteral,
+        PFloat(_, _) => OrLiteral,
+        PStr(_, _) => OrLiteral,
+        PBool(_, _) => OrLiteral,
         PVariant(_, _, _) => OrTagShaped,
         _ => OrStructural,
     }
@@ -7771,9 +7839,16 @@ let or_pattern_category_rest
 // disambiguate, plus mixed and empty lists that cannot take the literal
 // fast path.
 pub let test_or_pattern_categories (): Unit = {
-    let source = parser.VariantPatternSource { tag_offset: -1, payload_spans: [] };
+    let span = parser.ExprSpan { start: -1, end: -1 };
+    let source = parser.VariantPatternSource {
+        tag_offset: -1,
+        payload_spans: [],
+        span: span
+    };
     assert(
-        match or_pattern_category([PInt("1", -1), PFloat(2.0), PStr("yes"), PBool(true)]) {
+        match or_pattern_category(
+            [PInt("1", span), PFloat(2.0, span), PStr("yes", span), PBool(true, span)]
+        ) {
             OrLiteral => true,
             _ => false
         }
@@ -7793,7 +7868,7 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PTuple([PWildcard]), PTuple([PWildcard])]) {
+        match or_pattern_category([PTuple([PWildcard], span), PTuple([PWildcard], span)]) {
             OrStructural => true,
             _ => false
         }
@@ -7808,7 +7883,8 @@ pub let test_or_pattern_categories (): Unit = {
                     end: -1
                 },
                 [],
-                true
+                true,
+                span
             )
         ]) {
             OrStructural => true,
@@ -7816,7 +7892,7 @@ pub let test_or_pattern_categories (): Unit = {
         }
     );
     assert(
-        match or_pattern_category([PInt("1", -1), PWildcard]) {
+        match or_pattern_category([PInt("1", span), PWildcard]) {
             OrStructural => true,
             _ => false
         }
@@ -8008,14 +8084,33 @@ let unify_or_bindings
         unify_or_bindings(expected, actual, s, i + 1)
     }
 
-let unify_pattern_prim (acc: Subst) (scrutinee_ty: ITy) (prim: ITy): Subst =
-    match unify(subst_apply(acc, scrutinee_ty), prim) {
+// Construction of a nested structure checks its shape in the enclosing
+// payload. Once that shape matches, an inner variant names its own payloads.
+let unify_pattern_type
+    (scope: PatternScope)
+    (state: FreshState)
+    (acc: Subst)
+    (scrutinee_ty: ITy)
+    (pattern_ty: ITy)
+    (pattern: parser.PPattern): Subst
+= {
+    let expected = subst_apply(acc, scrutinee_ty);
+    match unify(expected, pattern_ty) {
         Ok(s) => subst_compose(s, acc),
         Err(e) => {
-            fail_tc(e);
+            match scope.payload {
+                Some(site) => fail_variant_payload_type(
+                    site,
+                    pattern_type_location(pattern),
+                    expected,
+                    reported_pattern_type(scope.program, state, acc, pattern, pattern_ty)
+                ),
+                None => fail_tc(e),
+            };
             acc
-        }
+        },
     }
+}
 
 let bind_tuple_pattern
     (scope: PatternScope)
@@ -8023,17 +8118,12 @@ let bind_tuple_pattern
     (acc: Subst)
     (env: TyEnv)
     (elems: Array[parser.PPattern])
+    (pattern: parser.PPattern)
     (scrutinee_ty: ITy): BindResult
 = {
     let fr = fresh_list(state, elems.len());
-    let s1 = match unify(subst_apply(acc, scrutinee_ty), ITTuple(fr.tys)) {
-        Ok(s) => subst_compose(s, acc),
-        Err(e) => {
-            fail_tc(e);
-            acc
-        }
-    };
-    let r = bind_pattern_list(scope, fr.state, s1, env, elems, fr.tys, 0, []);
+    let s1 = unify_pattern_type(scope, fr.state, acc, scrutinee_ty, ITTuple(fr.tys), pattern);
+    let r = bind_pattern_list(scope, fr.state, s1, env, elems, fr.tys, None, 0, []);
     BindResult {
         env: r.env,
         subst: r.subst,
@@ -8049,6 +8139,7 @@ let bind_pattern_list
     (env: TyEnv)
     (pats: Array[parser.PPattern])
     (tys: Array[ITy])
+    (owner: Option[VariantPayloadOwner])
     (i: Int)
     (out: Array[TPattern]): BindListResult
 =
@@ -8061,8 +8152,25 @@ let bind_pattern_list
         }
     }
     else {
-        let r = bind_pattern_ty(scope, state, acc, env, pats[i], subst_apply(acc, tys[i]));
-        bind_pattern_list(scope, r.state, r.subst, r.env, pats, tys, i + 1, out.push(r.pattern))
+        let nested = match owner {
+            Some(variant) => PatternScope {
+                payload: Some(VariantPayloadSite { owner: variant, index: i }),
+                ..scope
+            },
+            None => scope,
+        };
+        let r = bind_pattern_ty(nested, state, acc, env, pats[i], subst_apply(acc, tys[i]));
+        bind_pattern_list(
+            scope,
+            r.state,
+            r.subst,
+            r.env,
+            pats,
+            tys,
+            owner,
+            i + 1,
+            out.push(r.pattern)
+        )
     }
 
 // A `pub` function may return a type its own module keeps private, and
@@ -8113,6 +8221,7 @@ let bind_variant_pattern
     (path: Array[String])
     (arg_pats: Array[parser.PPattern])
     (source: parser.VariantPatternSource)
+    (pattern: parser.PPattern)
     (scrutinee_ty: ITy): BindResult
 = {
     let p2 = scope.program;
@@ -8122,13 +8231,14 @@ let bind_variant_pattern
         Some(v) => {
             check_enum_named(p2.ctx, p2.current, v.enum_name);
             let fr = fresh_list(state, v.enum_generics.len());
-            let s1 = match unify(subst_apply(acc, scrutinee_ty), ITEnum(v.enum_name, fr.tys)) {
-                Ok(s) => subst_compose(s, acc),
-                Err(e) => {
-                    fail_tc(e);
-                    acc
-                }
-            };
+            let s1 = unify_pattern_type(
+                scope,
+                fr.state,
+                acc,
+                scrutinee_ty,
+                ITEnum(v.enum_name, fr.tys),
+                pattern
+            );
             let payload = Array.map(
                 v.payload,
                 |t| instantiate_template(v.enum_generics, fr.tys, t)
@@ -8143,7 +8253,18 @@ let bind_variant_pattern
                     location
                 )
             } else { () };
-            let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, payload, 0, []);
+            let owner = VariantPayloadOwner { variant: v, tag: tag };
+            let r = bind_pattern_list(
+                scope,
+                fr.state,
+                s1,
+                env,
+                arg_pats,
+                payload,
+                Some(owner),
+                0,
+                []
+            );
             BindResult {
                 env: r.env,
                 subst: r.subst,
@@ -8171,13 +8292,14 @@ let bind_variant_pattern
             Some(info) => {
                 check_struct_named(p2.ctx, p2.current, info.name);
                 let fr = fresh_list(state, info.generics.len());
-                let s1 = match unify(subst_apply(acc, scrutinee_ty), ITStruct(info.name, fr.tys)) {
-                    Ok(s) => subst_compose(s, acc),
-                    Err(e) => {
-                        fail_tc(e);
-                        acc
-                    }
-                };
+                let s1 = unify_pattern_type(
+                    scope,
+                    fr.state,
+                    acc,
+                    scrutinee_ty,
+                    ITStruct(info.name, fr.tys),
+                    pattern
+                );
                 if arg_pats.len() != info.fields.len() {
                     fail_tc(
                         "struct ${tag} has ${info.fields.len()} field(s), pattern binds ${arg_pats.len()}"
@@ -8198,7 +8320,7 @@ let bind_variant_pattern
                         info.fields,
                         |f| instantiate_template(info.generics, fr.tys, f.ty)
                     );
-                    let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, tys, 0, []);
+                    let r = bind_pattern_list(scope, fr.state, s1, env, arg_pats, tys, None, 0, []);
                     // Canonical struct classification: positional and
                     // named syntax now have the same typed shape.
                     BindResult {
@@ -8263,6 +8385,7 @@ let bind_struct_pattern
     (path: parser.TypeName)
     (field_pats: Array[parser.FieldPatternNode])
     (rest: Bool)
+    (pattern: parser.PPattern)
     (scrutinee_ty: ITy): BindResult
 = {
     let p2 = scope.program;
@@ -8283,13 +8406,14 @@ let bind_struct_pattern
         Some(info) => {
             check_struct_named(p2.ctx, p2.current, info.name);
             let fr = fresh_list(state, info.generics.len());
-            let s1 = match unify(ty, ITStruct(info.name, fr.tys)) {
-                Ok(s) => subst_compose(s, acc),
-                Err(e) => {
-                    fail_tc(e);
-                    acc
-                }
-            };
+            let s1 = unify_pattern_type(
+                scope,
+                fr.state,
+                acc,
+                scrutinee_ty,
+                ITStruct(info.name, fr.tys),
+                pattern
+            );
             let r = bind_struct_field_pats(
                 scope,
                 fr.state,

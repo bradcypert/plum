@@ -45,6 +45,35 @@ let infer_expected_value
     )
 }
 
+// Bare constructor calls in these shapes can use an enum expectation
+// even when no fixed-width literal requires contextual inference.
+let has_variant_result (ty: ITy): Bool = match ty {
+    ITEnum(_, _) => true,
+    ITStruct("Array", args) | ITTuple(args) => Array.any(args, has_variant_result),
+    ITFunction(_, ret) => has_variant_result(ret),
+    _ => false,
+}
+
+let annotated_result_use
+    (consumer: MatchResultUse)
+    (expected: ITy)
+    (source_type: ITy): MatchResultUse
+=
+    match consumer {
+        ExpectedResult(want) => if want == source_type { consumer } else {
+            DiagnosticResult(expected)
+        },
+        UnverifiedResult | DiagnosticResult(_) =>
+            if has_variant_result(expected) { DiagnosticResult(expected) } else {
+                UnverifiedResult
+            },
+        AnnotatedResult(_, outer) =>
+            if has_variant_result(expected) { AnnotatedResult(expected, outer) } else { outer },
+        _ => if has_variant_result(expected) { AnnotatedResult(expected, consumer) } else {
+            consumer
+        },
+    }
+
 // A block tail reached through the guard below already has context. Reuse
 // that decision down a chain of blocks instead of scanning each tail again.
 let infer_expected_with_context
@@ -59,16 +88,7 @@ let infer_expected_with_context
     (consumer: MatchResultUse): InferResult
 = {
     let expected = subst_apply(acc, expected0);
-    // An inner annotation supersedes a hint inherited from an outer binding.
-    // A conflicting result type cannot verify an edit against the outer use.
-    let use_site = match consumer {
-        ExpectedResult(want) if want != expected0 => DiagnosticResult(expected),
-        UnverifiedResult | DiagnosticResult(_) => match expected {
-            ITEnum(_, _) | ITFunction(_, ITEnum(_, _)) => DiagnosticResult(expected),
-            _ => UnverifiedResult,
-        },
-        _ => consumer,
-    };
+    let use_site = annotated_result_use(consumer, expected, expected0);
     if !contextual && !has_fixed_ty(expected) && !parser.has_contextual_literal(e) {
         infer_expr_with_use(p2, state, env, acc, e, use_site)
     } else {
@@ -577,7 +597,7 @@ let infer_variant_call_expected
         fr.state,
         env,
         seeded,
-        CallArguments(args.values, tag, None),
+        VariantArguments(args.values, tag, v),
         payload,
         0,
         []
