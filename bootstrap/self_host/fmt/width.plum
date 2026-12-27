@@ -1,3 +1,5 @@
+let WIDTH_LIMIT: Int = 100
+
 // Width layout uses the lossless delimiter tree. A group either fits on the
 // current line or opens a four-space continuation; trivia never becomes code.
 struct WidthLayout {
@@ -22,7 +24,7 @@ let width_line_over_limit (source: ByteLineSource) (byte: Int): Bool = {
     let line = byte_line_index(source, byte);
     let start = source.lines[line];
     let end = byte_line_end(source, line);
-    end - start > 100 && lexer.source_units_in(source.bytes, start, end) > 100
+    end - start > WIDTH_LIMIT && lexer.source_units_in(source.bytes, start, end) > WIDTH_LIMIT
 }
 
 let width_gap_start (lexed: lexer.ByteLexedSource) (i: Int): Int =
@@ -90,7 +92,22 @@ struct FlatLayout {
     columns: Array[Int],
     // Token indices in source order, with at most one entry per token.
     hard_boundaries: Array[Int],
-    suffix: Array[Int]
+    suffix_words: Array[Int]
+}
+
+let SUFFIX_WIDTH_BITS: Int = 8
+
+let SUFFIX_WIDTHS_PER_WORD: Int = 64 / SUFFIX_WIDTH_BITS
+
+let SUFFIX_WIDTH_MASK: Int = (1 << SUFFIX_WIDTH_BITS) - 1
+
+// Suffix widths are stored in reverse token order. The columns prefix has
+// one entry before the first token, and end is the first token after the span.
+let flat_suffix_width (flat: FlatLayout) (end: Int): Int = {
+    let reverse = flat.columns.len() - 1 - end;
+    let word = flat.suffix_words[reverse / SUFFIX_WIDTHS_PER_WORD];
+    let slot = reverse % SUFFIX_WIDTHS_PER_WORD;
+    (word >> (slot * SUFFIX_WIDTH_BITS)) & SUFFIX_WIDTH_MASK
 }
 
 // Find the last hard boundary before end and check whether it is in [start, end).
@@ -144,22 +161,28 @@ let measure_flat_layout
             hard_boundaries = hard_boundaries.push(i);
         };
     };
-    // Reserve trailing delimiters/separators too: a child ending at column
-    // 100 must leave room for the enclosing call's `))` and statement `;`.
-    let suffix: Array[Int] = [];
+    // Reserve room for trailing delimiters and separators. A suffix wider
+    // than the whole line always overflows, so the count fits in one byte.
+    let suffix_words: Array[Int] = [];
+    let word = 0;
     let tail = 0;
     for reverse in 0..lexed.tokens.len() {
         let i = lexed.tokens.len() - reverse - 1;
-        suffix = suffix.push(tail);
+        let slot = reverse % SUFFIX_WIDTHS_PER_WORD;
+        word = word | (tail << (slot * SUFFIX_WIDTH_BITS));
+        if slot == SUFFIX_WIDTHS_PER_WORD - 1 || i == 0 {
+            suffix_words = suffix_words.push(word);
+            word = 0;
+        };
         let tok = lexed.tokens[i];
         tail = if (tok == TokRParen || tok == TokRBracket || tok == TokComma || tok == TokSemicolon)
-            && !width_gap_has_comment(source, lexed, i) { tail + 1 }
+            && !width_gap_has_comment(source, lexed, i) { Int.min(tail + 1, WIDTH_LIMIT + 1) }
         else { 0 };
     };
     FlatLayout {
         columns: columns,
         hard_boundaries: hard_boundaries,
-        suffix: suffix
+        suffix_words: suffix_words
     }
 }
 
@@ -188,8 +211,35 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
         assert(!flat_has_hard_boundary(flat, 6, 7));
         assert(flat_has_hard_boundary(flat, 6, 8));
         assert(!flat_has_hard_boundary(flat, 8, 10));
-        assert_eq(flat.suffix, [0, 0, 1, 0, 1, 0, 1, 0, 0, 0]);
+        let suffixes = [0, 0, 1, 0, 1, 0, 1, 0, 0, 0];
+        for reverse in 0..suffixes.len() {
+            assert_eq(flat_suffix_width(flat, lexed.tokens.len() - reverse), suffixes[reverse]);
+        };
     }
+}
+
+pub let test_width_suffix_caps_long_delimiter_runs (): Unit = {
+    assert(WIDTH_LIMIT < SUFFIX_WIDTH_MASK);
+    let count = WIDTH_LIMIT + 9;
+    let src = "f(".repeat(count + 1).concat("x").concat(")".repeat(count)).concat("// keep\n)");
+    let lexed = lexer.tokenize_byte_spans(src, "<test>");
+    let source = byte_line_source(src.as_bytes());
+    let empty: Map[Int, Int] = Map.new(());
+    let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens, 0, [], empty));
+    let token_count = lexed.tokens.len();
+    let first_close = (count + 1) * 2 + 1;
+    assert_eq(
+        flat.suffix_words.len(),
+        (token_count + SUFFIX_WIDTHS_PER_WORD - 1) / SUFFIX_WIDTHS_PER_WORD
+    );
+    assert_eq(flat_suffix_width(flat, first_close - 1), 0);
+    for offset in 0..(count + 1) {
+        assert_eq(
+            flat_suffix_width(flat, first_close + offset),
+            Int.min(count - offset, WIDTH_LIMIT + 1)
+        );
+    };
+    assert_eq(flat_suffix_width(flat, token_count), 0);
 }
 
 // Columns count flattened text through the end of each token. Start at
@@ -245,12 +295,12 @@ let hugging_payload (x: WidthLayout) (open: Int) (close: Int): Int = {
     // Hug content that needs its own lines. If the final call/list is short
     // on a fresh argument line, wrap the outer arguments and keep it whole.
     else if flat_group(x, payload, close - 1)
-        && x.indent.get() + 4 + flat_group_size(x, payload, close - 1) <= 100 { -1 }
+        && x.indent.get() + 4 + flat_group_size(x, payload, close - 1) <= WIDTH_LIMIT { -1 }
     else if flat_has_hard_boundary(x.flat, open + 1, payload)
         || width_gap_has_comment(x.source, x.lexed, payload)
         || width_gap_has_comment(x.source, x.lexed, close) { -1 }
     else if x.column.get() + 1 + x.flat.columns[payload + 1] - x.flat.columns[open + 1]
-        <= 100 { payload }
+        <= WIDTH_LIMIT { payload }
     else { -1 }
 }
 
@@ -307,7 +357,7 @@ let signature_breaks
             let start = if i > 0 && lexed.tokens[i - 1] == TokPub { i - 1 } else { i };
             let eq = header_equals(lexed, closes, i, source.bytes.len());
             if eq < 0 { acc }
-            else if flat_span_size(source, flat, lexed, start, eq + 1) - 1 > 100 {
+            else if flat_span_size(source, flat, lexed, start, eq + 1) - 1 > WIDTH_LIMIT {
                 let params = header_parameters(
                     source,
                     lexed,
@@ -373,7 +423,7 @@ let header_parameters
 =
     if i >= eq { acc }
     else if lexed.tokens[i] == TokColon {
-        if last >= 0 && flat_span_size(source, flat, lexed, last, eq + 1) + 3 > 100 {
+        if last >= 0 && flat_span_size(source, flat, lexed, last, eq + 1) + 3 > WIDTH_LIMIT {
             Map.insert(acc, i, 4)
         } else {
             acc
@@ -616,7 +666,7 @@ let width_range
             let link = if chain { link_end(x, i + 1, end) } else { i };
             let size = if link > i {
                 flat_span_size(x.source, x.flat, x.lexed, i, link)
-                    + x.flat.suffix[x.lexed.tokens.len() - link]
+                    + flat_suffix_width(x.flat, link)
             } else { 0 };
             let multiline_link = link > i && flat_has_hard_boundary(x.flat, i + 1, link);
             let gap_len = if chain { x.lexed.byte_starts[i] - width_gap_start(x.lexed, i) } else {
@@ -625,7 +675,7 @@ let width_range
             let break_chain = chain && i >= compact_until
                 && (
                     multiline_link || width_gap_has_lf(x.source, x.lexed, i)
-                        || x.column.get() + gap_len + size > 100
+                        || x.column.get() + gap_len + size > WIDTH_LIMIT
                 );
             width_gap(
                 x,
@@ -653,7 +703,7 @@ let width_range
                     let nonempty = close > i + 1;
                     let fits = flat_group(x, i, close)
                         && x.column.get() + flat_group_size(x, i, close)
-                        + x.flat.suffix[x.lexed.tokens.len() - close - 1] <= 100;
+                        + flat_suffix_width(x.flat, close + 1) <= WIDTH_LIMIT;
                     let payload = if !fits { hugging_payload(x, i, close) } else { -1 };
                     let wrap = nonempty && !fits && payload < 0;
                     width_token(x, i);
