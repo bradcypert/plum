@@ -211,7 +211,7 @@ def check(compiler):
     check_invalid_field_update_paths(compiler)
     check_private_field_diagnostics(compiler)
     check_missing_struct_fields(compiler)
-    check_duplicate_field_declarations(compiler)
+    check_duplicate_declarations(compiler)
     check_match_quick_fixes(compiler)
     print("source positions across line endings: ok")
 
@@ -1024,7 +1024,8 @@ def check_identifier_diagnostics(compiler):
              "Alhpa", "Choice", ["Alpha"], None),
             (choice + 'let demo (): Choice = Choice.Alhpa\n',
              "Alhpa", "Choice", ["Alpha"], None),
-            ('enum State { Read, Read }\nlet demo () = State.Red\n',
+            # The suggested bare tag would be ambiguous across the two declarations.
+            ('enum State { Read }\nenum State { Read }\nlet demo (): State = Red\n',
              "Red", "State", ["Read"], None),
             (choice + 'let demo () = Choice.Signal\n',
              "Signal", "Choice", [], None),
@@ -2735,22 +2736,33 @@ def check_type_diagnostics(compiler):
                 client.proc.wait()
 
 
-def check_duplicate_field_declarations(compiler):
-    with tempfile.TemporaryDirectory(prefix="plum-duplicate-field-declarations-") as directory:
+def check_duplicate_declarations(compiler):
+    with tempfile.TemporaryDirectory(prefix="plum-duplicate-declarations-") as directory:
         root = Path(directory)
         project, scratch = root / "project", root / "scratch"
         project.mkdir()
         scratch.mkdir()
         path = project / "main.plum"
-        clean = "struct Profile { age: Int }\nstruct Account { age: String }\n"
+        clean = (
+            "struct Profile { age: Int }\n"
+            "struct Account { age: String }\n"
+            "enum Signal { Ready }\n"
+            "enum TaskState { Ready(Int) }\n"
+            "let signal (): Signal = Signal.Ready\n"
+            "let task (): TaskState = TaskState.Ready(1)\n"
+        )
         path.write_bytes(clean.encode())
         cases = (
-            ("struct Profile { age: Int, age: Int }\n", "age", "Profile"),
-            # Keep the emoji on the fields' line to exercise both UTF-16 columns.
+            ("struct Profile { age: Int, age: Int }\n", "struct field", "Profile", "age"),
+            # Keep the emoji on the declarations' line to exercise both UTF-16 columns.
             ('// Unicode with CRLF\r\nlet caption (): String = "é😀" '
-             "pub struct Box[T] { pub value: T, pub value: Int }\r\n", "value", "Box"),
+             "pub struct Box[T] { pub value: T, pub value: Int }\r\n", "struct field", "Box", "value"),
+            ("enum Signal { Ready, Ready }\n", "enum variant", "Signal", "Ready"),
+            ("enum Signal { Ready(Int), Ready }\n", "enum variant", "Signal", "Ready"),
+            ("enum Signal { Ready }\r\n"
+             'let caption (): String = "é😀" pub enum TaskState[T] { Ready(T), Ready(Int) }\r\n',
+             "enum variant", "TaskState", "Ready"),
         )
-        code = "DUPLICATE_FIELD_DECLARATION"
         client = Client(compiler, scratch)
         try:
             client.request("initialize", {"capabilities": {
@@ -2758,12 +2770,19 @@ def check_duplicate_field_declarations(compiler):
             }})
             client.notify("didOpen", path, clean)
             assert cli_json_report(compiler, 0, native_path(path), "--diagnostics=json")["diagnostics"] == []
-            for source, field, struct_name in cases:
-                first = source.index(f"{field}:")
-                second = source.rindex(f"{field}:")
-                message = f"duplicate struct field declaration `{field}`"
-                note_message = f"Field `{field}` first declared here"
-                data = {"field": field, "structName": struct_name}
+            for source, kind, owner, name in cases:
+                body = source.index("{", source.index(owner))
+                first = source.index(name, body)
+                second = source.index(name, first + len(name))
+                message = f"duplicate {kind} declaration `{name}`"
+                if kind == "struct field":
+                    code = "DUPLICATE_FIELD_DECLARATION"
+                    note_message = f"Field `{name}` first declared here"
+                    data = {"field": name, "structName": owner}
+                else:
+                    code = "DUPLICATE_VARIANT_DECLARATION"
+                    note_message = f"Variant `{name}` first declared here"
+                    data = {"tag": name, "enumName": owner}
                 client.notify("didChange", path, source)
                 client.request("textDocument/formatting")
                 report = client.notifications[-1]["params"]
@@ -2773,13 +2792,13 @@ def check_duplicate_field_declarations(compiler):
                 assert (editor["message"], editor["data"]) == (message, data), editor
                 assert editor["range"] == {
                     "start": diagnostic_position(source, second),
-                    "end": diagnostic_position(source, second + len(field)),
+                    "end": diagnostic_position(source, second + len(name)),
                 }, editor
                 assert editor["relatedInformation"] == [{
                     "message": note_message,
                     "location": {"uri": uri(path), "range": {
                         "start": diagnostic_position(source, first),
-                        "end": diagnostic_position(source, first + len(field)),
+                        "end": diagnostic_position(source, first + len(name)),
                     }},
                 }], editor
                 assert path.read_bytes() == clean.encode()
@@ -2793,7 +2812,7 @@ def check_duplicate_field_declarations(compiler):
                 for location, start in ((report["location"], second), (note["location"], first)):
                     file_bytes = bytes.fromhex(location["pathHex"]).replace(b"\\", b"/")
                     assert file_bytes.endswith(b"/project/main.plum"), location
-                    assert (location["start"], location["end"]) == (start, start + len(field)), location
+                    assert (location["start"], location["end"]) == (start, start + len(name)), location
 
             client.notify("didChange", path, clean)
             client.request("textDocument/formatting")

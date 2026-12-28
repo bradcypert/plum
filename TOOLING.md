@@ -130,6 +130,9 @@ in a struct literal or update. The range covers the later path, and
 `DUPLICATE_FIELD_DECLARATION` underlines the repeated field name in a
 struct declaration and links to its first occurrence when the source is
 navigable. It reports the names as `data.field` and `data.structName`.
+`DUPLICATE_VARIANT_DECLARATION` underlines the repeated tag in an enum
+declaration and links to the first occurrence in that enum when the source
+is navigable. It reports the names as `data.tag` and `data.enumName`.
 Non-exhaustive matches include `data.missingVariants` in declaration order.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
