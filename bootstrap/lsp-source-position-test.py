@@ -1024,7 +1024,8 @@ def check_identifier_diagnostics(compiler):
              "Alhpa", "Choice", ["Alpha"], None),
             (choice + 'let demo (): Choice = Choice.Alhpa\n',
              "Alhpa", "Choice", ["Alpha"], None),
-            ('enum State { Read, Read }\nlet demo () = State.Red\n',
+            # The suggested bare tag would be ambiguous across the two declarations.
+            ('enum State { Read }\nenum State { Read }\nlet demo (): State = Red\n',
              "Red", "State", ["Read"], None),
             (choice + 'let demo () = Choice.Signal\n',
              "Signal", "Choice", [], None),
