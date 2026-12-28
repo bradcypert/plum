@@ -1516,7 +1516,12 @@ let parse_struct_fields_acc
     // Native records keep their duplicate checks in native layout validation.
     if !native {
         match Array.find(acc, |field| field.name == r.value.name) {
-            Some(first) => fail_duplicate_field_declaration(struct_name, first, r.value),
+            Some(first) => fail_duplicate_member_declaration(
+                DuplicateField(struct_name),
+                r.value.name,
+                first.name_offset,
+                r.value.name_offset
+            ),
             None => (),
         };
     };
@@ -1528,48 +1533,65 @@ let parse_struct_fields_acc
     else { parse_struct_fields_acc(tokens, b.next_pos, new_acc, struct_name, native) }
 }
 
-let struct_field_name_location
+let declaration_name_location
     (path: String)
-    (field: StructFieldNode): Option[diagnostic.Location]
+    (name: String)
+    (offset: Int): Option[diagnostic.Location]
 =
-    if path == "" || field.name_offset < 0 { None } else {
+    if path == "" || offset < 0 { None } else {
         Some(diagnostic.Location {
             path: path,
-            start: field.name_offset,
-            end: Some(field.name_offset + String.char_len(field.name))
+            start: offset,
+            end: Some(offset + String.char_len(name))
         })
     }
 
-let fail_duplicate_field_declaration
-    (struct_name: String)
-    (first: StructFieldNode)
-    (second: StructFieldNode): Unit
+enum DuplicateMember { DuplicateField(String), DuplicateVariant(String) }
+
+let fail_duplicate_member_declaration
+    (member: DuplicateMember)
+    (name: String)
+    (first_offset: Int)
+    (second_offset: Int): Unit
 = {
     let ctx = CTX.get();
-    let message = "duplicate struct field declaration `${second.name}`";
-    let related = match struct_field_name_location(ctx.path, first) {
+    let (code, message, related_message, data) = match member {
+        DuplicateField(struct_name) => (
+            "DUPLICATE_FIELD_DECLARATION",
+            "duplicate struct field declaration `${name}`",
+            "Field `${name}` first declared here",
+            [
+                JsonEntry { key: "field", value: JsonString(name) },
+                JsonEntry { key: "structName", value: JsonString(struct_name) }
+            ]
+        ),
+        DuplicateVariant(enum_name) => (
+            "DUPLICATE_VARIANT_DECLARATION",
+            "duplicate enum variant declaration `${name}`",
+            "Variant `${name}` first declared here",
+            [
+                JsonEntry { key: "tag", value: JsonString(name) },
+                JsonEntry { key: "enumName", value: JsonString(enum_name) }
+            ]
+        ),
+    };
+    let related = match declaration_name_location(ctx.path, name, first_offset) {
         Some(loc) if diagnostic.navigable_source_path(loc.path) => [
-            diagnostic.RelatedLocation {
-                location: loc,
-                message: "Field `${first.name}` first declared here"
-            }
+            diagnostic.RelatedLocation { location: loc, message: related_message }
         ],
         _ => [],
     };
     diagnostic.fail(
         diagnostic.Diagnostic {
-            code: "DUPLICATE_FIELD_DECLARATION",
+            code: code,
             message: message,
-            location: struct_field_name_location(ctx.path, second),
-            data: JsonObject([
-                JsonEntry { key: "field", value: JsonString(second.name) },
-                JsonEntry { key: "structName", value: JsonString(struct_name) },
-            ]),
+            location: declaration_name_location(ctx.path, name, second_offset),
+            data: JsonObject(data),
             fixes: [],
             related: related,
         },
-        |_unit| if ctx.source == "" || second.name_offset < 0 { message } else {
-            lexer.render_at(ctx.source, ctx.path, second.name_offset, message)
+        |_unit| if ctx.source == "" || second_offset < 0 { message } else {
+            lexer.render_at(ctx.source, ctx.path, second_offset, message)
         }
     )
 }
@@ -1614,7 +1636,7 @@ let parse_enum_decl (tokens: Array[lexer.Token]) (pos: Int): EnumDeclResult = {
         }
     }
     else {
-        let variants_r = parse_enum_variants_acc(tokens, p2, []);
+        let variants_r = parse_enum_variants_acc(tokens, p2, [], name_tok.name, Map.new(()));
         EnumDeclResult {
             value: EnumDeclNode {
                 name: name_tok.name,
@@ -1632,15 +1654,34 @@ struct EnumVariantsResult { value: Array[EnumVariantNode], next_pos: Int }
 let parse_enum_variants_acc
     (tokens: Array[lexer.Token])
     (pos: Int)
-    (acc: Array[EnumVariantNode]): EnumVariantsResult
+    (acc: Array[EnumVariantNode])
+    (enum_name: String)
+    (tag_offsets: Map[String, Int]): EnumVariantsResult
 = {
     let r = parse_enum_variant(tokens, pos);
+    match Map.get(tag_offsets, r.value.name) {
+        Some(first_offset) => fail_duplicate_member_declaration(
+            DuplicateVariant(enum_name),
+            r.value.name,
+            first_offset,
+            r.value.name_offset
+        ),
+        None => (),
+    };
     let new_acc = acc.push(r.value);
     let b = bump_if(tokens, r.next_pos, TokComma);
     if !b.matched || check(tokens, b.next_pos, TokRBrace) {
         EnumVariantsResult { value: new_acc, next_pos: b.next_pos }
     }
-    else { parse_enum_variants_acc(tokens, b.next_pos, new_acc) }
+    else {
+        parse_enum_variants_acc(
+            tokens,
+            b.next_pos,
+            new_acc,
+            enum_name,
+            Map.insert(tag_offsets, r.value.name, r.value.name_offset)
+        )
+    }
 }
 
 struct EnumVariantResult { value: EnumVariantNode, next_pos: Int }
