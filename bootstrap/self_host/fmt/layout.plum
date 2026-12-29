@@ -104,35 +104,48 @@ let pack_group_entry (open: Int) (close: Int): Int = (open << GROUP_END_BITS) | 
 let opens_group (tok: lexer.Token): Bool =
     tok == TokLBrace || tok == TokLParen || tok == TokLBracket
 
-// Openers arrive in token order. Each stack entry is a slot in the
-// index, so closing a group fills its end directly.
+let clear_pending_group_links (words: Array[Int]) (pending_head: Int) (link_mask: Int): Array[Int] =
+    if pending_head == 0 { words }
+    else {
+        let slot = pending_head - 1;
+        let word = words[slot];
+        let previous = word & link_mask;
+        clear_pending_group_links(words.set(slot, word ^ previous), previous, link_mask)
+    }
+
+// Until a group closes, its closing field holds the previous pending slot.
+// Slot links are one-based so zero can mark the end of the chain.
 let build_delimiter_index (tokens: Array[lexer.Token]) (packed: Bool): DelimiterIndex = {
     let entries: Array[Int] = [];
     let wide_ends: Array[Int] = [];
-    let stack: Array[Int] = [];
-    let depth = 0;
+    let pending_head = 0;
     for i in 0..tokens.len() {
         let tok = tokens[i];
         if opens_group(tok) {
-            let slot = entries.len();
-            stack = if depth == stack.len() { stack.push(slot) } else { stack.set(depth, slot) };
-            depth = depth + 1;
             if packed {
-                entries = entries.push(pack_group_entry(i, 0));
+                entries = entries.push(pack_group_entry(i, pending_head));
             } else {
                 entries = entries.push(i);
-                wide_ends = wide_ends.push(0);
+                wide_ends = wide_ends.push(pending_head);
             };
-        } else if depth > 0 && (tok == TokRBrace || tok == TokRParen || tok == TokRBracket) {
-            depth = depth - 1;
-            let slot = stack[depth];
+            pending_head = entries.len();
+        } else if pending_head != 0 && (tok == TokRBrace || tok == TokRParen || tok == TokRBracket) {
+            let slot = pending_head - 1;
             if packed {
-                let entry = entries[slot] | i;
-                entries = entries.set(slot, entry);
+                let entry = entries[slot];
+                pending_head = entry & GROUP_END_MASK;
+                entries = entries.set(slot, (entry ^ pending_head) | i);
             } else {
+                pending_head = wide_ends[slot];
                 wide_ends = wide_ends.set(slot, i);
             };
         };
+    };
+    // The published index uses zero for every opener without a closer.
+    if packed {
+        entries = clear_pending_group_links(entries, pending_head, GROUP_END_MASK);
+    } else {
+        wide_ends = clear_pending_group_links(wide_ends, pending_head, -1);
     };
     DelimiterIndex {
         tokens: tokens,
@@ -188,6 +201,13 @@ pub let test_matching_groups_preserves_incomplete_delimiters (): Unit = {
         };
         assert_eq(group_end(index, -1), None);
         assert_eq(group_end(index, tokens.len()), None);
+    };
+    // The inner closer at token 2 must replace the pending link to slot 1.
+    let nested = lexer.tokenize_byte_spans("(())", "<test>").tokens;
+    for packed in [true, false] {
+        let index = build_delimiter_index(nested, packed);
+        assert_eq(group_end(index, 0), Some(3));
+        assert_eq(group_end(index, 1), Some(2));
     };
     let last = PACKED_GROUP_TOKEN_LIMIT - 1;
     assert(pack_group_entry(last, GROUP_END_MASK) >= 0);
