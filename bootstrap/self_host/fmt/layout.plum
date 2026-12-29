@@ -84,53 +84,85 @@ let expand_layout (path: String) (input: LayoutSource) (original: lexer.LexedSou
 
 struct DelimiterIndex {
     tokens: Array[lexer.Token],
-    // Every opener has a sorted slot, with -1 for an unmatched end.
-    opens: Array[Int],
-    ends: Array[Int]
+    // Packed entries put the opening token in the high half so the words
+    // sort by opener. Wide entries are just the openers, with a parallel
+    // wide_ends array. A closing slot of zero means unmatched in either form.
+    entries: Array[Int],
+    wide_ends: Array[Int],
+    packed: Bool
 }
+
+let GROUP_END_BITS: Int = 32
+
+let GROUP_END_MASK: Int = (1 << GROUP_END_BITS) - 1
+
+// Leave the sign bit clear so offset_index can use ordinary Int ordering.
+let PACKED_GROUP_TOKEN_LIMIT: Int = 1 << (GROUP_END_BITS - 1)
+
+let pack_group_entry (open: Int) (close: Int): Int = (open << GROUP_END_BITS) | close
 
 let opens_group (tok: lexer.Token): Bool =
     tok == TokLBrace || tok == TokLParen || tok == TokLBracket
 
 // Openers arrive in token order. Each stack entry is a slot in the
 // index, so closing a group fills its end directly.
-let matching_groups (tokens: Array[lexer.Token]): DelimiterIndex = {
-    let opens: Array[Int] = [];
-    let ends: Array[Int] = [];
+let build_delimiter_index (tokens: Array[lexer.Token]) (packed: Bool): DelimiterIndex = {
+    let entries: Array[Int] = [];
+    let wide_ends: Array[Int] = [];
     let stack: Array[Int] = [];
     let depth = 0;
     for i in 0..tokens.len() {
         let tok = tokens[i];
         if opens_group(tok) {
-            let slot = opens.len();
+            let slot = entries.len();
             stack = if depth == stack.len() { stack.push(slot) } else { stack.set(depth, slot) };
             depth = depth + 1;
-            opens = opens.push(i);
-            ends = ends.push(-1);
+            if packed {
+                entries = entries.push(pack_group_entry(i, 0));
+            } else {
+                entries = entries.push(i);
+                wide_ends = wide_ends.push(0);
+            };
         } else if depth > 0 && (tok == TokRBrace || tok == TokRParen || tok == TokRBracket) {
             depth = depth - 1;
-            ends = ends.set(stack[depth], i);
+            let slot = stack[depth];
+            if packed {
+                let entry = entries[slot] | i;
+                entries = entries.set(slot, entry);
+            } else {
+                wide_ends = wide_ends.set(slot, i);
+            };
         };
     };
     DelimiterIndex {
         tokens: tokens,
-        opens: opens,
-        ends: ends
+        entries: entries,
+        wide_ends: wide_ends,
+        packed: packed
     }
 }
+
+let matching_groups (tokens: Array[lexer.Token]): DelimiterIndex =
+    build_delimiter_index(tokens, tokens.len() <= PACKED_GROUP_TOKEN_LIMIT)
 
 let group_end (groups: DelimiterIndex) (open: Int): Option[Int] =
     if open < 0 || open >= groups.tokens.len() || !opens_group(groups.tokens[open]) { None }
     else {
-        // Every opening token was indexed, so the predecessor is an exact hit.
-        let slot = offset_index(groups.opens, open, 0, groups.opens.len());
-        let end = groups.ends[slot];
-        if end < 0 { None } else { Some(end) }
+        // Search through the last possible word for this opener. Every
+        // opening token is indexed, so the predecessor is its own entry.
+        let key = if groups.packed { pack_group_entry(open, GROUP_END_MASK) } else { open };
+        let slot = offset_index(groups.entries, key, 0, groups.entries.len());
+        let end = if groups.packed { groups.entries[slot] & GROUP_END_MASK }
+        else { groups.wide_ends[slot] };
+        if end == 0 { None } else { Some(end) }
     }
 
 pub let test_matching_groups_preserves_incomplete_delimiters (): Unit = {
     let tokens = lexer.tokenize_byte_spans(") { f ([ x ]) } [ { z ] ( q", "<test>").tokens;
     let groups = matching_groups(tokens);
+    assert(groups.packed);
+    assert(groups.wide_ends.is_empty());
+    let wide = build_delimiter_index(tokens, false);
     let expected = [
         None,
         Some(8),
@@ -150,11 +182,17 @@ pub let test_matching_groups_preserves_incomplete_delimiters (): Unit = {
         None
     ];
     assert_eq(tokens.len(), expected.len());
-    for i in 0..tokens.len() {
-        assert_eq(group_end(groups, i), expected[i]);
+    for index in [groups, wide] {
+        for i in 0..tokens.len() {
+            assert_eq(group_end(index, i), expected[i]);
+        };
+        assert_eq(group_end(index, -1), None);
+        assert_eq(group_end(index, tokens.len()), None);
     };
-    assert_eq(group_end(groups, -1), None);
-    assert_eq(group_end(groups, tokens.len()), None);
+    let last = PACKED_GROUP_TOKEN_LIMIT - 1;
+    assert(pack_group_entry(last, GROUP_END_MASK) >= 0);
+    assert(pack_group_entry(last - 1, GROUP_END_MASK) < pack_group_entry(last, 0));
+    assert_eq(pack_group_entry(last, GROUP_END_MASK) & GROUP_END_MASK, GROUP_END_MASK);
 }
 
 let token_index (x: Expansion) (offset: Int): Int =
