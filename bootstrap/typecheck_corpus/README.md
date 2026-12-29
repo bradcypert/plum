@@ -90,17 +90,10 @@ Tuple types were added in 2026-08. The corpus is 32 of 32 now.
 
 ## `non_exhaustive_match/`
 
-An enum `match` with a variant that has no arm and no catch-all. Both
-checkers reject it with the *same* message — that agreement is the
-point of the fixture, not the rejection on its own. The self-hosted
-checker deliberately implements the real compiler's rule rather than a
-stricter or cleverer one: two checkers that disagree about which
-programs are valid is a worse outcome than either rule alone.
+An enum `match` with a variant that has no arm and no catch-all.
+The corpus checks that `check` and `emit-llvm` report the same error.
 
-The rule, in both: only ENUM scrutinees are checked; a trailing
-wildcard or bare binding exempts the match; only TOP-LEVEL variant tags
-count (`Some(Ok(x))` covers `Some`, not "`Some` whose payload is
-`Ok`"); an or-pattern covers every tag it names; and a GUARDED arm still
-counts as covering its tag. The last two make the check incomplete
-rather than unsound — it never rejects a match that does cover
-everything.
+The exhaustiveness check uses only unguarded arms. A trailing unguarded
+wildcard or bare binding covers every tag. Coverage is tracked at the
+top-level tag, so `Some(Ok(x))` counts toward `Some`, and an unguarded
+or-pattern counts toward each top-level tag it names.

@@ -7462,31 +7462,12 @@ let infer_select_arm
 
 // --- Exhaustiveness ---
 //
-// The SAME rule the real compiler applies (`plum-types::infer`'s own
-// exhaustiveness block), deliberately, not a stricter or cleverer one:
-// two checkers that disagree about which programs are valid is a worse
-// outcome than either rule on its own.
+// Enum coverage uses unguarded arms. A trailing unguarded wildcard
+// or bare binding covers every tag. A guard can fail at runtime, so
+// even a guarded catch-all adds no coverage.
 //
-// Only an ENUM scrutinee is checked. A struct or tuple has a single
-// shape, trivially covered by any arm that type-checks against it at
-// all, and an `Int`/`String` scrutinee has no finite set of values to
-// enumerate.
-//
-// A trailing catch-all — a wildcard or a bare binding — exempts the
-// match, because it accepts anything by construction.
-//
-// Only TOP-LEVEL variant tags count. `Some(Ok(x))` covers `Some`, not
-// "`Some` when its payload is `Ok`". That makes the check INCOMPLETE
-// (it accepts some matches that can still fail at runtime on a nested
-// shape) rather than unsound (it never rejects a match that does cover
-// everything), which is the direction this project consistently
-// chooses — the same reasoning `movecheck.rs`'s permissiveness records.
-//
-// A GUARDED arm still counts as covering its tag. That is the real
-// compiler's documented choice too: a variant reachable only through a
-// guard that fails hits the existing runtime error unchanged, and this
-// check exists to catch the far more common case of a variant with no
-// arm at all, without reasoning about guard truth at compile time.
+// Coverage is tracked at the top-level tag. Nested payload patterns
+// such as Some(Ok(x)) still count as covering their outer tag.
 let check_exhaustive
     (p2: Program2)
     (env: TyEnv)
@@ -7500,7 +7481,7 @@ let check_exhaustive
         ITEnum(enum_name, _) => match ctx_enum_tags(p2.ctx, enum_name) {
             None => (),
             Some(all_tags) =>
-                if has_catchall_arm(arms) { () }
+                if has_unguarded_trailing_catchall(arms) { () }
                 else {
                     let missing = missing_tags(all_tags, covered_tags(arms, 0, []), 0, []);
                     if Array.is_empty(missing) { () }
@@ -7534,14 +7515,16 @@ let check_exhaustive
         _ => (),
     }
 
-// Only the LAST arm can exempt the match: an earlier catch-all would
-// make every arm after it dead, which is a different problem and not
-// this check's business.
-let has_catchall_arm (arms: Array[TArm]): Bool =
-    if Array.is_empty(arms) { false } else { pattern_is_catchall(arms[arms.len() - 1].pattern) }
+let has_unguarded_trailing_catchall (arms: Array[TArm]): Bool =
+    if Array.is_empty(arms) { false }
+    else {
+        let last = arms[arms.len() - 1];
+        Option.is_none(last.guard) && pattern_is_catchall(last.pattern)
+    }
 
 let covered_tags (arms: Array[TArm]) (i: Int) (acc: Array[String]): Array[String] =
     if i >= arms.len() { acc }
+    else if Option.is_some(arms[i].guard) { covered_tags(arms, i + 1, acc) }
     else { covered_tags(arms, i + 1, Array.concat(acc, pattern_tags(arms[i].pattern))) }
 
 let missing_tags
