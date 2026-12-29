@@ -987,7 +987,8 @@ let scan_trivia
 // Every token's source spelling, one per line, with trivia excluded.
 pub let token_texts (source: String): String = token_texts_at(source, "<source>")
 
-let append_byte_range (out: String) (bytes: Bytes) (from: Int) (to: Int): String =
+// Append source bytes without constructing a separate slice in the caller.
+pub let append_byte_range (out: String) (bytes: Bytes) (from: Int) (to: Int): String =
     str_of_bytes_raw(Bytes.concat(out.as_bytes(), Bytes.slice(bytes, from, to)))
 
 pub let token_texts_at (source: String) (path: String): String = {

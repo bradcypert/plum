@@ -11,7 +11,7 @@ struct WidthLayout {
     kept: Array[lexer.TokenRange],
     newline: String,
     out: Ref[String],
-    writing: Ref[Bool],
+    copy_from: Ref[Int],
 
     column: Ref[Int],
     indent: Ref[Int],
@@ -60,6 +60,13 @@ let width_token_columns (source: ByteLineSource) (lexed: lexer.ByteLexedSource) 
     }
 }
 
+// Release the Ref's alias so the next append can grow the buffer in place.
+let take_width_output (out: Ref[String]): String = {
+    let prior = out.get();
+    out.set("");
+    prior
+}
+
 let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange]): String = {
     let lexed = lexer.tokenize_layout_spans(src, path);
     let source = byte_line_source(src.as_bytes());
@@ -75,13 +82,17 @@ let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange
         kept: kept,
         newline: if src.contains("\r\n") { "\r\n" } else { "\n" },
         out: ref(""),
-        writing: ref(false),
+        copy_from: ref(-1),
 
         column: ref(0),
         indent: ref(0)
     };
     width_range(x, 0, lexed.tokens.len(), -1, false, 0, 0);
-    if x.writing.get() { x.out.get() } else { src }
+    let from = x.copy_from.get();
+    if from < 0 { src }
+    else {
+        lexer.append_byte_range(take_width_output(x.out), source.bytes, from, source.bytes.len())
+    }
 }
 
 // Prefix measurements make fit decisions independent of existing line breaks.
@@ -533,12 +544,6 @@ let header_parameters
 
 // The final line of a literal contributes columns but never an indent anchor.
 let width_token (x: WidthLayout) (i: Int): Unit = {
-    if x.writing.get() {
-        width_append(
-            x,
-            lexer.source_byte_text(x.source.bytes, x.lexed.byte_starts[i], x.lexed.byte_ends[i])
-        );
-    };
     if width_token_has_lf(x.source, x.lexed, i) {
         let end = x.lexed.byte_ends[i];
         let last = after_last_lf_byte(x.source.bytes, x.lexed.byte_starts[i], end);
@@ -548,20 +553,14 @@ let width_token (x: WidthLayout) (i: Int): Unit = {
     };
 }
 
-// Release the Ref's alias before appending so the buffer can grow in place.
-let width_append (x: WidthLayout) (text: String): Unit = {
-    let prior = x.out.get();
-    x.out.set("");
-    x.out.set(prior.concat(text));
-}
-
-// On the first edit, copy the untouched prefix once. Until then only
-// the byte cursor and layout columns advance.
+// Unchanged tokens and gaps stay in the original source until the next
+// edit. A negative copy cursor means no gap has changed yet.
 let width_replace_gap (x: WidthLayout) (start: Int) (end: Int) (gap: String): Unit = {
-    if x.writing.get() { width_append(x, gap) }
-    else if !lexer.source_range_matches(x.source.bytes, start, end, gap) {
-        x.writing.set(true);
-        x.out.set(lexer.source_byte_text(x.source.bytes, 0, start).concat(gap));
+    if !lexer.source_range_matches(x.source.bytes, start, end, gap) {
+        let from = Int.max(0, x.copy_from.get());
+        let prior = take_width_output(x.out);
+        x.out.set(lexer.append_byte_range(prior, x.source.bytes, from, start).concat(gap));
+        x.copy_from.set(end);
     };
 }
 
@@ -606,9 +605,6 @@ let width_gap
     let needs_formatting = !protected
         && (col >= 0 || ((inline || shift != 0) && width_gap_has_lf(x.source, x.lexed, i)));
     if !needs_formatting {
-        if x.writing.get() {
-            width_append(x, lexer.source_byte_text(bytes, start, end));
-        };
         width_advance_gap(x, bytes, start, end);
     } else {
         let formatted = if col >= 0 {
@@ -642,6 +638,15 @@ pub let test_width_preserves_prefix_and_literal_bytes (): Unit = {
     assert_eq(format_width_kept("<test>", expected, []), expected);
     let flat = "f(\r\n a,\r\n b\r\n)".concat(tail);
     assert_eq(format_width_kept("<test>", flat, []), "f(a, b)".concat(tail));
+}
+
+pub let test_width_preserves_source_between_edits (): Unit = {
+    let raw = lexer.source_byte_text(Bytes.from_array([10, 128, 0]), 0, 3);
+    let between = "\r\n// ".concat("λ".repeat(5000)).concat(raw).concat("\r\n");
+    let tail = " // tail".concat(raw).concat("\r\n  ");
+    let src = "f(\r\n a,\r\n b\r\n)".concat(between).concat("g(\r\n c\r\n)").concat(tail);
+    let expected = "f(a, b)".concat(between).concat("g(c)").concat(tail);
+    assert_eq(format_width_kept("<test>", src, []), expected);
 }
 
 // A closure's parameter commas are not argument separators. A pipe following
