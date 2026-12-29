@@ -3006,6 +3006,53 @@ def check_match_quick_fixes(compiler):
             [diagnostic] = check_source("use other as shapes;\n" + body, 26)
             assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH" and actions(diagnostic) == [], diagnostic
 
+            match_start = states + "let f (s: State) (allow: Bool): Int = match s {\r\n"
+            guarded_cases = (
+                ("    Ready if allow => 1,\r\n    Busy(_, _) => 2,\r\n    State.paused => 3,\r\n",
+                 ["Ready"], ["Ready"]),
+                ("    State.paused | Ready if allow => 1,\r\n    Busy(_, _) => 2,\r\n",
+                 ["Ready", "paused"], ["Ready", "State.paused"]),
+                ("    Ready => 1,\r\n    _ if allow => 2\r\n",
+                 ["Busy", "paused"], ["Busy(_, _)", "State.paused"]),
+                ("    Ready => 1,\r\n    rest if allow => 2\r\n",
+                 ["Busy", "paused"], ["Busy(_, _)", "State.paused"]),
+            )
+            cli_source = root / "guarded.plum"
+            for index, (arms, missing, patterns) in enumerate(guarded_cases):
+                version = 27 + 2 * index
+                source = match_start + arms + "}\r\n"
+                [diagnostic] = check_source(source, version)
+                assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
+                data = {"missingVariants": missing}
+                assert diagnostic["data"]["missingVariants"] == missing, diagnostic
+                [action] = actions(diagnostic)
+                fixed = apply_action(source, version, action, "Add missing match arms")
+                for tag, pattern in zip(missing, patterns):
+                    assert f'{pattern} => todo("implement {tag}"),\r\n' in fixed, fixed
+                assert check_source(fixed, version + 1) == []
+                assert actions(diagnostic) == []
+
+                cli_source.write_bytes(source.encode())
+                [report] = cli_json_report(
+                    compiler, 1, native_path(cli_source), "--diagnostics=json"
+                )["diagnostics"]
+                assert (report["code"], report["data"]) == (diagnostic["code"], data), report
+                assert report["fix"]["title"] == action["title"], report
+                cli_fixed = source
+                for edit in sorted(report["fix"]["edits"], key=lambda edit: edit["start"], reverse=True):
+                    start = edit["start"]
+                    assert start == edit["end"], edit
+                    cli_fixed = cli_fixed[:start] + edit["text"] + cli_fixed[start:]
+                assert cli_fixed == fixed, report
+                cli_source.write_bytes(cli_fixed.encode())
+                assert cli_json_report(
+                    compiler, 0, native_path(cli_source), "--diagnostics=json"
+                )["diagnostics"] == []
+
+            for version, fallback in enumerate(("_", "rest"), start=27 + 2 * len(guarded_cases)):
+                source = match_start + "    Ready if allow => 1,\r\n    " + fallback + " => 2,\r\n}\r\n"
+                assert check_source(source, version) == []
+
             assert client.request("shutdown") is None
             client.send("exit")
             client.proc.wait(timeout=10)

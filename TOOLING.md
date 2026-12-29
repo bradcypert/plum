@@ -133,7 +133,9 @@ navigable. It reports the names as `data.field` and `data.structName`.
 `DUPLICATE_VARIANT_DECLARATION` underlines the repeated tag in an enum
 declaration and links to the first occurrence in that enum when the source
 is navigable. It reports the names as `data.tag` and `data.enumName`.
-Non-exhaustive matches include `data.missingVariants` in declaration order.
+Non-exhaustive enum matches include `data.missingVariants` in declaration
+order. Coverage comes from unguarded arms, including a trailing unguarded
+wildcard or binding. **Add missing match arms** inserts unguarded fallbacks.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
 and replacement `text` for the diagnostic's source file. An insertion has

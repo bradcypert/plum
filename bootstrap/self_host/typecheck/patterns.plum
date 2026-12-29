@@ -18,9 +18,8 @@ pub enum TPattern {
 
 pub struct TFieldPattern { pub name: String, pub pattern: TPattern }
 
-// Preserve the language's existing coverage rule: only a final bare
-// catch-all exempts a match, and top-level tags count even with nested
-// payload tests or guards. A struct constructor contributes no enum tag.
+// Recognize bare catch-all patterns. The coverage check considers the
+// arm's guard and position separately.
 pub let pattern_is_catchall (pattern: TPattern): Bool =
     match pattern {
         TPWildcard => true,
