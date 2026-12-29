@@ -133,9 +133,12 @@ navigable. It reports the names as `data.field` and `data.structName`.
 `DUPLICATE_VARIANT_DECLARATION` underlines the repeated tag in an enum
 declaration and links to the first occurrence in that enum when the source
 is navigable. It reports the names as `data.tag` and `data.enumName`.
-Non-exhaustive enum matches include `data.missingVariants` in declaration
-order. Coverage comes from unguarded arms, including a trailing unguarded
-wildcard or binding. **Add missing match arms** inserts unguarded fallbacks.
+Non-exhaustive enum matches include entirely absent tags in
+`data.missingVariants` in declaration order. Uncovered Bool or enum
+payload cases appear in `data.missingPatterns`, such as `Some(false)`.
+Coverage comes from unguarded arms, including a trailing unguarded
+wildcard or binding. **Add missing match arms** inserts unguarded fallbacks
+when the edited project passes the compiler check.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
 and replacement `text` for the diagnostic's source file. An insertion has
@@ -244,9 +247,10 @@ arguments supplied. When there is a single match, choose
 **Replace with `name`** to replace the identifier.
 
 For a non-exhaustive match, choose **Add missing match arms** from your
-editor's quick fixes. Plum inserts each missing variant with wildcards
-for its payload and a typed `todo` body. A stub terminates the program
-with its message if reached.
+editor's quick fixes. Plum inserts an arm with a typed `todo` body for
+each missing variant or payload case. The pattern may use a wildcard
+fallback when a bounded search leaves further payloads to cover. A stub
+terminates the program with its message if reached.
 
 If a match arm has a missing `=>` and the parser can identify the arm body,
 choose **Insert `=>`** to add the arrow after the pattern or guard.

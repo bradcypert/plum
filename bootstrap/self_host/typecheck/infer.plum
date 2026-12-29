@@ -7461,13 +7461,7 @@ let infer_select_arm
     }
 
 // --- Exhaustiveness ---
-//
-// Enum coverage uses unguarded arms. A trailing unguarded wildcard
-// or bare binding covers every tag. A guard can fail at runtime, so
-// even a guarded catch-all adds no coverage.
-//
-// Coverage is tracked at the top-level tag. Nested payload patterns
-// such as Some(Ok(x)) still count as covering their outer tag.
+
 let check_exhaustive
     (p2: Program2)
     (env: TyEnv)
@@ -7478,39 +7472,56 @@ let check_exhaustive
     (close: Int): Unit
 =
     match scrutinee_ty {
-        ITEnum(enum_name, _) => match ctx_enum_tags(p2.ctx, enum_name) {
-            None => (),
-            Some(all_tags) =>
-                if has_unguarded_trailing_catchall(arms) { () }
-                else {
-                    let missing = missing_tags(all_tags, covered_tags(arms, 0, []), 0, []);
-                    if Array.is_empty(missing) { () }
+        ITEnum(owner, args) if !has_unguarded_trailing_catchall(arms) => {
+            let covered = Array.map(
+                arms,
+                |arm|
+                    if Option.is_none(arm.guard) { typed_coverage_pattern(arm.pattern) }
+                    else { CoverOpaque }
+            );
+            let gaps = enum_match_gaps(p2.ctx, owner, args, covered);
+            if !Array.is_empty(gaps.missing_variants) || !Array.is_empty(gaps.missing_patterns) {
+                let variants = gaps.missing_variants;
+                let patterns = Array.map(gaps.missing_patterns, describe_match_witness);
+                let message = if Array.is_empty(variants) {
+                    "missing pattern(s): ".concat(Array.join(patterns, ", "))
+                } else {
+                    let absent = "missing variant(s): ".concat(Array.join(variants, ", "));
+                    if Array.is_empty(patterns) { absent }
                     else {
-                        fail_type_in_range(
-                            "NON_EXHAUSTIVE_MATCH",
-                            "match is not exhaustive — missing variant(s): ".concat(
-                                join_tags(missing, 0, "")
-                            ),
-                            JsonObject([
-                                JsonEntry {
-                                    key: "missingVariants",
-                                    value: JsonArray(Array.map(missing, |tag| JsonString(tag)))
-                                }
-                            ]),
-                            start,
-                            close + 1,
-                            missing_match_fix(
-                                p2,
-                                env,
-                                enum_name,
-                                missing,
-                                source_arms[source_arms.len() - 1],
-                                close
-                            ),
-                            []
-                        )
+                        absent.concat("; missing pattern(s): ").concat(Array.join(patterns, ", "))
                     }
-                },
+                };
+                let fields = [
+                    JsonEntry {
+                        key: "missingVariants",
+                        value: JsonArray(Array.map(variants, JsonString))
+                    }
+                ];
+                let data = if Array.is_empty(patterns) { fields }
+                else {
+                    fields.push(JsonEntry {
+                        key: "missingPatterns",
+                        value: JsonArray(Array.map(patterns, JsonString))
+                    })
+                };
+                fail_type_in_range(
+                    "NON_EXHAUSTIVE_MATCH",
+                    "match is not exhaustive — ".concat(message),
+                    JsonObject(data),
+                    start,
+                    close + 1,
+                    missing_match_fix(
+                        p2,
+                        env,
+                        owner,
+                        gaps,
+                        source_arms[source_arms.len() - 1],
+                        close
+                    ),
+                    []
+                );
+            };
         },
         _ => (),
     }
@@ -7521,26 +7532,6 @@ let has_unguarded_trailing_catchall (arms: Array[TArm]): Bool =
         let last = arms[arms.len() - 1];
         Option.is_none(last.guard) && pattern_is_catchall(last.pattern)
     }
-
-let covered_tags (arms: Array[TArm]) (i: Int) (acc: Array[String]): Array[String] =
-    if i >= arms.len() { acc }
-    else if Option.is_some(arms[i].guard) { covered_tags(arms, i + 1, acc) }
-    else { covered_tags(arms, i + 1, Array.concat(acc, pattern_tags(arms[i].pattern))) }
-
-let missing_tags
-    (all_tags: Array[String])
-    (covered: Array[String])
-    (i: Int)
-    (acc: Array[String]): Array[String]
-=
-    if i >= all_tags.len() { acc }
-    else if Array.contains(covered, all_tags[i]) { missing_tags(all_tags, covered, i + 1, acc) }
-    else { missing_tags(all_tags, covered, i + 1, acc.push(all_tags[i])) }
-
-let join_tags (tags: Array[String]) (i: Int) (acc: String): String =
-    if i >= tags.len() { acc }
-    else if acc == "" { join_tags(tags, i + 1, tags[i]) }
-    else { join_tags(tags, i + 1, acc.concat(", ").concat(tags[i])) }
 
 let infer_match_arms
     (p2: Program2)

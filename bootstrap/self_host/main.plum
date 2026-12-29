@@ -4737,8 +4737,12 @@ let run_project (argv: Array[String]): Unit = {
 // language change, not a checker change, and the sources depend on the
 // current rule. DESIGN.md's module-system section documents the flat
 // tag namespace as a deliberate boundary.
-struct VariantEdit {
+struct ProjectSourceEdit {
     path: String,
+    apply: (String) -> String
+}
+
+struct VariantEdit {
     start: Int,
     tag: String,
     replacement: String
@@ -4753,14 +4757,14 @@ let apply_variant_edit (src: String) (edit: VariantEdit): String = {
     String.slice(src, 0, edit.start).concat(edit.replacement).concat(String.slice(src, end, length))
 }
 
-let parse_source_file (file: SourceFile) (edit: Option[VariantEdit]): Array[parser.ItemNode] = {
+let parse_source_file (file: SourceFile) (edit: Option[ProjectSourceEdit]): Array[parser.ItemNode] = {
     treefs.remember_source(file.path, file.root, file.relative, file.reject_links, file.identity);
     let path = file.path;
     match treefs.read_text(file.root, file.relative, file.reject_links, file.identity) {
         Ok(src) => {
             buildcache.observe_source(path, src);
             let text = match edit {
-                Some(change) if change.path == path => apply_variant_edit(src, change),
+                Some(change) if change.path == path => change.apply(src),
                 _ => src,
             };
             parser.with_source_module(parser.parse_source_at(path, text).items, file.origin)
@@ -5346,7 +5350,7 @@ let parse_source_files (files: Array[SourceFile]): Array[parser.ItemNode] =
 
 let parse_source_files_with_edit
     (files: Array[SourceFile])
-    (edit: Option[VariantEdit]): Array[parser.ItemNode]
+    (edit: Option[ProjectSourceEdit]): Array[parser.ItemNode]
 = {
     treefs.clear_source_locations(());
     check_module_dirs(files);
@@ -5802,7 +5806,7 @@ let mkdir_ok (name: String): Bool =
 
 let check_project (path: String): Unit = check_project_with_edit(path, None)
 
-let check_project_with_edit (path: String) (edit: Option[VariantEdit]): Unit = {
+let check_project_with_edit (path: String) (edit: Option[ProjectSourceEdit]): Unit = {
     let items = parse_source_files_with_edit(prepare_inputs(path).files, edit);
     typecheck.check_program(codegen.cg_with_prelude(parser.ProgramNode { items: items }))
 }
@@ -5831,7 +5835,6 @@ let check_variant_fix
 
 let check_variant_edit (argv: Array[String]): Unit = {
     let edit = VariantEdit {
-        path: argv[2],
         start: Result.unwrap_or(String.parse_int(argv[3]), 0 - 1),
         tag: argv[4],
         replacement: argv[5]
@@ -5840,9 +5843,47 @@ let check_variant_edit (argv: Array[String]): Unit = {
     // whose new length can differ from the original.
     let tag = parser.bare_type_name(edit.replacement);
     let offset = edit.start + String.char_len(edit.replacement) - String.char_len(tag);
-    typecheck.expect_variant(edit.path, offset, argv[6]);
-    check_project_with_edit(argv[1], Some(edit));
+    typecheck.expect_variant(argv[2], offset, argv[6]);
+    check_project_with_edit(argv[1], Some(ProjectSourceEdit {
+        path: argv[2],
+        apply: |source| apply_variant_edit(source, edit)
+    }));
     if typecheck.verified_variant(()) { println("verified") }
+}
+
+let check_match_fix (root: String) (path: String) (fix: diagnostic.Fix): Bool = {
+    let mut args = ["__check_match_edit", root, path];
+    for edit in fix.edits {
+        args = Array.concat(args, [edit.start.to_string(), edit.end.to_string(), edit.text]);
+    };
+    match lsp_run(args) {
+        Ok(result) => result.exit_code == 0 && result.stdout == "verified\n",
+        Err(_) => false,
+    }
+}
+
+let check_match_edit (argv: Array[String]): Unit = {
+    if argv.len() < 6 || (argv.len() - 3) % 3 != 0 { Os.exit_with(1) };
+    let applied = ref(false);
+    check_project_with_edit(argv[1], Some(ProjectSourceEdit {
+        path: argv[2],
+        apply: |source| {
+            applied.set(true);
+            let length = String.char_len(source);
+            let mut offset = 0;
+            let mut parts = [];
+            for i in 0..((argv.len() - 3) / 3) {
+                let at = 3 + i * 3;
+                let start = Result.unwrap_or(String.parse_int(argv[at]), -1);
+                let end = Result.unwrap_or(String.parse_int(argv[at + 1]), -1);
+                if start < offset || end < start || end > length { Os.exit_with(1) };
+                parts = parts.push(String.slice(source, offset, start)).push(argv[at + 2]);
+                offset = end;
+            };
+            Array.concat_all(parts.push(String.slice(source, offset, length)))
+        }
+    }));
+    if applied.get() { println("verified") }
 }
 
 let check_project_json (path: String): Unit =
@@ -5979,6 +6020,8 @@ let main (): Unit = {
         cmd_new(argv[1]);
     } else if lsp_request && argv.len() == 7 && argv[0] == "__check_variant_edit" {
         check_variant_edit(argv);
+    } else if lsp_request && argv[0] == "__check_match_edit" {
+        check_match_edit(argv);
     } else if argv[0] == "__check_diagnostics" {
         diagnostic.use_structured_output(None);
         let root = argv[1];
@@ -5986,6 +6029,7 @@ let main (): Unit = {
             |location, tag, replacement, owner|
                 check_variant_fix(root, location, tag, replacement, owner)
         );
+        typecheck.validate_match_fixes(|path, fix| check_match_fix(root, path, fix));
         check_project(argv[1]);
         diagnostic.write_report([]);
     } else if argv[0] == "check" {
