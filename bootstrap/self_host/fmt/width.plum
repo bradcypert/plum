@@ -4,7 +4,7 @@ let WIDTH_LIMIT: Int = 100
 // current line or opens a four-space continuation; trivia never becomes code.
 struct WidthLayout {
     source: ByteLineSource,
-    lexed: lexer.ByteLexedSource,
+    lexed: lexer.LayoutLexedSource,
     closes: DelimiterIndex,
     headers: Map[Int, Int],
     flat: FlatLayout,
@@ -27,38 +27,36 @@ let width_line_over_limit (source: ByteLineSource) (byte: Int): Bool = {
     end - start > WIDTH_LIMIT && lexer.source_units_in(source.bytes, start, end) > WIDTH_LIMIT
 }
 
-let width_gap_start (lexed: lexer.ByteLexedSource) (i: Int): Int =
-    if i == 0 { 0 } else { lexed.byte_ends[i - 1] }
+let width_gap_start (lexed: lexer.LayoutLexedSource) (i: Int): Int =
+    if i == 0 { 0 } else { lexed.spans.end(i - 1) }
 
-let width_gap_has_comment (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Bool = {
-    let end = lexed.byte_starts[i];
+let width_gap_has_comment (source: ByteLineSource) (lexed: lexer.LayoutLexedSource) (i: Int): Bool = {
+    let end = lexed.spans.start(i);
     next_comment_bytes(source.bytes, width_gap_start(lexed, i), end) < end
 }
 
-let width_gap_has_lf (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Bool = {
-    let end = lexed.byte_starts[i];
+let width_gap_has_lf (source: ByteLineSource) (lexed: lexer.LayoutLexedSource) (i: Int): Bool = {
+    let end = lexed.spans.start(i);
     next_lf_byte(source.bytes, width_gap_start(lexed, i), end) < end
 }
 
-let width_token_has_lf (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Bool = {
-    let literal = match lexed.tokens[i] {
+let width_literal (token: lexer.Token): Bool =
+    match token {
         TokStr(_) => true,
         TokInterpStr(_) => true,
         _ => false,
-    };
-    literal && next_lf_byte(source.bytes, lexed.byte_starts[i], lexed.byte_ends[i])
-        < lexed.byte_ends[i]
-}
-
-let width_token_columns (source: ByteLineSource) (lexed: lexer.ByteLexedSource) (i: Int): Int = {
-    let start = lexed.byte_starts[i];
-    let end = lexed.byte_ends[i];
-    match lexed.tokens[i] {
-        TokStr(_) => lexer.source_units_in(source.bytes, start, end),
-        TokInterpStr(_) => lexer.source_units_in(source.bytes, start, end),
-        _ => end - start,
     }
-}
+
+let width_span_columns (bytes: Bytes) (literal: Bool) (start: Int) (end: Int): Int =
+    if literal { lexer.source_units_in(bytes, start, end) } else { end - start }
+
+let width_token_columns (source: ByteLineSource) (lexed: lexer.LayoutLexedSource) (i: Int): Int =
+    width_span_columns(
+        source.bytes,
+        width_literal(lexed.tokens[i]),
+        lexed.spans.start(i),
+        lexed.spans.end(i)
+    )
 
 // Release the Ref's alias so the next append can grow the buffer in place.
 let take_width_output (out: Ref[String]): String = {
@@ -113,7 +111,7 @@ struct FlatLayout {
 // ends. The absolute region starts at a new word. Without absolute widths,
 // absolute_from is one past the final prefix.
 struct FlatColumns {
-    byte_ends: Array[Int],
+    spans: lexer.LayoutSpans,
     stored_from: Int,
     absolute_from: Int,
     absolute_word_start: Int,
@@ -135,12 +133,12 @@ let pack_flat_columns (low: Int) (high: Int): Int = low | (high << FLAT_COLUMN_B
 
 let flat_column (columns: FlatColumns) (i: Int): Int =
     if i == 0 { 0 }
-    else if i < columns.stored_from { columns.byte_ends[i - 1] }
+    else if i < columns.stored_from { columns.spans.end(i - 1) }
     else if i < columns.absolute_from {
         let slot = i - columns.stored_from;
         let word = columns.words[slot / FLAT_DELTAS_PER_WORD];
         let delta = (word >> ((slot % FLAT_DELTAS_PER_WORD) * FLAT_DELTA_BITS)) & FLAT_DELTA_MASK;
-        columns.byte_ends[i - 1] - delta
+        columns.spans.end(i - 1) - delta
     }
     else {
         let slot = i - columns.absolute_from;
@@ -188,7 +186,7 @@ let flattened_gap_width (tokens: Array[lexer.Token]) (i: Int): Int = {
 
 let measure_flat_layout
     (source: ByteLineSource)
-    (lexed: lexer.ByteLexedSource)
+    (lexed: lexer.LayoutLexedSource)
     (closes: DelimiterIndex): FlatLayout
 = {
     let token_count = lexed.tokens.len();
@@ -202,9 +200,15 @@ let measure_flat_layout
     let column = 0;
     let column_word = 0;
     let hard_boundaries: Array[Int] = [];
+    let previous_end = 0;
+    let spans = lexed.spans;
     for i in 0..token_count {
-        let gap_start = width_gap_start(lexed, i);
-        let gap_end = lexed.byte_starts[i];
+        let gap_start = previous_end;
+        let gap_end = spans.start(i);
+        let token_end = spans.end(i);
+        previous_end = token_end;
+        let token = lexed.tokens[i];
+        let literal = width_literal(token);
         let gap_len = gap_end - gap_start;
         let comment = gap_len > 1 && next_comment_bytes(source.bytes, gap_start, gap_end) < gap_end;
         let gap_width = if gap_len == 0 { 0 }
@@ -214,15 +218,15 @@ let measure_flat_layout
         } else if comment || next_lf_byte(source.bytes, gap_start, gap_end) == gap_end {
             lexer.source_units_in(source.bytes, gap_start, gap_end)
         } else { flattened_gap_width(lexed.tokens, i) };
-        let expanded_brace = lexed.tokens[i] == TokLBrace && match group_end(closes, i) {
-            Some(close) => width_line_start(source, lexed.byte_starts[i])
-                != width_line_start(source, lexed.byte_starts[close]),
+        let expanded_brace = token == TokLBrace && match group_end(closes, i) {
+            Some(close) => width_line_start(source, gap_end)
+                != width_line_start(source, spans.start(close)),
             None => false
         };
-        let token_width = width_token_columns(source, lexed, i);
+        let token_width = width_span_columns(source.bytes, literal, gap_end, token_end);
         column = column + gap_width + token_width;
         let prefix = i + 1;
-        let delta = lexed.byte_ends[i] - column;
+        let delta = token_end - column;
         if stored_from == prefix && delta == 0 {
             stored_from = prefix + 1;
         } else if absolute_from == prefix_count && delta <= FLAT_DELTA_MASK {
@@ -248,9 +252,10 @@ let measure_flat_layout
                 columns = columns.push(pack_flat_columns(column_word, column));
             };
         };
-        if comment || width_token_has_lf(source, lexed, i) || expanded_brace {
-            hard_boundaries = hard_boundaries.push(i);
-        };
+        if comment || (literal && next_lf_byte(source.bytes, gap_end, token_end) < token_end)
+            || expanded_brace {
+                hard_boundaries = hard_boundaries.push(i);
+            };
     };
     let trailing_word = if absolute_from == prefix_count {
         ((prefix_count - stored_from) % FLAT_DELTAS_PER_WORD) != 0
@@ -279,7 +284,7 @@ let measure_flat_layout
     };
     FlatLayout {
         columns: FlatColumns {
-            byte_ends: lexed.byte_ends,
+            spans: lexed.spans,
             stored_from: stored_from,
             absolute_from: absolute_from,
             absolute_word_start: absolute_word_start,
@@ -297,8 +302,9 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
     let grouped_lf = lexer.source_byte_text(raw, 0, raw.len());
     for interpolation in ["", "$".concat("{1+2}")] {
         let src = "f(\r\n-2,\r\n\"first${interpolation}${grouped_lf}tail\",// keep λ\r\nx)";
-        let lexed = lexer.tokenize_byte_spans(src, "<test>");
-        let interpolated = match lexed.tokens[5] {
+        let lexed = lexer.tokenize_layout_spans(src, "<test>");
+        let full = lexer.tokenize_byte_spans(src, "<test>");
+        let interpolated = match full.tokens[5] {
             TokInterpStr(_) => true,
             _ => false
         };
@@ -340,7 +346,7 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
 pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
     let beyond_signed_half = 1 << (FLAT_COLUMN_BITS - 1);
     let packed = FlatColumns {
-        byte_ends: [10],
+        spans: lexer.tokenize_layout_spans("identifier", "<test>").spans,
         stored_from: 2,
         absolute_from: 2,
         absolute_word_start: 0,
@@ -352,7 +358,7 @@ pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
     assert_eq(flat_column(packed, 2), beyond_signed_half);
     assert_eq(flat_column(packed, 3), FLAT_COLUMN_MASK);
     let wide = FlatColumns {
-        byte_ends: [13],
+        spans: lexer.tokenize_layout_spans("abcdefghijklm", "<test>").spans,
         stored_from: 1,
         absolute_from: 2,
         absolute_word_start: 1,
@@ -371,7 +377,7 @@ pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
         ("f(\r\n a) b", [0, 1, 2, 3, 4, 6, 6], 3, 1)
     ] {
         let (src, expected, stored_from, words) = fixture;
-        let lexed = lexer.tokenize_byte_spans(src, "<test>");
+        let lexed = lexer.tokenize_layout_spans(src, "<test>");
         let source = byte_line_source(src.as_bytes());
         let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
         assert_eq(flat.token_count + 1, expected.len());
@@ -391,7 +397,7 @@ pub let test_width_column_deltas_transition_to_absolute_widths (): Unit = {
         let values = " y".repeat(count - 1);
         for tail in ["", " q"] {
             let src = "x\n${spaces}y${values}\n z${tail}";
-            let lexed = lexer.tokenize_byte_spans(src, "<test>");
+            let lexed = lexer.tokenize_layout_spans(src, "<test>");
             let source = byte_line_source(src.as_bytes());
             let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
             let extra = if tail == "" { 0 } else { 1 };
@@ -416,7 +422,7 @@ pub let test_width_suffix_caps_long_delimiter_runs (): Unit = {
     assert(WIDTH_LIMIT < SUFFIX_WIDTH_MASK);
     let count = WIDTH_LIMIT + 9;
     let src = "f(".repeat(count + 1).concat("x").concat(")".repeat(count)).concat("// keep\n)");
-    let lexed = lexer.tokenize_byte_spans(src, "<test>");
+    let lexed = lexer.tokenize_layout_spans(src, "<test>");
     let source = byte_line_source(src.as_bytes());
     let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
     let token_count = lexed.tokens.len();
@@ -440,7 +446,7 @@ pub let test_width_suffix_caps_long_delimiter_runs (): Unit = {
 let flat_span_size
     (source: ByteLineSource)
     (flat: FlatLayout)
-    (lexed: lexer.ByteLexedSource)
+    (lexed: lexer.LayoutLexedSource)
     (start: Int)
     (end: Int): Int
 = flat_column(flat.columns, end) - flat_column(flat.columns, start + 1)
@@ -450,8 +456,8 @@ let flat_group (x: WidthLayout) (open: Int) (close: Int): Bool =
     !kept_token(x.kept, open) && !flat_has_hard_boundary(x.flat, open + 1, close + 1)
         && !(
             x.lexed.tokens[open] == TokLBrace
-                && width_line_start(x.source, x.lexed.byte_starts[open])
-                != width_line_start(x.source, x.lexed.byte_starts[close])
+                && width_line_start(x.source, x.lexed.spans.start(open))
+                != width_line_start(x.source, x.lexed.spans.start(close))
         )
 
 let flat_group_size (x: WidthLayout) (open: Int) (close: Int): Int =
@@ -538,7 +544,7 @@ let hugging_prefix_end (x: WidthLayout) (start: Int) (at: Int) (payload: Int): I
 // This avoids reparsing the program merely to find signature boundaries.
 let signature_breaks
     (source: ByteLineSource)
-    (lexed: lexer.ByteLexedSource)
+    (lexed: lexer.LayoutLexedSource)
     (closes: DelimiterIndex)
     (flat: FlatLayout)
     (i: Int)
@@ -564,9 +570,9 @@ let signature_breaks
                 );
                 Map.insert(params, eq, 0)
             } else if eq + 1 < lexed.tokens.len() && lexed.tokens[eq + 1] != TokLBrace
-                && width_line_start(source, lexed.byte_starts[eq])
-                == width_line_start(source, lexed.byte_starts[eq + 1])
-                && width_line_over_limit(source, lexed.byte_starts[eq]) {
+                && width_line_start(source, lexed.spans.start(eq))
+                == width_line_start(source, lexed.spans.start(eq + 1))
+                && width_line_over_limit(source, lexed.spans.start(eq)) {
                     Map.insert(acc, eq + 1, 4)
                 } else { acc }
         };
@@ -583,8 +589,13 @@ let signature_breaks
         )
     }
 
-let header_equals (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: Int) (end: Int): Int =
-    if i >= lexed.tokens.len() || lexed.byte_starts[i] >= end { -1 }
+let header_equals
+    (lexed: lexer.LayoutLexedSource)
+    (closes: DelimiterIndex)
+    (i: Int)
+    (end: Int): Int
+=
+    if i >= lexed.tokens.len() || lexed.spans.start(i) >= end { -1 }
     else if lexed.tokens[i] == TokEq { i }
     else {
         header_equals(
@@ -598,7 +609,7 @@ let header_equals (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: In
         )
     }
 
-let signature_params_start (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: Int): Int = {
+let signature_params_start (lexed: lexer.LayoutLexedSource) (closes: DelimiterIndex) (i: Int): Int = {
     let after_name = if lexed.tokens[i] == TokDot { i + 2 } else { i };
     if lexed.tokens[after_name] == TokLBracket {
         group_end(closes, after_name).unwrap_or(after_name) + 1
@@ -607,7 +618,7 @@ let signature_params_start (lexed: lexer.ByteLexedSource) (closes: DelimiterInde
 
 let header_parameters
     (source: ByteLineSource)
-    (lexed: lexer.ByteLexedSource)
+    (lexed: lexer.LayoutLexedSource)
     (closes: DelimiterIndex)
     (flat: FlatLayout)
     (i: Int)
@@ -654,12 +665,14 @@ let header_parameters
 
 // The final line of a literal contributes columns but never an indent anchor.
 let width_token (x: WidthLayout) (i: Int): Unit = {
-    if width_token_has_lf(x.source, x.lexed, i) {
-        let end = x.lexed.byte_ends[i];
-        let last = after_last_lf_byte(x.source.bytes, x.lexed.byte_starts[i], end);
-        x.column.set(lexer.source_units_in(x.source.bytes, last, end));
+    let start = x.lexed.spans.start(i);
+    let end = x.lexed.spans.end(i);
+    if width_literal(x.lexed.tokens[i]) {
+        let last = after_last_lf_byte(x.source.bytes, start, end);
+        let width = lexer.source_units_in(x.source.bytes, last, end);
+        x.column.set(if last > start { width } else { x.column.get() + width });
     } else {
-        x.column.set(x.column.get() + width_token_columns(x.source, x.lexed, i));
+        x.column.set(x.column.get() + (end - start));
     };
 }
 
@@ -690,7 +703,7 @@ let width_advance_gap (x: WidthLayout) (bytes: Bytes) (start: Int) (end: Int): U
 }
 
 let width_gap_indent (x: WidthLayout) (i: Int): Int = {
-    let end = x.lexed.byte_starts[i];
+    let end = x.lexed.spans.start(i);
     let last = after_last_lf_byte(x.source.bytes, width_gap_start(x.lexed, i), end);
     gap_columns(x.source.bytes, last, end, 0)
 }
@@ -705,7 +718,7 @@ let width_gap
 = {
     let bytes = x.source.bytes;
     let start = width_gap_start(x.lexed, i);
-    let end = x.lexed.byte_starts[i];
+    let end = x.lexed.spans.start(i);
     let kept = kept_at(x.kept, i, 0, x.kept.len());
     let protected = match kept {
         Some(range) => i < range.after || i == x.lexed.tokens.len() - 1,
@@ -713,20 +726,26 @@ let width_gap
     };
     let col = Map.get(x.headers, i).unwrap_or(forced);
     let needs_formatting = !protected
-        && (col >= 0 || ((inline || shift != 0) && width_gap_has_lf(x.source, x.lexed, i)));
+        && (col >= 0 || ((inline || shift != 0) && next_lf_byte(bytes, start, end) < end));
     if !needs_formatting {
         width_advance_gap(x, bytes, start, end);
     } else {
         let formatted = if col >= 0 {
             expanded_gap_bytes(bytes, start, end, col, false, closing, x.newline)
-        } else if inline && !width_gap_has_comment(x.source, x.lexed, i) {
-            let token_width = width_token_columns(x.source, x.lexed, i);
+        } else if inline && next_comment_bytes(bytes, start, end) == end {
+            let token_width = width_span_columns(
+                bytes,
+                width_literal(x.lexed.tokens[i]),
+                end,
+                x.lexed.spans.end(i)
+            );
             if flat_column(x.flat.columns, i + 1) - flat_column(x.flat.columns, i) == token_width {
                 ""
             }
             else { " " }
         } else if shift != 0 {
-            let indent = Int.max(0, width_gap_indent(x, i) + shift);
+            let last = after_last_lf_byte(bytes, start, end);
+            let indent = Int.max(0, gap_columns(bytes, last, end, 0) + shift);
             expanded_gap_bytes(bytes, start, end, indent, false, closing, x.newline)
         } else { lexer.source_byte_text(bytes, start, end) };
         let text = match kept {
@@ -761,7 +780,7 @@ pub let test_width_preserves_source_between_edits (): Unit = {
 
 // A closure's parameter commas are not argument separators. A pipe following
 // an operand is bitwise OR; only a pipe in operand position opens a closure.
-let closure_end (lexed: lexer.ByteLexedSource) (closes: DelimiterIndex) (i: Int) (end: Int): Int =
+let closure_end (lexed: lexer.LayoutLexedSource) (closes: DelimiterIndex) (i: Int) (end: Int): Int =
     if i >= end { end }
     else if lexed.tokens[i] == TokPipe { i }
     else {
@@ -817,8 +836,8 @@ let link_end (x: WidthLayout) (i: Int) (end: Int): Int =
     else if method_dot(x, i, end) || chain_operator(x.lexed.tokens[i]) || x.lexed.tokens[i]
         == TokSemicolon || x.lexed.tokens[i] == TokComma
         || x.lexed.tokens[i] == TokLBrace || x.lexed.tokens[i] == TokFatArrow { i }
-    else if i > 0 && width_line_start(x.source, x.lexed.byte_starts[i])
-        != width_line_start(x.source, x.lexed.byte_ends[i - 1]) { i }
+    else if i > 0 && width_line_start(x.source, x.lexed.spans.start(i))
+        != width_line_start(x.source, x.lexed.spans.end(i - 1)) { i }
     else {
         link_end(
             x,
@@ -859,7 +878,7 @@ let width_range
                     + flat_suffix_width(x.flat, link)
             } else { 0 };
             let multiline_link = link > i && flat_has_hard_boundary(x.flat, i + 1, link);
-            let gap_len = if chain { x.lexed.byte_starts[i] - width_gap_start(x.lexed, i) } else {
+            let gap_len = if chain { x.lexed.spans.start(i) - width_gap_start(x.lexed, i) } else {
                 0
             };
             let break_chain = chain && i >= compact_until
@@ -899,7 +918,7 @@ let width_range
                     width_token(x, i);
                     let old_anchor = byte_indent_columns(
                         x.source.bytes,
-                        width_line_start(x.source, x.lexed.byte_starts[i]),
+                        width_line_start(x.source, x.lexed.spans.start(i)),
                         0
                     );
                     width_range(

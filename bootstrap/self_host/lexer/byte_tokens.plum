@@ -5,7 +5,8 @@ enum TokenScanMode {
     NoSpans,
     SourceUnits,
     ByteUnits,
-    LayoutBytes
+    LayoutBytes,
+    PackedLayoutBytes
 }
 
 struct ScannedTokens {
@@ -20,6 +21,34 @@ pub struct ByteLexedSource {
     pub byte_starts: Array[Int],
     pub byte_ends: Array[Int]
 }
+
+// Width layout can keep one word per half-open byte range. The low half
+// is the start and the high half is the end, including for the empty EOF.
+pub struct LayoutSpans {
+    starts_or_packed: Array[Int],
+    wide_ends: Array[Int],
+    packed: Bool
+}
+
+pub struct LayoutLexedSource {
+    pub tokens: Array[Token],
+    pub spans: LayoutSpans
+}
+
+let LAYOUT_OFFSET_BITS: Int = 32
+
+let LAYOUT_OFFSET_MASK: Int = (1 << LAYOUT_OFFSET_BITS) - 1
+
+let pack_layout_span (start: Int) (end: Int): Int =
+    start | (end << LAYOUT_OFFSET_BITS)
+
+pub let LayoutSpans.start (spans: LayoutSpans) (i: Int): Int =
+    if spans.packed { spans.starts_or_packed[i] & LAYOUT_OFFSET_MASK }
+    else { spans.starts_or_packed[i] }
+
+pub let LayoutSpans.end (spans: LayoutSpans) (i: Int): Int =
+    if spans.packed { (spans.starts_or_packed[i] >> LAYOUT_OFFSET_BITS) & LAYOUT_OFFSET_MASK }
+    else { spans.wide_ends[i] }
 
 struct ByteStringResult {
     token: Token,
@@ -130,7 +159,7 @@ let byte_scan_string
     }
 }
 
-pub let tokenize_bytes_at (source: String) (path: String): Array[Token] =
+let scan_byte_source (source: String) (path: String) (mode: TokenScanMode): ScannedTokens =
     scan_byte_tokens(
         source.as_bytes(),
         LexContext {
@@ -138,43 +167,46 @@ pub let tokenize_bytes_at (source: String) (path: String): Array[Token] =
             path: path,
             base: 0
         },
-        NoSpans,
+        mode,
         0
     )
-        .tokens
 
-pub let tokenize_byte_spans (source: String) (path: String): ByteLexedSource =
-    byte_spans(source, path, ByteUnits)
+pub let tokenize_bytes_at (source: String) (path: String): Array[Token] =
+    scan_byte_source(source, path, NoSpans).tokens
 
-// Width layout needs token classes and byte ranges. Only contextual names
-// influence spacing and headers. Use empty payloads for other names,
-// integers and builtins, and one literal class for both kinds of string.
-pub let tokenize_layout_spans (source: String) (path: String): ByteLexedSource =
-    byte_spans(source, path, LayoutBytes)
-
-let layout_identifier (bytes: Bytes) (start: Int) (end: Int): Token =
-    if source_range_matches(bytes, start, end, "return") { TokIdent("return") }
-    else if source_range_matches(bytes, start, end, "require") { TokIdent("require") }
-    else if source_range_matches(bytes, start, end, "ensure") { TokIdent("ensure") }
-    else { TokIdent("") }
-
-let byte_spans (source: String) (path: String) (units: TokenScanMode): ByteLexedSource = {
-    let scanned = scan_byte_tokens(
-        source.as_bytes(),
-        LexContext {
-            source: source,
-            path: path,
-            base: 0
-        },
-        units,
-        0
-    );
+pub let tokenize_byte_spans (source: String) (path: String): ByteLexedSource = {
+    let scanned = scan_byte_source(source, path, ByteUnits);
     ByteLexedSource {
         tokens: scanned.tokens,
         byte_starts: scanned.starts,
         byte_ends: scanned.ends
     }
 }
+
+// Width layout needs token classes and byte ranges. Only contextual names
+// influence spacing and headers. Use empty payloads for other names,
+// integers and builtins, and one literal class for both kinds of string.
+pub let tokenize_layout_spans (source: String) (path: String): LayoutLexedSource =
+    layout_spans(source, path, source.len() <= LAYOUT_OFFSET_MASK)
+
+let layout_spans (source: String) (path: String) (packed: Bool): LayoutLexedSource = {
+    let mode = if packed { PackedLayoutBytes } else { LayoutBytes };
+    let scanned = scan_byte_source(source, path, mode);
+    LayoutLexedSource {
+        tokens: scanned.tokens,
+        spans: LayoutSpans {
+            starts_or_packed: scanned.starts,
+            wide_ends: scanned.ends,
+            packed: packed
+        }
+    }
+}
+
+let layout_identifier (bytes: Bytes) (start: Int) (end: Int): Token =
+    if source_range_matches(bytes, start, end, "return") { TokIdent("return") }
+    else if source_range_matches(bytes, start, end, "require") { TokIdent("require") }
+    else if source_range_matches(bytes, start, end, "ensure") { TokIdent("ensure") }
+    else { TokIdent("") }
 
 let scan_byte_tokens
     (bytes: Bytes)
@@ -184,7 +216,8 @@ let scan_byte_tokens
 = {
     let record_spans = units != NoSpans;
     let source_units = units == SourceUnits;
-    let layout = units == LayoutBytes;
+    let packed_layout = units == PackedLayoutBytes;
+    let layout = packed_layout || units == LayoutBytes;
     // Convert from the span origin to file-relative interpolation offsets.
     let expr_offset_adjustment = ctx.base - span_base;
     let size = bytes.len();
@@ -281,8 +314,12 @@ let scan_byte_tokens
                 counted_byte = pos;
                 counted_offset = end_offset;
             } else if record_spans {
-                starts = starts.push(start);
-                ends = ends.push(pos);
+                if packed_layout {
+                    starts = starts.push(pack_layout_span(start, pos));
+                } else {
+                    starts = starts.push(start);
+                    ends = ends.push(pos);
+                };
             };
             done = start == size;
         };
@@ -320,8 +357,24 @@ pub let test_layout_spans_keep_only_contextual_names (): Unit = {
         .concat("$").concat("{f(1)}\" // tail\r\n");
     let full = tokenize_byte_spans(src, "<test>");
     let layout = tokenize_layout_spans(src, "<test>");
-    assert_eq(layout.byte_starts, full.byte_starts);
-    assert_eq(layout.byte_ends, full.byte_ends);
+    assert(layout.spans.packed);
+    assert(layout.spans.wide_ends.is_empty());
+    let wide = layout_spans(src, "<test>", false);
+    assert_eq(wide.tokens, layout.tokens);
+    for scan in [layout, wide] {
+        for i in 0..full.tokens.len() {
+            assert_eq(scan.spans.start(i), full.byte_starts[i]);
+            assert_eq(scan.spans.end(i), full.byte_ends[i]);
+        };
+    };
+    let high_start = (1 << (LAYOUT_OFFSET_BITS - 1)) + 1;
+    let high = LayoutSpans {
+        starts_or_packed: [pack_layout_span(high_start, LAYOUT_OFFSET_MASK)],
+        wide_ends: [],
+        packed: true
+    };
+    assert_eq(high.start(0), high_start);
+    assert_eq(high.end(0), LAYOUT_OFFSET_MASK);
     assert_eq(layout.tokens, [
         TokLet,
         TokIdent("return"),
@@ -377,8 +430,6 @@ pub let test_byte_token_spans_match_character_ranges (): Unit = {
         let actual = tokenize_byte_spans(source, "byte-spans.plum");
         assert_eq(actual.tokens, expected.tokens);
         let layout = tokenize_layout_spans(source, "byte-spans.plum");
-        assert_eq(layout.byte_starts, actual.byte_starts);
-        assert_eq(layout.byte_ends, actual.byte_ends);
         let mut ranges: Array[TokenRange] = [];
         for i in 0..actual.tokens.len() {
             ranges = ranges.push(TokenRange { first: i, after: i });
@@ -397,6 +448,8 @@ pub let test_byte_token_spans_match_character_ranges (): Unit = {
             assert_eq(index.gaps[i].exit_end, start);
             assert_eq(actual.byte_starts[i], start);
             assert_eq(actual.byte_ends[i], end);
+            assert_eq(layout.spans.start(i), start);
+            assert_eq(layout.spans.end(i), end);
             at = end;
             offset = expected.ends[i];
         };
