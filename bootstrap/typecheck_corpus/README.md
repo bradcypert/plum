@@ -94,6 +94,8 @@ An enum `match` with a variant that has no arm and no catch-all.
 The corpus checks that `check` and `emit-llvm` report the same error.
 
 The exhaustiveness check uses only unguarded arms. A trailing unguarded
-wildcard or bare binding covers every tag. Coverage is tracked at the
-top-level tag, so `Some(Ok(x))` counts toward `Some`, and an unguarded
-or-pattern counts toward each top-level tag it names.
+wildcard or bare binding covers every tag. Bool and enum payload patterns
+contribute coverage together, including alternatives within one arm.
+An `Int`, `String`, or other payload outside those types keeps the
+outer-tag coverage rule. A bounded search limits the work for large
+constructor products.

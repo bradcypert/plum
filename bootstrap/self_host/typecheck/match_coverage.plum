@@ -1,0 +1,342 @@
+use parser;
+
+// Coverage uses the constructor shape of checked patterns. Other payload
+// types are opaque, so their tests keep the previous outer-tag behavior.
+enum CoveragePattern {
+    CoverAny,
+    CoverOpaque,
+    CoverCase(CoverageCase, Array[CoveragePattern]),
+    CoverOr(Array[CoveragePattern])
+}
+
+enum CoverageCase { CoverBool(Bool), CoverTag(String) }
+
+enum MatchWitness {
+    WitnessAny,
+    WitnessBool(Bool),
+    WitnessTag(String, String, Array[MatchWitness])
+}
+
+struct EnumMatchGaps {
+    missing_variants: Array[String],
+    missing_patterns: Array[MatchWitness],
+    partial_fallbacks: Option[Array[MatchWitness]],
+    complete: Bool
+}
+
+struct PayloadHoles {
+    witnesses: Array[Array[MatchWitness]],
+    complete: Bool
+}
+
+let typed_coverage_pattern (pattern: TPattern): CoveragePattern = match pattern {
+    TPWildcard | TPIdent(_, _) => CoverAny,
+    TPBool(value) => CoverCase(CoverBool(value), []),
+    TPVariant(_, tag, payload) => CoverCase(
+        CoverTag(tag),
+        Array.map(payload, typed_coverage_pattern)
+    ),
+    TPOr(items) => CoverOr(Array.map(items, typed_coverage_pattern)),
+    _ => CoverOpaque,
+}
+
+// The edit probe has already checked the source pattern against the
+// scrutinee's type. It can use the same coverage rules as inference.
+let source_coverage_pattern (pattern: parser.PPattern): CoveragePattern = match pattern {
+    PWildcard | PIdent(_, _) => CoverAny,
+    PBool(value, _) => CoverCase(CoverBool(value), []),
+    PVariant(parts, payload, _) => CoverCase(
+        CoverTag(parts[parts.len() - 1]),
+        Array.map(payload, source_coverage_pattern)
+    ),
+    POr(items) => CoverOr(Array.map(items, source_coverage_pattern)),
+    _ => CoverOpaque,
+}
+
+let enum_match_gaps
+    (ctx: TyContext)
+    (owner: String)
+    (args: Array[ITy])
+    (arms: Array[CoveragePattern]): EnumMatchGaps
+= {
+    let mut missing_variants = [];
+    let mut missing_patterns = [];
+    let mut partial_fallbacks = Some([]);
+    let mut complete = true;
+    if !Array.is_empty(arms) && !coverage_any(arms[arms.len() - 1]) {
+        match find_enum(ctx, owner) {
+            Some(info) => {
+                let mut by_tag: Map[String, Array[Array[CoveragePattern]]] = Map.new(());
+                for arm in arms {
+                    by_tag = index_tag_patterns(by_tag, arm);
+                };
+                // Earlier catch-alls preserve the existing top-level tag
+                // rule, but leave no payload gaps in tags already present.
+                let earlier_catchall = Array.any(arms, coverage_any);
+                // Constructor products can be exponential. Missing
+                // top-level tags are known even if the search runs out.
+                let budget = ref(8192);
+                for variant in info.variants {
+                    match Map.get(by_tag, variant.tag) {
+                        None => {
+                            missing_variants = missing_variants.push(variant.tag);
+                        },
+                        Some(rows) if !earlier_catchall => {
+                            let payload = Array.map(
+                                variant.payload,
+                                |ty| instantiate_template(info.generics, args, ty)
+                            );
+                            let holes = payload_holes(ctx, payload, rows, budget);
+                            complete = complete && holes.complete;
+                            let witnesses = Array.map(
+                                holes.witnesses,
+                                |hole| WitnessTag(owner, variant.tag, hole)
+                            );
+                            missing_patterns = Array.concat(missing_patterns, witnesses);
+                            if Array.is_empty(witnesses) {
+                                if !holes.complete {
+                                    partial_fallbacks = None;
+                                };
+                            }
+                            else {
+                                let fallbacks = if holes.complete { witnesses }
+                                else {
+                                    [
+                                        WitnessTag(
+                                            owner,
+                                            variant.tag,
+                                            Array.map(payload, |_ty| WitnessAny)
+                                        )
+                                    ]
+                                };
+                                partial_fallbacks = Option.map(
+                                    partial_fallbacks,
+                                    |acc| Array.concat(acc, fallbacks)
+                                );
+                            };
+                        },
+                        Some(_) => (),
+                    };
+                };
+            },
+            None => (),
+        };
+    };
+    EnumMatchGaps {
+        missing_variants: missing_variants,
+        missing_patterns: missing_patterns,
+        partial_fallbacks: partial_fallbacks,
+        complete: complete
+    }
+}
+
+let index_tag_patterns
+    (by_tag: Map[String, Array[Array[CoveragePattern]]])
+    (pattern: CoveragePattern): Map[String, Array[Array[CoveragePattern]]]
+=
+    match pattern {
+        CoverCase(CoverTag(tag), payload) =>
+            Map.insert(by_tag, tag, Option.unwrap_or(Map.get(by_tag, tag), []).push(payload)),
+        CoverOr(alts) => Array.fold(alts, by_tag, |index, alt| index_tag_patterns(index, alt)),
+        _ => by_tag,
+    }
+
+// Specialize a pattern matrix one column at a time. Each row represents
+// one whole payload pattern, preserving constraints between payloads.
+// Expand alternatives only when their column is tested.
+let payload_holes
+    (ctx: TyContext)
+    (types: Array[ITy])
+    (rows: Array[Array[CoveragePattern]])
+    (budget: Ref[Int]): PayloadHoles
+=
+    if Array.is_empty(rows) {
+        let proof = ref(128);
+        let witnesses = if Array.all(types, |ty| may_hold_value(ctx, ty, [], proof)) {
+            [Array.map(types, |_ty| WitnessAny)]
+        } else { [] };
+        PayloadHoles { witnesses: witnesses, complete: true }
+    }
+    else if Array.is_empty(types) || Array.any(rows, |row| Array.all(row, coverage_any)) {
+        PayloadHoles { witnesses: [], complete: true }
+    }
+    else if budget.get() <= 0 { PayloadHoles { witnesses: [], complete: false } }
+    else {
+        budget.set(budget.get() - 1);
+        let tail = Array.slice(types, 1, types.len());
+        let remaining = || {
+            let tails = Array.map(rows, |row| Array.slice(row, 1, row.len()));
+            let holes = payload_holes(ctx, tail, tails, budget);
+            PayloadHoles {
+                witnesses: Array.map(holes.witnesses, |hole| Array.concat([WitnessAny], hole)),
+                complete: holes.complete
+            }
+        };
+        if Array.all(rows, |row| coverage_any(row[0])) { remaining() }
+        else {
+            match types[0] {
+                ITBool => {
+                    let no = bool_holes(ctx, false, tail, rows, budget);
+                    if no.complete { append_holes(no, bool_holes(ctx, true, tail, rows, budget)) }
+                    else { no }
+                },
+                ITEnum(owner, args) => match find_enum(ctx, owner) {
+                    Some(info) => {
+                        let mut holes = PayloadHoles { witnesses: [], complete: true };
+                        for variant in info.variants {
+                            if holes.complete {
+                                let payload = Array.map(
+                                    variant.payload,
+                                    |ty| instantiate_template(info.generics, args, ty)
+                                );
+                                let branch = branch_holes(
+                                    ctx,
+                                    CoverTag(variant.tag),
+                                    payload,
+                                    tail,
+                                    rows,
+                                    budget
+                                );
+                                let wrapped = Array.map(branch.witnesses, |hole| {
+                                    let args = Array.slice(hole, 0, payload.len());
+                                    Array.concat(
+                                        [WitnessTag(owner, variant.tag, args)],
+                                        Array.slice(hole, payload.len(), hole.len())
+                                    )
+                                });
+                                holes = append_holes(
+                                    holes,
+                                    PayloadHoles { witnesses: wrapped, complete: branch.complete }
+                                );
+                            };
+                        };
+                        holes
+                    },
+                    None => remaining(),
+                },
+                _ => remaining(),
+            }
+        }
+    }
+
+// Keep concrete witnesses already found even if later columns exhaust the
+// work or output budget. A verified wildcard fallback can close the rest.
+let append_holes (left: PayloadHoles) (right: PayloadHoles): PayloadHoles = {
+    let max_witnesses = 16;
+    let witnesses = Array.concat(left.witnesses, right.witnesses);
+    PayloadHoles {
+        witnesses: Array.slice(witnesses, 0, Int.min(witnesses.len(), max_witnesses)),
+        complete: left.complete && right.complete && witnesses.len() <= max_witnesses
+    }
+}
+
+let bool_holes
+    (ctx: TyContext)
+    (value: Bool)
+    (tail: Array[ITy])
+    (rows: Array[Array[CoveragePattern]])
+    (budget: Ref[Int]): PayloadHoles
+= {
+    let branch = branch_holes(ctx, CoverBool(value), [], tail, rows, budget);
+    PayloadHoles {
+        witnesses: Array.map(branch.witnesses, |hole| Array.concat([WitnessBool(value)], hole)),
+        complete: branch.complete
+    }
+}
+
+// An empty enum or an exact constructor cycle with no exit contributes
+// no value. Treat opaque types and an unfinished proof as possibly inhabited.
+let may_hold_value
+    (ctx: TyContext)
+    (ty: ITy)
+    (seen: Array[ITy])
+    (budget: Ref[Int]): Bool
+=
+    match ty {
+        ITEnum(owner, args) if budget.get() > 0 => {
+            if Array.contains(seen, ty) { false }
+            else {
+                budget.set(budget.get() - 1);
+                let next = seen.push(ty);
+                match find_enum(ctx, owner) {
+                    Some(info) => Array.any(info.variants, |variant|
+                        Array.all(
+                            variant.payload,
+                            |field|
+                                may_hold_value(
+                                    ctx,
+                                    instantiate_template(info.generics, args, field),
+                                    next,
+                                    budget
+                                )
+                        )),
+                    None => true,
+                }
+            }
+        },
+        _ => true,
+    }
+
+let coverage_any (pattern: CoveragePattern): Bool = match pattern {
+    CoverAny => true,
+    CoverOr(alts) => Array.any(alts, coverage_any)
+        || (covers_bool(pattern, false) && covers_bool(pattern, true)),
+    _ => false,
+}
+
+let covers_bool (pattern: CoveragePattern) (value: Bool): Bool = match pattern {
+    CoverAny => true,
+    CoverCase(CoverBool(written), _) => written == value,
+    CoverOr(alts) => Array.any(alts, |alt| covers_bool(alt, value)),
+    _ => false,
+}
+
+let branch_holes
+    (ctx: TyContext)
+    (constructor: CoverageCase)
+    (payload: Array[ITy])
+    (tail: Array[ITy])
+    (rows: Array[Array[CoveragePattern]])
+    (budget: Ref[Int]): PayloadHoles
+= {
+    let wildcards = Array.map(payload, |_ty| CoverAny);
+    let mut specialized = [];
+    for row in rows {
+        if budget.get() > 0 {
+            budget.set(budget.get() - 1);
+            let rest = Array.slice(row, 1, row.len());
+            for head in specialized_payloads(row[0], constructor, wildcards) {
+                if budget.get() > 0 {
+                    budget.set(budget.get() - 1);
+                    specialized = specialized.push(Array.concat(head, rest));
+                };
+            };
+        };
+    };
+    if budget.get() <= 0 { PayloadHoles { witnesses: [], complete: false } }
+    else { payload_holes(ctx, Array.concat(payload, tail), specialized, budget) }
+}
+
+let specialized_payloads
+    (pattern: CoveragePattern)
+    (constructor: CoverageCase)
+    (wildcards: Array[CoveragePattern]): Array[Array[CoveragePattern]]
+=
+    match pattern {
+        CoverAny => [wildcards],
+        CoverCase(key, payload) if key == constructor => [payload],
+        CoverOr(items) => match constructor {
+            CoverBool(value) => if covers_bool(pattern, value) { [[]] } else { [] },
+            CoverTag(_) =>
+                if coverage_any(pattern) { [wildcards] }
+                else {
+                    Array.fold(
+                        items,
+                        [],
+                        |rows, item|
+                            Array.concat(rows, specialized_payloads(item, constructor, wildcards))
+                    )
+                },
+        },
+        _ => [],
+    }

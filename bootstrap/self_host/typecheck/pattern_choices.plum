@@ -203,33 +203,18 @@ let pattern_coverage_fits
     (arms: Array[parser.MatchArmNode]): Bool
 =
     match ty {
-        ITEnum(owner, _) => match arms[arms.len() - 1].pattern {
-            PWildcard | PIdent(_, _) => true,
-            _ => match ctx_enum_tags(ctx, owner) {
-                None => true,
-                Some(tags) => {
-                    let mut covered = [];
-                    for arm in arms {
-                        covered = Array.concat(covered, source_pattern_tags(arm.pattern));
-                    };
-                    Array.is_empty(missing_tags(tags, covered, 0, []))
-                },
-            },
+        ITEnum(owner, args) => {
+            let covered = Array.map(
+                arms,
+                |arm|
+                    if Option.is_none(arm.guard) { source_coverage_pattern(arm.pattern) }
+                    else { CoverOpaque }
+            );
+            let gaps = enum_match_gaps(ctx, owner, args, covered);
+            gaps.complete && Array.is_empty(gaps.missing_variants)
+                && Array.is_empty(gaps.missing_patterns)
         },
         _ => true,
-    }
-
-let source_pattern_tags (pattern: parser.PPattern): Array[String] =
-    match pattern {
-        PVariant(parts, _, _) => [parts[parts.len() - 1]],
-        POr(items) => {
-            let mut tags = [];
-            for item in items {
-                tags = Array.concat(tags, source_pattern_tags(item));
-            };
-            tags
-        },
-        _ => [],
     }
 
 // An operand can constrain an unannotated match after its arms are checked.

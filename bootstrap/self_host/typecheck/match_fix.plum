@@ -3,19 +3,28 @@ use lexer;
 use parser;
 use treefs;
 
+let MATCH_FIX_CHECK: Ref[Option[(String, diagnostic.Fix) -> Bool]] = ref(None)
+
+pub let validate_match_fixes (check: (String, diagnostic.Fix) -> Bool): Unit =
+    MATCH_FIX_CHECK.set(Some(check))
+
 let missing_match_fix
     (p2: Program2)
     (env: TyEnv)
     (enum_name: String)
-    (missing: Array[String])
+    (gaps: EnumMatchGaps)
     (last: parser.MatchArmNode)
     (close: Int): Option[diagnostic.Fix]
 =
     if close < 0 || last.start < 0 || Option.is_some(tyenv_lookup(env, "todo")) { None }
     else {
-        match find_sig(p2, "todo") {
-            Some(sig) if sig.module == parser.PRELUDE_MODULE() =>
-                match_arm_fix(p2, enum_name, missing, last, close),
+        match (MATCH_FIX_CHECK.get(), find_sig(p2, "todo")) {
+            (Some(check), Some(sig)) if sig.module == parser.PRELUDE_MODULE() =>
+                Option.and_then(
+                    match_arm_fix(p2, enum_name, gaps, last, close),
+                    |fix|
+                        if check(err_path(()), fix) { Some(fix) } else { None }
+                ),
             _ => None,
         }
     }
@@ -42,35 +51,96 @@ let match_qualifier (p2: Program2) (enum_name: String): Option[String] = {
     }
 }
 
+let match_tag_spelling (p2: Program2) (owner: String) (tag: String): Option[String] =
+    // A bare lowercase tag would be parsed as a binding.
+    if lexer.is_capitalized(tag) { Some(tag) }
+    else { Option.map(match_qualifier(p2, owner), |qualifier| parser.qualify_type(qualifier, tag)) }
+
+let match_witness_spelling
+    (witness: MatchWitness)
+    (spell_tag: (String, String) -> Option[String]): Option[String]
+=
+    match witness {
+        WitnessAny => Some("_"),
+        WitnessBool(value) => Some(if value { "true" } else { "false" }),
+        WitnessTag(owner, tag, payload) => {
+            let mut parts = Some([]);
+            for child in payload {
+                parts = Option.and_then(
+                    parts,
+                    |acc|
+                        Option.map(
+                            match_witness_spelling(child, spell_tag),
+                            |part| acc.push(part)
+                        )
+                );
+            };
+            match (spell_tag(owner, tag), parts) {
+                (Some(name), Some(args)) =>
+                    Some(
+                        if Array.is_empty(args) { name } else {
+                            "${name}(${Array.join(args, ", ")})"
+                        }
+                    ),
+                _ => None,
+            }
+        },
+    }
+
+let describe_match_witness (witness: MatchWitness): String =
+    Option.unwrap_or(
+        match_witness_spelling(witness, |owner, tag|
+            Some(
+                if lexer.is_capitalized(tag) { tag }
+                else { parser.qualify_type(parser.display_type_name(owner), tag) }
+            )),
+        "_"
+    )
+
 let match_arm_fix
     (p2: Program2)
     (enum_name: String)
-    (missing: Array[String])
+    (gaps: EnumMatchGaps)
     (last: parser.MatchArmNode)
     (close: Int): Option[diagnostic.Fix]
 = {
-    // A bare lowercase tag would be parsed as a binding.
-    let qualifier = Option.unwrap_or(match_qualifier(p2, enum_name), "");
-    if qualifier == "" && Array.any(missing, |tag| !lexer.is_capitalized(tag)) { None }
-    else {
-        match treefs.read_source(err_path(())) {
-            Err(_) => None,
-            Ok(src) => {
-                let arms = Array.map(missing, |tag| {
-                    let bare = if lexer.is_capitalized(tag) { tag } else { "${qualifier}.${tag}" };
-                    let arity = ctx_variant_payload(p2.ctx, enum_name, tag).len();
-                    let pattern = if arity == 0 { bare }
-                    else { bare.concat("(").concat(String.repeat("_, ", arity - 1)).concat("_)") };
-                    "${pattern} => todo(\"implement ${tag}\"),"
-                });
-                Some(diagnostic.Fix {
+    match gaps.partial_fallbacks {
+        None => None,
+        Some(fallbacks) => {
+            let mut arms = Some([]);
+            for tag in gaps.missing_variants {
+                let payload = Array.map(
+                    ctx_variant_payload(p2.ctx, enum_name, tag),
+                    |_ty| WitnessAny
+                );
+                let witness = WitnessTag(enum_name, tag, payload);
+                arms = append_match_arm(p2, arms, witness, tag);
+            };
+            for witness in fallbacks {
+                arms = append_match_arm(p2, arms, witness, describe_match_witness(witness));
+            };
+            match (arms, treefs.read_source(err_path(()))) {
+                (Some(rendered), Ok(src)) => Some(diagnostic.Fix {
                     title: "Add missing match arms",
-                    edits: insert_match_arms(src, last, close, arms)
-                })
-            },
-        }
+                    edits: insert_match_arms(src, last, close, rendered)
+                }),
+                _ => None,
+            }
+        },
     }
 }
+
+let append_match_arm
+    (p2: Program2)
+    (arms: Option[Array[String]])
+    (witness: MatchWitness)
+    (label: String): Option[Array[String]]
+=
+    Option.and_then(arms, |acc|
+        Option.map(
+            match_witness_spelling(witness, |owner, tag| match_tag_spelling(p2, owner, tag)),
+            |pattern| acc.push("${pattern} => todo(\"implement ${label}\"),")
+        ))
 
 let insert_match_arms
     (src: String)

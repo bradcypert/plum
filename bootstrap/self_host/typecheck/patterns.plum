@@ -33,17 +33,6 @@ pub let pattern_is_binding (pattern: TPattern): Bool =
         _ => false
     }
 
-pub let pattern_tags (pattern: TPattern): Array[String] =
-    match pattern {
-        TPVariant(_, tag, _) => [tag],
-        TPOr(alts) => pattern_alt_tags(alts, 0, []),
-        _ => [],
-    }
-
-let pattern_alt_tags (alts: Array[TPattern]) (i: Int) (acc: Array[String]): Array[String] =
-    if i >= alts.len() { acc }
-    else { pattern_alt_tags(alts, i + 1, Array.concat(acc, pattern_tags(alts[i]))) }
-
 pub let pattern_names (pattern: TPattern) (acc: Array[String]): Array[String] =
     match pattern {
         TPIdent(name, _) => acc.push(name),
@@ -83,12 +72,6 @@ pub let test_pattern_coverage (): Unit = {
     assert(pattern_is_catchall(TPWildcard));
     assert(pattern_is_catchall(TPIdent("x", 0)));
     assert(!pattern_is_catchall(TPOr([TPWildcard, TPInt(1)])));
-    assert_eq(pattern_tags(TPStruct("Pair", [])), []);
-    assert_eq(
-        pattern_tags(TPOr([TPVariant("Choice", "A", [TPInt(1)]), TPVariant("Choice", "B", [])])),
-        ["A", "B"]
-    );
-    assert_eq(pattern_tags(TPTuple([TPVariant("Choice", "A", [])])), []);
 }
 
 pub let test_pattern_shared_bindings (): Unit = {

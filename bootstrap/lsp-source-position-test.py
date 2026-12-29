@@ -2891,6 +2891,38 @@ def check_match_quick_fixes(compiler):
                 fixed = fixed[:start] + new_text + fixed[start:]
             return fixed
 
+        cli_source = root / "coverage.plum"
+
+        def check_coverage_fix(source, version, data, patterns):
+            [diagnostic] = check_source(source, version)
+            assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
+            assert {key: diagnostic["data"][key] for key in data} == data, diagnostic
+            [action] = actions(diagnostic)
+            fixed = apply_action(source, version, action, "Add missing match arms")
+            for pattern in patterns:
+                assert f'{pattern} => todo(' in fixed, fixed
+            if source.count("\n") == source.count("\r\n"):
+                assert fixed.count("\n") == fixed.count("\r\n"), fixed
+            assert check_source(fixed, version + 1) == []
+            assert actions(diagnostic) == []
+
+            cli_source.write_bytes(source.encode())
+            [report] = cli_json_report(
+                compiler, 1, native_path(cli_source), "--diagnostics=json"
+            )["diagnostics"]
+            assert (report["code"], report["data"]) == (diagnostic["code"], data), report
+            assert report["fix"]["title"] == action["title"], report
+            cli_fixed = source
+            for edit in sorted(report["fix"]["edits"], key=lambda edit: edit["start"], reverse=True):
+                start = edit["start"]
+                assert start == edit["end"], edit
+                cli_fixed = cli_fixed[:start] + edit["text"] + cli_fixed[start:]
+            assert cli_fixed == fixed, report
+            cli_source.write_bytes(cli_fixed.encode())
+            assert cli_json_report(
+                compiler, 0, native_path(cli_source), "--diagnostics=json"
+            )["diagnostics"] == []
+
         try:
             caps = client.request("initialize", {
                 "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}}
@@ -3017,41 +3049,97 @@ def check_match_quick_fixes(compiler):
                 ("    Ready => 1,\r\n    rest if allow => 2\r\n",
                  ["Busy", "paused"], ["Busy(_, _)", "State.paused"]),
             )
-            cli_source = root / "guarded.plum"
-            for index, (arms, missing, patterns) in enumerate(guarded_cases):
-                version = 27 + 2 * index
+            version = 27
+            for arms, missing, patterns in guarded_cases:
                 source = match_start + arms + "}\r\n"
-                [diagnostic] = check_source(source, version)
-                assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
-                data = {"missingVariants": missing}
-                assert diagnostic["data"]["missingVariants"] == missing, diagnostic
-                [action] = actions(diagnostic)
-                fixed = apply_action(source, version, action, "Add missing match arms")
-                for tag, pattern in zip(missing, patterns):
-                    assert f'{pattern} => todo("implement {tag}"),\r\n' in fixed, fixed
-                assert check_source(fixed, version + 1) == []
-                assert actions(diagnostic) == []
+                check_coverage_fix(source, version, {"missingVariants": missing}, patterns)
+                version += 2
 
-                cli_source.write_bytes(source.encode())
-                [report] = cli_json_report(
-                    compiler, 1, native_path(cli_source), "--diagnostics=json"
-                )["diagnostics"]
-                assert (report["code"], report["data"]) == (diagnostic["code"], data), report
-                assert report["fix"]["title"] == action["title"], report
-                cli_fixed = source
-                for edit in sorted(report["fix"]["edits"], key=lambda edit: edit["start"], reverse=True):
-                    start = edit["start"]
-                    assert start == edit["end"], edit
-                    cli_fixed = cli_fixed[:start] + edit["text"] + cli_fixed[start:]
-                assert cli_fixed == fixed, report
-                cli_source.write_bytes(cli_fixed.encode())
-                assert cli_json_report(
-                    compiler, 0, native_path(cli_source), "--diagnostics=json"
-                )["diagnostics"] == []
-
-            for version, fallback in enumerate(("_", "rest"), start=27 + 2 * len(guarded_cases)):
+            for fallback in ("_", "rest"):
                 source = match_start + "    Ready if allow => 1,\r\n    " + fallback + " => 2,\r\n}\r\n"
                 assert check_source(source, version) == []
+                version += 1
+
+            bool_start = (
+                'let f (value: Option[Bool]) (allow: Bool): Int = { let emoji = "🐣"; match value {\r\n'
+                "    Some(true) => 1,\r\n"
+            )
+            nested_cases = (
+                (bool_start + "    None => 2,\r\n}}\r\n", [], ["Some(false)"], ["Some(false)"]),
+                (bool_start + "    Some(_) if allow => 2\r\n}}\r\n",
+                 ["None"], ["Some(false)"], ["None", "Some(false)"]),
+                ("enum Flag { Up, down }\n"
+                 "enum State { Data(Flag), Idle }\n"
+                 "let f (value: State): Int = match value { Data(Up) => 1, Idle => 0 }\n",
+                 [], ["Data(Flag.down)"], ["Data(Flag.down)"]),
+                ("let f (value: Option[Result[Bool, String]]): Int = match value {\n"
+                 "    Some(Ok(true)) => 1, Some(Err(_)) => 2, None => 0\n}\n",
+                 [], ["Some(Ok(false))"], ["Some(Ok(false))"]),
+                ("enum Pair { Bits(Bool, Bool) }\n"
+                 "let f (value: Pair): Int = match value { Bits(true, true) | Bits(false, false) => 1 }\n",
+                 [], ["Bits(false, true)", "Bits(true, false)"],
+                 ["Bits(false, true)", "Bits(true, false)"]),
+                ("enum Tree { Tip, Fork(Tree) }\n"
+                 "let f (value: Tree): Int = match value { Tip => 0, Fork(Tip) => 1 }\n",
+                 [], ["Fork(Fork(_))"], ["Fork(Fork(_))"]),
+            )
+            for source, missing, holes, patterns in nested_cases:
+                check_coverage_fix(source, version, {"missingVariants": missing, "missingPatterns": holes}, patterns)
+                version += 2
+
+            for fallback in ("Some(false)", "Some(_)", "Some(rest)"):
+                source = bool_start + "    None => 2,\r\n    " + fallback + " => 3,\r\n}}\r\n"
+                assert check_source(source, version) == []
+                version += 1
+
+            complete_cases = (
+                "let f (v: Option[Bool]): Int = match v { Some(true) | _ => 1 }\n",
+                "enum Never {}\n"
+                "let f (v: Option[Option[Never]]): Int = match v { Some(None) => 1, None => 0 }\n",
+                "enum Never { Cycle(Never) }\n"
+                "let f (v: Option[Option[Never]]): Int = match v { Some(None) => 1, None => 0 }\n",
+                "let f (v: Option[Int]): Int = match v { Some(1) => 1, None => 0 }\n",
+            )
+            for source in complete_cases:
+                assert check_source(source, version) == []
+                version += 1
+
+            wide = "enum Wide { Bits(" + ", ".join(["Bool"] * 12) + ") }\n"
+            arm = "Bits(" + ", ".join(["true | false"] * 11 + ["true"]) + ") => 1"
+            pattern = "Bits(" + ", ".join(["_"] * 11 + ["false"]) + ")"
+            source = wide + "let f (v: Wide): Int = match v { " + arm + " }\n"
+            check_coverage_fix(source, version, {"missingVariants": [], "missingPatterns": [pattern]}, [pattern])
+            version += 2
+
+            # Every pair must have equal bits to fall through. This has
+            # more gaps than can be listed, but a wildcard closes them all.
+            product = "enum Product { Bits(" + ", ".join(["Bool"] * 20) + ") }\n"
+            arms = []
+            for index in range(0, 20, 2):
+                for pair in (["false", "true"], ["true", "false"]):
+                    cells = ["_"] * index + pair + ["_"] * (18 - index)
+                    arms.append("Bits(" + ", ".join(cells) + ") => 1")
+            source = product + "let f (v: Product): Int = match v { " + ", ".join(arms) + " }\n"
+            cli_source.write_bytes(source.encode())
+            [report] = cli_json_report(compiler, 1, native_path(cli_source), "--diagnostics=json")["diagnostics"]
+            holes = report["data"]["missingPatterns"]
+            assert 0 < len(holes) <= 16, report
+            assert holes[0] == "Bits(" + ", ".join(["false"] * 20) + ")", report
+            wildcard = "Bits(" + ", ".join(["_"] * 20) + ")"
+            check_coverage_fix(source, version, {"missingVariants": [], "missingPatterns": holes}, [wildcard])
+            version += 2
+
+            # The edit closes coverage but the edited project still fails
+            # to check, so the worker must withhold the action.
+            source = nested_cases[0][0] + "let invalid (): Int = false\n"
+            [diagnostic] = check_source(source, version)
+            assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
+            assert diagnostic["data"]["missingPatterns"] == ["Some(false)"], diagnostic
+            assert actions(diagnostic) == []
+            cli_source.write_bytes(source.encode())
+            [report] = cli_json_report(compiler, 1, native_path(cli_source), "--diagnostics=json")["diagnostics"]
+            assert report["data"] == {"missingVariants": [], "missingPatterns": ["Some(false)"]}, report
+            assert "fix" not in report and "fixes" not in report, report
 
             assert client.request("shutdown") is None
             client.send("exit")
