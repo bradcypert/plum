@@ -1,0 +1,85 @@
+// Decode the scalar ground values returned by Z3.
+use typecheck;
+
+struct ModelRead { text: String, next: Int }
+
+let model_token (tokens: Array[String]) (pos: Int): String =
+    if pos < tokens.len() { tokens[pos] } else { "" }
+
+let model_space (c: String): Bool = c == " " || c == "\r" || c == "\n" || c == "\t"
+
+let model_atom_end (chars: Array[String]) (pos: Int): Int =
+    if pos >= chars.len() || model_space(chars[pos]) || chars[pos] == "(" || chars[pos] == ")" {
+        pos
+    } else { model_atom_end(chars, pos + 1) }
+
+let model_string_end (chars: Array[String]) (pos: Int): Int =
+    if pos >= chars.len() { pos }
+    else if chars[pos] != "\"" { model_string_end(chars, pos + 1) }
+    else if model_token(chars, pos + 1) == "\"" { model_string_end(chars, pos + 2) }
+    else { pos + 1 }
+
+let model_tokens (chars: Array[String]) (pos: Int) (acc: Array[String]): Array[String] =
+    if pos >= chars.len() { acc }
+    else {
+        let c = chars[pos];
+        if model_space(c) { model_tokens(chars, pos + 1, acc) }
+        else if c == "(" || c == ")" { model_tokens(chars, pos + 1, acc.push(c)) }
+        else {
+            let end = if c == "\"" { model_string_end(chars, pos + 1) }
+            else { model_atom_end(chars, pos + 1) };
+            let token = Array.join(Array.slice(chars, pos, end), "");
+            model_tokens(chars, end, acc.push(token))
+        }
+    }
+
+let read_model_value
+    (tokens: Array[String])
+    (ty: typecheck.ITy)
+    (pos: Int): Option[ModelRead]
+= {
+    let token = model_token(tokens, pos);
+    match ty {
+        ITInt => {
+            let negative = token == "(" && model_token(tokens, pos + 1) == "-"
+                && model_token(tokens, pos + 3) == ")";
+            let text = if negative { "-".concat(model_token(tokens, pos + 2)) } else { token };
+            if Result.is_ok(String.parse_int(text)) {
+                Some(ModelRead { text: text, next: pos + (if negative { 4 } else { 1 }) })
+            } else { None }
+        },
+        ITBool if token == "true" || token == "false" => Some(
+            ModelRead { text: token, next: pos + 1 }
+        ),
+        ITUnit if token == "plum_unit" => Some(ModelRead { text: "()", next: pos + 1 }),
+        _ => None,
+    }
+}
+
+let model_values
+    (tokens: Array[String])
+    (params: Array[typecheck.TParam])
+    (i: Int)
+    (pos: Int)
+    (values: Array[String]): Option[Array[String]]
+=
+    if i == params.len() {
+        if model_token(tokens, pos) == ")" && pos + 1 == tokens.len() {
+            Some(values)
+        } else { None }
+    } else if model_token(tokens, pos) != "(" || model_token(tokens, pos + 1) != arg_symbol(i) {
+        None
+    }
+    else {
+        match read_model_value(tokens, params[i].ty, pos + 2) {
+            Some(value) if model_token(tokens, value.next) == ")" =>
+                model_values(
+                    tokens,
+                    params,
+                    i + 1,
+                    value.next + 1,
+                    values.push("${params[i].name} = ${value.text}")
+                ),
+            _ => None,
+        }
+    }
