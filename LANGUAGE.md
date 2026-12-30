@@ -320,10 +320,10 @@ empty
 Nested alternatives such as `Some("yes" | "ok")` work too. An arm
 like `Some(x) | None => x` is rejected because `None` does not bind
 `x`. Guarded arms do not establish exhaustiveness, so include an
-unguarded arm for the remaining cases. When matching an enum, Plum also
-checks Bool and nested enum payloads. For example, `Some(true)` and
-`None` leave `Some(false)` uncovered. An unguarded `Some(_)` covers
-both Bool values.
+unguarded arm for the remaining cases. A match on Bool must cover both
+values. Plum also checks Bool and nested enum payloads in enum matches.
+For example, `Some(true)` and `None` leave `Some(false)` uncovered.
+An unguarded `Some(_)` covers both Bool values.
 
 Field access (`.radius`, `.x`, ...) needs its receiver's type to
 already be known at that point in inference. An unannotated

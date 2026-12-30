@@ -1,0 +1,4 @@
+let score (flag: Bool) (allow: Bool): Int = match flag {
+    true => 1,
+    _ if allow => 2,
+}

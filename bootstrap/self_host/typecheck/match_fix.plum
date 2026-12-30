@@ -11,8 +11,8 @@ pub let validate_match_fixes (check: (String, diagnostic.Fix) -> Bool): Unit =
 let missing_match_fix
     (p2: Program2)
     (env: TyEnv)
-    (enum_name: String)
-    (gaps: EnumMatchGaps)
+    (scrutinee_ty: ITy)
+    (gaps: MatchGaps)
     (last: parser.MatchArmNode)
     (close: Int): Option[diagnostic.Fix]
 =
@@ -21,7 +21,7 @@ let missing_match_fix
         match (MATCH_FIX_CHECK.get(), find_sig(p2, "todo")) {
             (Some(check), Some(sig)) if sig.module == parser.PRELUDE_MODULE() =>
                 Option.and_then(
-                    match_arm_fix(p2, enum_name, gaps, last, close),
+                    match_arm_fix(p2, scrutinee_ty, gaps, last, close),
                     |fix|
                         if check(err_path(()), fix) { Some(fix) } else { None }
                 ),
@@ -99,8 +99,8 @@ let describe_match_witness (witness: MatchWitness): String =
 
 let match_arm_fix
     (p2: Program2)
-    (enum_name: String)
-    (gaps: EnumMatchGaps)
+    (scrutinee_ty: ITy)
+    (gaps: MatchGaps)
     (last: parser.MatchArmNode)
     (close: Int): Option[diagnostic.Fix]
 = {
@@ -108,13 +108,17 @@ let match_arm_fix
         None => None,
         Some(fallbacks) => {
             let mut arms = Some([]);
-            for tag in gaps.missing_variants {
-                let payload = Array.map(
-                    ctx_variant_payload(p2.ctx, enum_name, tag),
-                    |_ty| WitnessAny
-                );
-                let witness = WitnessTag(enum_name, tag, payload);
-                arms = append_match_arm(p2, arms, witness, tag);
+            match scrutinee_ty {
+                ITEnum(owner, _) => {
+                    for tag in gaps.missing_variants {
+                        let payload = Array.map(
+                            ctx_variant_payload(p2.ctx, owner, tag),
+                            |_ty| WitnessAny
+                        );
+                        arms = append_match_arm(p2, arms, WitnessTag(owner, tag, payload), tag);
+                    };
+                },
+                _ => (),
             };
             for witness in fallbacks {
                 arms = append_match_arm(p2, arms, witness, describe_match_witness(witness));

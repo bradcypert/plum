@@ -203,14 +203,14 @@ let pattern_coverage_fits
     (arms: Array[parser.MatchArmNode]): Bool
 =
     match ty {
-        ITEnum(owner, args) => {
+        ITBool | ITEnum(_, _) => {
             let covered = Array.map(
                 arms,
                 |arm|
                     if Option.is_none(arm.guard) { source_coverage_pattern(arm.pattern) }
                     else { CoverOpaque }
             );
-            let gaps = enum_match_gaps(ctx, owner, args, covered);
+            let gaps = match_gaps(ctx, ty, covered);
             gaps.complete && Array.is_empty(gaps.missing_variants)
                 && Array.is_empty(gaps.missing_patterns)
         },

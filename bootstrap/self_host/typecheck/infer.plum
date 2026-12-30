@@ -303,7 +303,18 @@ pub struct Program2 {
     pub generics: Array[String],
     pattern_calls: Array[PatternCall],
     // A local expected type cannot discharge unchecked enclosing constraints.
-    pattern_edits: Bool
+    pattern_edits: Bool,
+    pending_bool_matches: Option[Ref[Array[PendingBoolMatch]]]
+}
+
+struct PendingBoolMatch {
+    ty: ITy,
+    env: TyEnv,
+    arms: Array[TArm],
+    last: parser.MatchArmNode,
+    start: Int,
+    close: Int,
+    position: ErrPos
 }
 
 // `is_pub` is carried because a global can be reached from another
@@ -503,7 +514,8 @@ let collect_sigs_acc
             current: "",
             generics: [],
             pattern_calls: [],
-            pattern_edits: true
+            pattern_edits: true,
+            pending_bool_matches: None
         }
     }
     else {
@@ -1559,6 +1571,7 @@ let check_fn_body
     (sig: FnSig)
     (expected: Option[ITy]): TFn
 = {
+    let p2 = track_bool_matches(p2);
     let outer = begin_nodes();
     let env = bind_params(tyenv_empty(()), def.params, sig.params, 0);
     note_scope(env, def.body_start, def.body_end);
@@ -1618,6 +1631,7 @@ let check_fn_body
         },
     };
     let resolved = resolve_integer_shifts(checked, r.texpr);
+    check_pending_bool_matches(p2, resolved);
     finish_nodes(outer, resolved);
     validate_integer_negations(resolved, r.texpr);
     if raw_pointer_used() { validate_raw_pointer_uses(p2, resolved, r.texpr) };
@@ -1702,7 +1716,7 @@ let typed_globals_acc
 =
     if i >= globals.len() { acc }
     else {
-        let p2 = begin_global_initializer(p20, globals[i]);
+        let p2 = track_bool_matches(begin_global_initializer(p20, globals[i]));
         let r = infer_global_initializer(p2, fresh_state_new(()), subst_empty(()), globals[i].def);
         // The declared type, unified with what the initializer inferred.
         //
@@ -1743,6 +1757,7 @@ let typed_globals_acc
                 }
             },
         };
+        check_pending_bool_matches(p2, s2);
         validate_integer_negations(s2, r.texpr);
         if raw_pointer_used() { validate_raw_pointer_uses(p2, s2, r.texpr) };
         typed_globals_acc(p20, globals, i + 1, acc.push(TFn {
@@ -2256,7 +2271,7 @@ let global_ref_ty_in
 
 // A global annotation can also resolve types recorded in its initializer.
 let check_global (p20: Program2) (g: GlobalDef): Unit = {
-    let p2 = begin_global_initializer(p20, g);
+    let p2 = track_bool_matches(begin_global_initializer(p20, g));
     let outer = begin_nodes();
     let def = g.def;
     let r = infer_global_initializer(p2, fresh_state_new(()), subst_empty(()), def);
@@ -2280,6 +2295,7 @@ let check_global (p20: Program2) (g: GlobalDef): Unit = {
             }
         },
     };
+    check_pending_bool_matches(p2, checked);
     finish_nodes(outer, checked)
 }
 
@@ -2297,6 +2313,7 @@ let declaration_scope
         generics: [],
         pattern_calls: [],
         pattern_edits: true,
+        pending_bool_matches: None,
         global_limit: limit,
         inherit_root_globals: module_name != "" && module_name != parser.PRELUDE_MODULE()
             && path != parser.std_module_path(module_name),
@@ -7187,7 +7204,15 @@ let infer_match_expected
             []
         );
         set_stmt_pos(here);
-        check_exhaustive(p2, env, subst_apply(ar.subst, sr.ty), ar.tarms, arms, start, close);
+        check_exhaustive(
+            p2,
+            env,
+            subst_apply(ar.subst, sr.ty),
+            ar.tarms,
+            arms[arms.len() - 1],
+            start,
+            close
+        );
         ir_leaf(ar.ty, ar.subst, ar.state, TMatch(sr.texpr, ar.tarms))
     }
 
@@ -7462,24 +7487,55 @@ let infer_select_arm
 
 // --- Exhaustiveness ---
 
+// A later expression or the declaration's result type can settle a
+// closure parameter. Track only unresolved matches in this declaration.
+let track_bool_matches (p2: Program2): Program2 =
+    Program2 { pending_bool_matches: Some(ref([])), ..p2 }
+
+let check_pending_bool_matches (p2: Program2) (subst: Subst): Unit =
+    match p2.pending_bool_matches {
+        Some(pending) => {
+            let here = ERR.get();
+            for site in pending.get() {
+                match subst_apply(subst, site.ty) {
+                    ITBool => {
+                        ERR.set(site.position);
+                        check_exhaustive(
+                            p2,
+                            site.env,
+                            ITBool,
+                            site.arms,
+                            site.last,
+                            site.start,
+                            site.close
+                        );
+                    },
+                    _ => (),
+                };
+            };
+            ERR.set(here)
+        },
+        None => (),
+    }
+
 let check_exhaustive
     (p2: Program2)
     (env: TyEnv)
     (scrutinee_ty: ITy)
     (arms: Array[TArm])
-    (source_arms: Array[parser.MatchArmNode])
+    (last: parser.MatchArmNode)
     (start: Int)
     (close: Int): Unit
 =
     match scrutinee_ty {
-        ITEnum(owner, args) if !has_unguarded_trailing_catchall(arms) => {
+        ITBool | ITEnum(_, _) if !has_unguarded_trailing_catchall(arms) => {
             let covered = Array.map(
                 arms,
                 |arm|
                     if Option.is_none(arm.guard) { typed_coverage_pattern(arm.pattern) }
                     else { CoverOpaque }
             );
-            let gaps = enum_match_gaps(p2.ctx, owner, args, covered);
+            let gaps = match_gaps(p2.ctx, scrutinee_ty, covered);
             if !Array.is_empty(gaps.missing_variants) || !Array.is_empty(gaps.missing_patterns) {
                 let variants = gaps.missing_variants;
                 let patterns = Array.map(gaps.missing_patterns, describe_match_witness);
@@ -7511,18 +7567,24 @@ let check_exhaustive
                     JsonObject(data),
                     start,
                     close + 1,
-                    missing_match_fix(
-                        p2,
-                        env,
-                        owner,
-                        gaps,
-                        source_arms[source_arms.len() - 1],
-                        close
-                    ),
+                    missing_match_fix(p2, env, scrutinee_ty, gaps, last, close),
                     []
                 );
             };
         },
+        ITVar(_) if !has_unguarded_trailing_catchall(arms) =>
+            match p2.pending_bool_matches {
+                Some(pending) => pending.set(pending.get().push(PendingBoolMatch {
+                    ty: scrutinee_ty,
+                    env: env,
+                    arms: arms,
+                    last: last,
+                    start: start,
+                    close: close,
+                    position: ERR.get()
+                })),
+                None => (),
+            },
         _ => (),
     }
 
