@@ -196,7 +196,8 @@ pub enum TNode {
     // the same function name, so a backend that looked one up by name
     // alone would pick whichever came first. `infer_call` already knows
     // which it resolved to — this is that answer, written down.
-    TFnCall(String, String, Array[TExpr], Array[ITy]),
+    // The closing parenthesis locates call-site diagnostics, or -1 if synthetic.
+    TFnCall(String, String, Array[TExpr], Array[ITy], Int),
     // Calling a closure VALUE — a local, a parameter, or anything else
     // whose type turned out to be a function.
     TClosureCall(TExpr, Array[TExpr]),
@@ -272,7 +273,7 @@ pub struct TContractClause {
 // The condition shares the function body's substitution. Keep the resolved
 // call so consumers can distinguish a prelude check from a shadowed name.
 pub let contract_condition (clause: TContractClause): Option[TExpr] = match clause.check.node {
-    TFnCall(module, name, args, _) if module == parser.PRELUDE_MODULE(())
+    TFnCall(module, name, args, _, _) if module == parser.PRELUDE_MODULE(())
         && name == parser.contract_check_name(clause.source.kind)
         && args.len() == 2 => Some(args[0]),
     _ => None,
@@ -361,7 +362,7 @@ pub let t_children (e: TExpr): Array[TExpr] =
         TStructReuse(_, fs, _) => t_field_children(fs, 0, []),
         TVariantNew(_, _, xs) => xs,
         TVariantReuse(_, _, xs, _) => xs,
-        TFnCall(_, _, xs, _) => xs,
+        TFnCall(_, _, xs, _, _) => xs,
         TClosureCall(f, xs) => Array.concat([f], xs),
         TMethodCall(_, b, xs) => Array.concat([b], xs),
         TArrayNs(_, xs) => xs,

@@ -1,4 +1,4 @@
-// Verify a single typed function with Z3. Keep SMT identifiers independent of
+// Verify typed functions with Z3. Keep SMT identifiers independent of
 // source names, which may shadow each other or have a meaning in SMT-LIB.
 use parser;
 use typecheck;
@@ -17,6 +17,12 @@ pub enum Verification {
     Unverified(Site, String),
 }
 
+struct Session {
+    functions: Map[String, typecheck.TFn],
+    types: typecheck.TyContext,
+    proved: Ref[Map[String, Bool]]
+}
+
 // The path includes only successful evaluation up to this value. Each
 // checked operation records its obligation before constraining the path.
 struct Value { term: String, path: String }
@@ -26,9 +32,13 @@ struct Scope {
     subst: typecheck.Subst,
     site: Site,
     arithmetic: String,
+    assume_checks: Bool,
+    relocated: Bool
 }
 
 struct Lowering {
+    session: Session,
+    active: Array[String],
     definitions: Ref[Array[String]],
     goals: Ref[Array[Goal]],
     problem: Ref[Option[Verification]]
@@ -84,7 +94,7 @@ let fresh_value (lower: Lowering) (sort: String): String = {
 }
 
 let at_offset (scope: Scope) (offset: Int): Scope =
-    if offset < 0 { scope }
+    if scope.relocated || offset < 0 { scope }
     else { Scope { site: Site { offset: offset, ..scope.site }, ..scope } }
 
 let checked_path
@@ -94,7 +104,7 @@ let checked_path
     (claim: String)
     (label: String): String
 = {
-    if claim != "true" {
+    if !scope.assume_checks && claim != "true" {
         lower.goals.set(lower.goals.get().push(Goal {
             condition: both(path, "(not ${claim})"),
             site: scope.site,
@@ -222,6 +232,15 @@ let lower_expr
                     }
                 },
                 TBlockE(block) => lower_block(lower, scope, path, block, 0),
+                TFnCall(module, name, args, _, offset) => lower_call(
+                    lower,
+                    scope,
+                    path,
+                    at_offset(scope, offset),
+                    typecheck.value_symbol(module, name),
+                    qualified_name(module, name),
+                    args
+                ),
                 _ => unsupported(lower, scope, "expression outside the verification subset"),
             },
         }
@@ -265,6 +284,92 @@ let lower_block
 
 pub let qualified_name (module: String) (name: String): String =
     if module == "" { name } else { "${module}.${name}" }
+
+let lower_call
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (here: Scope)
+    (key: String)
+    (name: String)
+    (args: Array[typecheck.TExpr]): Value
+=
+    if Array.contains(lower.active, key) {
+        unsupported(lower, here, "recursive call to ${name} cannot be verified")
+    } else {
+        match Map.get(lower.session.functions, key) {
+            None => unsupported(lower, here, "no verifiable source body for ${name}"),
+            Some(callee) if !uses_source_body(lower.session, callee) =>
+                unsupported(
+                    lower,
+                    here,
+                    "backend-provided implementation of ${name} cannot be verified"
+                ),
+            Some(callee) => match verify_definition(lower.session, callee, lower.active) {
+                Verified => instantiate_call(lower, scope, path, here, callee, args),
+                failure => reject(lower, failure),
+            },
+        }
+    }
+
+let instantiate_call
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (here: Scope)
+    (callee: typecheck.TFn)
+    (args: Array[typecheck.TExpr]): Value
+=
+    if callee.params.len() != args.len() {
+        unsupported(lower, here, "call argument count does not match the verified declaration")
+    } else {
+        let name = qualified_name(callee.module, callee.name);
+        let mut success = path;
+        let mut bindings: Map[String, String] = Map.new(());
+        for i in 0..args.len() {
+            let param = callee.params[i];
+            let value = lower_expr(lower, scope, success, args[i]);
+            bindings = Map.insert(bindings, param.name, value.term);
+            success = value.path;
+        };
+        let requires_scope = Scope {
+            env: bindings,
+            subst: callee.subst,
+            arithmetic: "arithmetic in precondition of ${name}",
+            relocated: true,
+            ..here
+        };
+        for clause in callee.contracts {
+            if clause.source.kind == Require {
+                let value = lower_clause(lower, requires_scope, success, clause);
+                success = checked_path(
+                    lower,
+                    requires_scope,
+                    value.path,
+                    value.term,
+                    clause_label("precondition of ${name}", clause)
+                );
+            };
+        };
+
+        // Each call gets a fresh result. The verified contract supplies its
+        // range, the definedness of the postconditions, and their truth.
+        let term = fresh_value(lower, Option.unwrap_or(sort_of(callee.ret), "Int"));
+        success = both(success, scalar_domain(callee.ret, term));
+        let ensures_scope = Scope {
+            env: Map.insert(bindings, "result", term),
+            arithmetic: "arithmetic in postcondition of ${name}",
+            assume_checks: true,
+            ..requires_scope
+        };
+        for clause in callee.contracts {
+            if clause.source.kind == Ensure {
+                let value = lower_clause(lower, ensures_scope, success, clause);
+                success = both(value.path, value.term);
+            };
+        };
+        Value { term: term, path: success }
+    }
 
 // The parser's contract wrapper has a tail body for require-only functions.
 // With ensures, its synthetic binding evaluates the body before the checks.
@@ -402,12 +507,18 @@ let function_site (defn: typecheck.TFn): Site =
         owner: qualified_name(defn.module, defn.name)
     }
 
+let uses_source_body (session: Session) (defn: typecheck.TFn): Bool =
+    codegen.cg_call_uses_plum_body(session.types, defn.module, defn.name, defn.params.len())
+
 let verify_body
+    (session: Session)
     (defn: typecheck.TFn)
     (body: typecheck.TExpr)
-    : Verification
+    (active: Array[String]): Verification
 = {
     let lower = Lowering {
+        session: session,
+        active: active,
         definitions: ref([]),
         goals: ref([]),
         problem: ref(None)
@@ -443,6 +554,8 @@ let verify_body
         subst: defn.subst,
         site: site,
         arithmetic: "checked arithmetic in function body",
+        assume_checks: false,
+        relocated: false
     };
     let mut path = "true";
     for clause in defn.contracts {
@@ -494,17 +607,51 @@ let verify_body
     }
 }
 
-pub let verify_function (ctx: typecheck.TyContext) (defn: typecheck.TFn): Verification =
-    if !codegen.cg_call_uses_plum_body(ctx, defn.module, defn.name, defn.params.len()) {
+let verify_definition
+    (session: Session)
+    (defn: typecheck.TFn)
+    (active: Array[String]): Verification
+= {
+    let key = typecheck.value_symbol(defn.module, defn.name);
+    if Option.is_some(Map.get(session.proved.get(), key)) { Verified }
+    else if !uses_source_body(session, defn) {
         Unverified(function_site(defn), "backend-provided implementation cannot be verified")
     } else if !Array.is_empty(defn.generics) {
         Unverified(function_site(defn), "expected a non-generic function for verification")
     } else {
         match source_body(defn) {
-            Some(body) => verify_body(defn, body),
+            Some(body) => {
+                let outcome = verify_body(session, defn, body, active.push(key));
+                match outcome {
+                    Verified => session.proved.set(Map.insert(session.proved.get(), key, true)),
+                    _ => (),
+                };
+                outcome
+            },
             None => Unverified(
                 function_site(defn),
                 "could not locate the function body in its lowered contracts"
             ),
         }
     }
+}
+
+pub let verify_function (program: typecheck.TypedProgram) (defn: typecheck.TFn): Verification = {
+    let mut by_name: Map[String, typecheck.TFn] = Map.new(());
+    for candidate in program.functions {
+        by_name = Map.insert(
+            by_name,
+            typecheck.value_symbol(candidate.module, candidate.name),
+            candidate
+        );
+    };
+    verify_definition(
+        Session {
+            functions: by_name,
+            types: program.ctx,
+            proved: ref(Map.new(()))
+        },
+        defn,
+        []
+    )
+}

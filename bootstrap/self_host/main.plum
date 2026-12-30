@@ -3160,7 +3160,7 @@ pub let plum_version (): String = compiler_metadata.version()
 let usage (): Unit = {
     println("plum ".concat(plum_version()));
     println(
-        "usage: plum (tokens|dump-tokens|ast|dump-ast|run|emit-llvm) <file> | check <file-or-project-dir> [--diagnostics=json] | build <project-dir> [-o <out>] [--release] [--trace] [--target <triple>] | test <project-dir> [--release] | highlight <file> | check-manifest <file> | fetch [<project-dir>] | vendor [<project-dir>] | cache (list|clean) | doc (<project-dir>|--stdlib) [-o <out>] [--html] [--with-deps] [--home \"Label=url\"] | new <name> | version | help | lsp | complete <project-dir>"
+        "usage: plum (tokens|dump-tokens|ast|dump-ast|run|emit-llvm) <file> | check <file-or-project-dir> [--diagnostics=json] | verify <file-or-project> --function <name> | build <project-dir> [-o <out>] [--release] [--trace] [--target <triple>] | test <project-dir> [--release] | highlight <file> | check-manifest <file> | fetch [<project-dir>] | vendor [<project-dir>] | cache (list|clean) | doc (<project-dir>|--stdlib) [-o <out>] [--html] [--with-deps] [--home \"Label=url\"] | new <name> | version | help | lsp | complete <project-dir>"
     );
     println("");
     println("  --trace             a stack trace on stderr when the program dies.");
@@ -5918,12 +5918,12 @@ let print_verification_issue (site: verify.Site) (message: String): Unit = {
 }
 
 let cmd_verify (argv: Array[String]): Unit = {
-    if argv.len() != 3 || argv[2] == "" {
-        Os.write_stderr("usage: plum __verify_function <file> <function>\n");
+    if argv.len() != 4 || argv[2] != "--function" || argv[3] == "" {
+        Os.write_stderr("usage: plum verify <file-or-project> --function <name>\n");
         Os.exit_with(2)
     };
     let path = argv[1];
-    let name = argv[2];
+    let name = argv[3];
     let program = typecheck.typed_program(
         codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(path) })
     );
@@ -5939,7 +5939,7 @@ let cmd_verify (argv: Array[String]): Unit = {
         Os.write_stderr("plum verify: ${message} ${name}\n");
         Os.exit_with(2)
     };
-    match verify.verify_function(program.ctx, matches[0]) {
+    match verify.verify_function(program, matches[0]) {
         Verified => println("verified ${name}"),
         Counterexample(site, label, values) => {
             print_verification_issue(site, label);
@@ -6053,7 +6053,7 @@ let main (): Unit = {
         else { cmd_doc(argv[1], out, html, home, with_deps) }
     } else if argv[0] == "link" {
         link_freestanding(argv);
-    } else if argv.len() >= 1 && argv[0] == "__verify_function" {
+    } else if argv.len() >= 1 && argv[0] == "verify" {
         cmd_verify(argv);
     } else if argv.len() < 2 {
         usage(());

@@ -1649,7 +1649,7 @@ let cg_expr_t
             token,
             source
         ),
-        TFnCall(m, name, args, targs) => cg_fn_call(
+        TFnCall(m, name, args, targs, _) => cg_fn_call(
             p,
             env,
             n,
@@ -1821,7 +1821,7 @@ let cg_expr (p: CgProgram) (env: Array[CgSlot]) (n: Int) (e: typecheck.TExpr): E
         TStructReuse(name, fields, cands) => cg_or_const(p, env, n, e),
         TVariantReuse(ename, tag, args, cands) => cg_or_const(p, env, n, e),
         TVariantNew(ename, tag, args) => cg_or_const(p, env, n, e),
-        TFnCall(m, name, args, targs) => cg_fn_call(
+        TFnCall(m, name, args, targs, _) => cg_fn_call(
             p,
             env,
             n,
@@ -3247,7 +3247,7 @@ let cg_reads_max (name: String) (e: typecheck.TExpr): Int =
         ),
         TTupleLit(xs) => cg_reads_max_list(name, xs, 0, 0),
         TVariantNew(_, _, xs) => cg_reads_max_list(name, xs, 0, 0),
-        TFnCall(_, _, xs, _) => cg_reads_max_list(name, xs, 0, 0),
+        TFnCall(_, _, xs, _, _) => cg_reads_max_list(name, xs, 0, 0),
         TArrayNs(_, xs) => cg_reads_max_list(name, xs, 0, 0),
         // The candidate is the first argument, so it is ALREADY counted
         // by the list walk -- adding for it again would double-count the
@@ -3816,7 +3816,7 @@ let lv_node (ctx: LvCtx) (node: typecheck.TNode): typecheck.TNode =
                 TVariantReuse(en, nm, xs2, cands)
             }
         },
-        TFnCall(m, nm, xs, targs) => TFnCall(m, nm, lv_seq(ctx, xs, 0, []), targs),
+        TFnCall(m, nm, xs, targs, off) => TFnCall(m, nm, lv_seq(ctx, xs, 0, []), targs, off),
         // `Array.map(xs, f)` can build its result into `xs`'s own cell
         // when `xs` is dead afterwards. Only when the source is a plain
         // NAME: the cell has to be moved out of a slot for its refcount
@@ -4199,7 +4199,7 @@ let lv_self_reuse (nm: String) (e: typecheck.TExpr): typecheck.TExpr =
         },
         // Like push, concat keeps every old payload in the replacement. Only
         // a proven final read of the same assigned slot may preserve its move.
-        TFnCall(m, name, args, targs) =>
+        TFnCall(m, name, args, targs, off) =>
             if cg_is_array_concat(m, name, targs) && args.len() == 2 {
                 match args[0].node {
                     TMove(v) => if v == nm {
@@ -4212,7 +4212,8 @@ let lv_self_reuse (nm: String) (e: typecheck.TExpr): typecheck.TExpr =
                                     0,
                                     typecheck.TExpr { ty: args[0].ty, node: TMovePreserving(v) }
                                 ),
-                                targs
+                                targs,
+                                off
                             )
                         }
                     } else { e },
@@ -4581,8 +4582,8 @@ let cg_consuming_byte_range
 
 let cg_char_byte_range (arg: typecheck.TExpr): Option[Array[typecheck.TExpr]] =
     match arg.node {
-        TFnCall(_, "str_of_bytes_raw", args, _) if args.len() == 1 => match args[0].node {
-            TFnCall(m, "Bytes.slice", bounds, _) if m == "<prelude>" && bounds.len() == 3 =>
+        TFnCall(_, "str_of_bytes_raw", args, _, _) if args.len() == 1 => match args[0].node {
+            TFnCall(m, "Bytes.slice", bounds, _, _) if m == "<prelude>" && bounds.len() == 3 =>
                 Some(bounds),
             _ => None,
         },
@@ -4620,13 +4621,13 @@ let cg_fn_call
         }
     } else if module_name == "<prelude>" && name == "Array.concat_all" && args.len() == 1 {
         match args[0].node {
-            TFnCall(m, f, xs, ts) if m == "<prelude>" && f == "Array.slice" && xs.len() == 3
+            TFnCall(m, f, xs, ts, _) if m == "<prelude>" && f == "Array.slice" && xs.len() == 3
                 && ts.len() == 1 => cg_leaf_tail(p, tail, cg_concat_array_range(p, env, n, xs)),
             _ => cg_fn_call_real(p, env, n, module_name, name, args, targs, ret, tail, pending),
         }
     } else if module_name == "<prelude>" && name == "Bytes.concat" && args.len() == 2 {
         match args[1].node {
-            TFnCall(m, f, xs, _) if m == "<prelude>" && f == "Bytes.slice" && xs.len() == 3 =>
+            TFnCall(m, f, xs, _, _) if m == "<prelude>" && f == "Bytes.slice" && xs.len() == 3 =>
                 cg_leaf_tail(
                     p,
                     tail,
@@ -12855,7 +12856,7 @@ let cg_rel_in (p: CgProgram) (e: typecheck.TExpr) (acc: Array[typecheck.ITy]): A
         TResetBefore(_, _, body) => cg_rel_in(p, body, here),
         TMatchReleaseBefore(_, body) => cg_rel_in(p, body, here),
         TReleaseBefore(_, body) => cg_rel_in(p, body, here),
-        TFnCall(_, _, args, _) => cg_rel_in_list(p, args, 0, here),
+        TFnCall(_, _, args, _, _) => cg_rel_in_list(p, args, 0, here),
         TClosureCall(callee, args) => cg_rel_in_list(p, args, 0, cg_rel_in(p, callee, here)),
         TMethodCall(_, base, args) => cg_rel_in_list(p, args, 0, cg_rel_in(p, base, here)),
         TArrayNs(_, args) => cg_rel_in_list(p, args, 0, here),
@@ -13044,7 +13045,7 @@ let cg_eq_in (p: CgProgram) (e: typecheck.TExpr) (acc: Array[typecheck.ITy]): Ar
                 cg_eq_close(p, cg_concrete(p, typecheck.texpr_ty(p.subst, l)), inner)
             } else { inner }
         },
-        TFnCall(_, _, args, _) => cg_eq_in_list(p, args, 0, acc),
+        TFnCall(_, _, args, _, _) => cg_eq_in_list(p, args, 0, acc),
         TClosureCall(callee, args) => cg_eq_in_list(p, args, 0, cg_eq_in(p, callee, acc)),
         TMethodCall(method, base, args) => {
             let inner = cg_eq_in_list(p, args, 0, cg_eq_in(p, base, acc));
@@ -13222,7 +13223,7 @@ let cg_calls_in (p: CgProgram) (e: typecheck.TExpr) (acc: Array[CgInst]): Array[
         TResetBefore(_, _, body) => cg_calls_in(p, body, acc),
         TMatchReleaseBefore(_, body) => cg_calls_in(p, body, acc),
         TReleaseBefore(_, body) => cg_calls_in(p, body, acc),
-        TFnCall(m, name, args, targs) => {
+        TFnCall(m, name, args, targs, _) => {
             // The inlined scan still needs the calls nested in its operands.
             let with_callee = if cg_is_array_short_scan(m, name, args.len())
                 || cg_is_array_find_map(m, name, args.len()) { acc } else {

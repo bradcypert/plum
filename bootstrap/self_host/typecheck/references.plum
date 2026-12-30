@@ -143,7 +143,7 @@ let reference_decl_path
 // through an eta-expanded function value also handles partial applications.
 let expression_symbol (e: TExpr): String = match e.node {
     TGlobalRef(module_name, name) => value_symbol(module_name, name),
-    TFnCall(module_name, name, _, _) => value_symbol(module_name, name),
+    TFnCall(module_name, name, _, _, _) => value_symbol(module_name, name),
     TExternCall(name, _) => value_symbol("", name),
     TClosure(_, body) => expression_symbol(body),
     _ => "",
@@ -352,7 +352,7 @@ let note_type_qualifier
 
 let qualifier_type_identity (ctx: TyContext) (typed: TExpr): String = match typed.node {
     TVariantNew(identity, _, _) => identity,
-    TFnCall(module_name, name, _, _) => {
+    TFnCall(module_name, name, _, _, _) => {
         let dot = last_dot_index(name);
         if dot < 0 { "" } else {
             reference_nominal_identity(ctx, module_name, String.slice(name, 0, dot))

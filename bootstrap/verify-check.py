@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the single-function verifier against a real Z3 binary."""
+"""Exercise the public verifier against a real Z3 binary."""
 
 from pathlib import Path
 import subprocess
@@ -9,7 +9,7 @@ import tempfile
 
 def check(plum, source, program, function, status, *expected):
     source.write_text(program, encoding="utf-8")
-    check_command(plum, ["__verify_function", str(source), function], status, *expected)
+    check_command(plum, ["verify", str(source), "--function", function], status, *expected)
 
 
 def check_command(plum, args, status, *expected):
@@ -128,17 +128,110 @@ def main():
             "let impossible (n: Int): Int require n < 0 require n > 0 = n\n",
             "impossible", 2, "contradictory require clauses",
         )
+        step = """let increment (n: Int): Int
+    require n < 9223372036854775807 : "increment would overflow"
+    ensure result == n + 1
+= n + 1
+"""
+        # Each of these proofs needs the callee's postcondition, including
+        # the second call's precondition in the nested call.
         check(
-            plum, source,
-            "let other (n: Int): Int = n\nlet caller (n: Int): Int = other(n)\n",
-            "caller", 2, "expression outside the verification subset",
+            plum, source, step + """let twice (n: Int): Int
+    require n < 9223372036854775806
+    ensure result == n + 2
+= increment(increment(n))
+""",
+            "twice", 0, "verified twice",
         )
         check(
-            plum, source,
-            "let wrapping_add_raw (a: Int) (b: Int): Int = 0\n",
-            "wrapping_add_raw", 2, "backend-provided implementation cannot be verified",
+            plum, source, step + """
+let caller (n: Int): Int
+= increment(n)
+""",
+            "caller", 1, "main.plum:7:14: caller: precondition of increment",
+            "increment would overflow", "counterexample: n = 9223372036854775807",
         )
-    print("verify-check: guarded proof and scalar counterexamples passed")
+        check(
+            plum, source, step + """let branch (n: Int): Int
+    ensure result >= n
+= if n < 9223372036854775807 { increment(n) } else { n }
+""",
+            "branch", 0, "verified branch",
+        )
+        check(
+            plum, source, step + """let lazy_call (n: Int): Bool
+    ensure result
+= n == 9223372036854775807 || increment(n) > n
+""",
+            "lazy_call", 0, "verified lazy_call",
+        )
+        check(
+            plum, source, """let one (): Int
+    ensure 0 / result == 0
+= 1
+let caller (): Bool
+    ensure result
+= one() != 0
+""",
+            "caller", 0, "verified caller",
+        )
+        check(
+            plum, source, """let bad (n: Int): Int
+    ensure result > n : "must grow"
+= n
+let caller (n: Int): Bool
+    ensure result
+= bad(n) > n
+""",
+            "caller", 1, "bad: ensure: must grow", "counterexample: n = ",
+        )
+        check(
+            plum, source, """let weak (): Int = 1
+let caller (): Int
+    ensure result == 1
+= weak()
+""",
+            "caller", 1, "caller: ensure",
+        )
+        check(
+            plum, source, """let first (n: Int): Int = second(n)
+let second (n: Int): Int = first(n)
+""",
+            "first", 2, "recursive call to first cannot be verified",
+        )
+        check(
+            plum, source, """let wrapping_add_raw (a: Int) (b: Int): Int = 0
+let caller (): Int
+    ensure result == 0
+= wrapping_add_raw(1, 2)
+""",
+            "caller", 2, "backend-provided implementation of wrapping_add_raw cannot be verified",
+        )
+        check(
+            plum, source, """let other (n: Int): Int = n
+let caller (n: Int): Int = { let f = |k: Int| other(k); f(n) }
+""",
+            "caller", 2, "expression type outside the verification subset",
+        )
+
+        module = source.parent / "number"
+        module.mkdir()
+        (module / "main.plum").write_text(step.replace("let increment", "pub let increment"), encoding="utf-8")
+        source.write_text(
+            """use number as num;
+let caller (n: Int): Int
+    require n < 9223372036854775807
+    ensure result > n
+= num.increment(n)
+""",
+            encoding="utf-8",
+        )
+        project = ["verify", str(source.parent), "--function"]
+        check_command(plum, project + ["caller"], 0, "verified caller")
+        check_command(plum, project + ["number.increment"], 0, "verified number.increment")
+        check_command(plum, project + ["missing"], 2, "no function named missing")
+        check_command(plum, ["verify"], 2, "usage: plum verify <file-or-project> --function <name>")
+    print("verify-check: checked arithmetic, modular calls, counterexamples, and CLI checks passed")
 
 
 if __name__ == "__main__":
