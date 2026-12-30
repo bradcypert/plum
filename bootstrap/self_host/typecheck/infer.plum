@@ -1630,9 +1630,28 @@ let check_fn_body
         params: typed_params(def.params, sig.params, resolved, 0, []),
         ret: subst_apply(resolved, ret_ty),
         body: r.texpr,
+        contracts: typed_contracts(def, r.texpr),
         subst: resolved
     }
 }
+
+// Inference preserves statement order inside the synthetic outer block.
+// Use the parser's statement indices to share the checks already inferred
+// in scope, including the `result` binding introduced before the ensures.
+let typed_contracts (def: parser.LetDefNode) (body: TExpr): Array[TContractClause] =
+    if Array.is_empty(def.contracts) { [] }
+    else {
+        match body.node {
+            TBlockE(block) => Array.map(def.contracts, |source| {
+                let check = match block.stmts[source.statement] {
+                    TSExpr(e) => e,
+                    _ => todo("internal error: expected a lowered contract check"),
+                };
+                TContractClause { source: source, check: check }
+            }),
+            _ => todo("internal error: expected a lowered contract block"),
+        }
+    }
 
 // Parameter names paired with their (now resolved) declared types.
 // `()` binds no source name, but it is still a Unit parameter in the
@@ -1754,6 +1773,7 @@ let typed_globals_acc
             params: [],
             ret: subst_apply(s2, r.ty),
             body: r.texpr,
+            contracts: typed_contracts(globals[i].def, r.texpr),
             subst: s2
         }))
     }

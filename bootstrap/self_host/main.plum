@@ -6152,6 +6152,59 @@ let main (): Unit = {
     }
 }
 
+pub let test_typed_function_contracts (): Unit = {
+    let path = "examples/contracts/main.plum";
+    let source = @embed_file("../../examples/contracts/main.plum");
+    let program = typecheck.typed_program(
+        codegen.cg_with_prelude(parser.parse_source_at(path, source))
+    );
+    let withdraw = match Array.find(program.functions, |f| f.path == path && f.name == "withdraw") {
+        Some(f) => f,
+        None => todo("missing typed withdraw function"),
+    };
+    let clauses = withdraw.contracts;
+    assert_eq(clauses.len(), 3);
+    assert_eq(Array.map(clauses, |c| c.source.kind), [Require, Require, Ensure]);
+    assert_eq(
+        Array.map(clauses, |c| c.source.message),
+        [Some("withdrawal amount must be positive"), Some("insufficient funds"), None,]
+    );
+    let spans = Array.map(
+        clauses,
+        |c| match c.source.span {
+            Some(span) => String.slice(source, span.start, span.end),
+            None => todo("contract lost its source span"),
+        }
+    );
+    assert_eq(spans, [
+        "require amount > 0 : \"withdrawal amount must be positive\"",
+        "require amount <= account.balance : \"insufficient funds\"",
+        "ensure result.balance >= 0",
+    ]);
+    let conditions = Array.map(
+        clauses,
+        |c| match typecheck.contract_condition(c) {
+            Some(condition) => condition,
+            None => todo("contract lost its typed condition"),
+        }
+    );
+    for condition in conditions {
+        assert(typecheck.texpr_ty(withdraw.subst, condition) == ITBool);
+    };
+    assert(
+        match conditions[2].node {
+            TBinary(BGe, lhs, _) => match lhs.node {
+                TFieldGet(receiver, "balance") => match receiver.node {
+                    TIdent("result") => true,
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    );
+}
+
 // --- Path, under both conventions -----------------------------------
 //
 // `plum test` discovers these, so `bootstrap/self-test` runs them. They
