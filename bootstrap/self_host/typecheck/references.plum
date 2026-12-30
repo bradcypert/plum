@@ -80,7 +80,9 @@ let infer_reference_global
     let caller = ERR.get();
     let outer = begin_nodes();
     REFERENCES_ON.set(false);
-    let declaring = begin_global_initializer(p2, g);
+    let scope = begin_global_initializer(p2, g);
+    // This lookup uses the caller's fresh variables and final substitution.
+    let declaring = Program2 { pending_bool_matches: p2.pending_bool_matches, ..scope };
     let result = infer_global_initializer(declaring, state, acc, g.def);
     let annotated = global_ref_ty_in(declaring, g.module, g.def, result);
     ERR.set(caller);

@@ -314,7 +314,8 @@ struct PendingBoolMatch {
     last: parser.MatchArmNode,
     start: Int,
     close: Int,
-    position: ErrPos
+    position: ErrPos,
+    module: String
 }
 
 // `is_pub` is carried because a global can be reached from another
@@ -7500,8 +7501,9 @@ let check_pending_bool_matches (p2: Program2) (subst: Subst): Unit =
                 match subst_apply(subst, site.ty) {
                     ITBool => {
                         ERR.set(site.position);
+                        let scope = Program2 { current: site.module, ..p2 };
                         check_exhaustive(
-                            p2,
+                            scope,
                             site.env,
                             ITBool,
                             site.arms,
@@ -7581,7 +7583,8 @@ let check_exhaustive
                     last: last,
                     start: start,
                     close: close,
-                    position: ERR.get()
+                    position: ERR.get(),
+                    module: p2.current
                 })),
                 None => (),
             },

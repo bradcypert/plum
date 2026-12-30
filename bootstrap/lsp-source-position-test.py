@@ -3152,6 +3152,8 @@ def check_match_quick_fixes(compiler):
                 "let f (): Int = { let pick = |flag| { let result = match flag { _ if false => 1 }; "
                 "if flag { result } else { 0 } }; pick(true) }\n",
                 "let pick: (Bool) -> Int = |flag| match flag { _ if false => 1 }\n",
+                "let pick = |flag| match flag { _ if false => 1 }\n"
+                "let f (): Int = { let local = pick; local(true) }\n",
             )
             for source in deferred_bools:
                 missing = ["false", "true"]
@@ -3178,6 +3180,26 @@ def check_match_quick_fixes(compiler):
                 assert report["data"] == {"missingVariants": [], "missingPatterns": missing}, report
                 assert "fix" not in report and "fixes" not in report, report
                 version += 1
+
+            # The caller pins the global closure to Bool, but the diagnostic
+            # and the quick fix use the module containing the closure.
+            imported = root / "imported"
+            (imported / "flags").mkdir(parents=True)
+            (imported / "main.plum").write_text(
+                "use flags;\nlet score (): Int = { let local = flags.pick; local(true) }\n"
+            )
+            for local_todo in ("", "let todo (message: String): Int = 0\n"):
+                (imported / "flags" / "match.plum").write_text(
+                    "pub let pick = |flag| match flag { _ if false => 1 }\n" + local_todo
+                )
+                [report] = cli_json_report(
+                    compiler, 1, native_path(imported), "--diagnostics=json"
+                )["diagnostics"]
+                assert report["code"] == "NON_EXHAUSTIVE_MATCH", report
+                assert report["data"] == {"missingVariants": [], "missingPatterns": ["false", "true"]}, report
+                path_bytes = bytes.fromhex(report["location"]["pathHex"]).replace(b"\\", b"/")
+                assert path_bytes.endswith(b"/flags/match.plum"), report
+                assert ("fix" in report) == (local_todo == ""), report
 
             assert client.request("shutdown") is None
             client.send("exit")
