@@ -1108,7 +1108,7 @@ let propagate_in
     (acc: Array[OrdReq]): Array[OrdReq]
 = {
     let here = match e.node {
-        TFnCall(m, n, _, targs) => propagate_call(fns, reqs, f, m, n, targs, 0, acc),
+        TFnCall(m, n, _, targs, _) => propagate_call(fns, reqs, f, m, n, targs, 0, acc),
         _ => acc,
     };
     propagate_children(fns, reqs, f, t_children(e), 0, here)
@@ -1315,7 +1315,7 @@ let check_calls_in
     (e: TExpr): Unit
 = {
     match e.node {
-        TFnCall(m, n, _, targs) => check_call_targs(
+        TFnCall(m, n, _, targs, _) => check_call_targs(
             ctx,
             fns,
             reqs,
@@ -1458,8 +1458,8 @@ let retain_bound_checks (f: TFn): TFn =
 
 let collect_bound_calls (e: TExpr) (acc: Array[TExpr]): Array[TExpr] = {
     let mut calls = match e.node {
-        TFnCall(module, name, _, args) =>
-            acc.push(TExpr { ty: ITUnit, node: TFnCall(module, name, [], args) }),
+        TFnCall(module, name, _, args, offset) =>
+            acc.push(TExpr { ty: ITUnit, node: TFnCall(module, name, [], args, offset) }),
         _ => acc,
     };
     for child in t_children(e) {
@@ -5021,12 +5021,10 @@ let infer_partial_call_expected
         ty: fn_ty,
         subst: ar.subst,
         state: captured.state,
-        texpr: partial_closure_expr(
-            captured.stmts,
-            names,
-            fn_ty,
-            TExpr { ty: ret_ty, node: TFnCall(sig.module, sig.name, body_args, fr.tys) }
-        ),
+        texpr: partial_closure_expr(captured.stmts, names, fn_ty, TExpr {
+            ty: ret_ty,
+            node: TFnCall(sig.module, sig.name, body_args, fr.tys, args.close)
+        }),
         parameter_source: remaining_parameters(sig.parameter_source, args.values.len())
     }
 }
@@ -5247,7 +5245,7 @@ let infer_resolved_call
                 subst_apply(ar.subst, inst_ret),
                 ar.subst,
                 ar.state,
-                TFnCall(sig.module, sig.name, ar.texprs, fr.tys)
+                TFnCall(sig.module, sig.name, ar.texprs, fr.tys, args.close)
             )
         }
     }

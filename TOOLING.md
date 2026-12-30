@@ -16,6 +16,32 @@ for how to compile and run your code.
 The terminal preview expands tabs at eight-column stops and uses display
 cells to place the caret. The location in the heading uses source columns.
 
+### Function verification
+
+Install Z3 and put its `z3` executable on `PATH`. Pass a source file or a
+project directory and name the function to verify. Use its module-qualified
+name when the function lives in a module.
+
+```sh
+plum verify main.plum --function increment
+plum verify . --function numbers.increment
+```
+
+The verifier assumes the selected function's `require` clauses, then checks
+checked arithmetic and proves its `ensure` clauses. It verifies direct callees
+from source before using their contracts. At each call, it checks the callee's
+`require` clauses for the supplied arguments and uses the callee's `ensure`
+clauses to reason about its result. A callee with a weak postcondition can leave
+a caller's proof open even when the implementation always returns a suitable
+value. The solver's counterexample describes the failing proof obligation
+under the contracts available to the caller.
+
+The supported subset includes checked `Int` arithmetic, `Bool`, immutable
+local bindings, conditionals, and acyclic direct calls to Plum
+implementations. After type checking, verification exits with `0` on
+success, `1` when it finds a counterexample, and `2` when it cannot
+proceed or finish.
+
 ### JSON diagnostics
 
 ```sh
