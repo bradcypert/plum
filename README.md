@@ -48,7 +48,7 @@ plum new hello && cd hello && plum run .
 | [Language tour](LANGUAGE.md) | Functions, types, pattern matching, generics, concurrency, and C interop. |
 | [Modules](MODULES.md) | Organize code and add dependencies. |
 | [Running programs](RUNNING.md) | Run and build projects, cross-compile, and try the examples. |
-| [Tooling](TOOLING.md) | Check, test, format, and debug projects. Set up your editor. |
+| [Tooling](TOOLING.md) | Check, test, [verify](TOOLING.md#function-verification), format, and debug projects. Set up your editor. |
 | [Grammar](GRAMMAR.md) | Syntax reference in EBNF. |
 | [API reference](docs/stdlib/) | Standard library signatures and usage. |
 

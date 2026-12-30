@@ -1,0 +1,186 @@
+use typecheck;
+
+// Selector terms are total in SMT. Pattern tests guard their use on the
+// constructor that owns them, both for nested tests and for arm bindings.
+struct PatternMatch { test: String, bindings: Map[String, String] }
+
+let pattern_match
+    (lower: Lowering)
+    (scope: Scope)
+    (ty: typecheck.ITy)
+    (term: String)
+    (pattern: typecheck.TPattern)
+    (state: PatternMatch): PatternMatch
+=
+    match pattern {
+        TPWildcard => state,
+        TPIdent(name, _) => PatternMatch {
+            bindings: Map.insert(state.bindings, name, term),
+            ..state
+        },
+        TPInt(n) => PatternMatch {
+            test: both(state.test, "(= ${term} ${integer_literal(n)})"),
+            ..state
+        },
+        TPBool(b) => PatternMatch {
+            test: both(state.test, "(= ${term} ${b.to_string()})"),
+            ..state
+        },
+        TPStr(text) => PatternMatch {
+            test: both(state.test, "(= ${term} ${string_literal(text)})"),
+            ..state
+        },
+        TPVariant(_, name, parts) => match find_constructor(lower.data, ty, name) {
+            Some(ctor) => {
+                let mut matched = PatternMatch {
+                    test: both(state.test, has_tag(ctor, term)),
+                    ..state
+                };
+                for i in 0..parts.len() {
+                    let field = ctor.fields[i];
+                    matched = pattern_match(
+                        lower,
+                        scope,
+                        field.ty,
+                        project_field(field, term),
+                        parts[i],
+                        matched
+                    );
+                };
+                matched
+            },
+            None => unsupported_pattern(lower, scope, "unsupported variant pattern"),
+        },
+        TPStruct(name, fields) => match find_constructor(lower.data, ty, name) {
+            Some(ctor) => {
+                let mut matched = state;
+                for field in fields {
+                    match Array.find(ctor.fields, |f| f.name == field.name) {
+                        Some(f) => {
+                            matched = pattern_match(
+                                lower,
+                                scope,
+                                f.ty,
+                                project_field(f, term),
+                                field.pattern,
+                                matched
+                            );
+                        },
+                        None => {
+                            matched = unsupported_pattern(
+                                lower,
+                                scope,
+                                "unsupported struct field pattern"
+                            );
+                        },
+                    };
+                };
+                matched
+            },
+            None => unsupported_pattern(lower, scope, "unsupported struct pattern"),
+        },
+        TPOr(alternatives) => lower_pattern_alternatives(
+            lower,
+            scope,
+            ty,
+            term,
+            alternatives,
+            state
+        ),
+        _ => unsupported_pattern(lower, scope, "pattern outside the verification subset"),
+    }
+
+let unsupported_pattern (lower: Lowering) (scope: Scope) (message: String): PatternMatch = {
+    let ignored = unsupported(lower, scope, message);
+    PatternMatch { test: "false", bindings: Map.new(()) }
+}
+
+let find_constructor (data: TypeTable) (ty: typecheck.ITy) (name: String): Option[Constructor] =
+    Option.and_then(
+        datatype(data, ty),
+        |layout| Array.find(layout.constructors, |c| c.name == name)
+    )
+
+let lower_pattern_alternatives
+    (lower: Lowering)
+    (scope: Scope)
+    (ty: typecheck.ITy)
+    (term: String)
+    (patterns: Array[typecheck.TPattern])
+    (state: PatternMatch): PatternMatch
+= {
+    let empty = PatternMatch { test: "true", bindings: Map.new(()) };
+    let alternatives = Array.map(patterns, |pat| pattern_match(lower, scope, ty, term, pat, empty));
+    let mut test = "false";
+    let mut bindings = state.bindings;
+    let names = typecheck.pattern_names(patterns[0], []);
+    for name in names {
+        // The checker guarantees all alternatives bind identical names.
+        let mut value = Option.unwrap_or(
+            Map.get(alternatives[alternatives.len() - 1].bindings, name),
+            "false"
+        );
+        for step in 1..alternatives.len() {
+            let alt = alternatives[alternatives.len() - step - 1];
+            let next = Option.unwrap_or(Map.get(alt.bindings, name), "false");
+            value = "(ite ${alt.test} ${next} ${value})";
+        };
+        bindings = Map.insert(bindings, name, value);
+    };
+    for alt in alternatives {
+        test = "(or ${test} ${alt.test})";
+    };
+    PatternMatch { test: both(state.test, test), bindings: bindings }
+}
+
+let lower_match
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (sort: String)
+    (scrutinee: typecheck.TExpr)
+    (arms: Array[typecheck.TArm]): Value
+= {
+    let subject = lower_expr(lower, scope, path, scrutinee);
+    let ty = typecheck.texpr_ty(scope.subst, scrutinee);
+    let mut remaining = subject.path;
+    let mut selected: Array[Value] = [];
+    for arm in arms {
+        let matched = pattern_match(lower, scope, ty, subject.term, arm.pattern, PatternMatch {
+            test: "true",
+            bindings: scope.env
+        });
+        let arm_scope = Scope { env: matched.bindings, ..scope };
+        let on_match = both(remaining, matched.test);
+        let on_miss = both(remaining, "(not ${matched.test})");
+        match arm.guard {
+            Some(expr) => {
+                let guard = lower_expr(lower, arm_scope, on_match, expr);
+                selected = selected.push(
+                    lower_expr(lower, arm_scope, both(guard.path, guard.term), arm.body)
+                );
+                let falls_through = both(guard.path, "(not ${guard.term})");
+                remaining = emit_term(lower, "Bool", "(or ${on_miss} ${falls_through})");
+            },
+            None => {
+                selected = selected.push(lower_expr(lower, arm_scope, on_match, arm.body));
+                remaining = emit_term(lower, "Bool", on_miss);
+            },
+        };
+    };
+    let covered = checked_path(
+        lower,
+        scope,
+        subject.path,
+        "(not ${remaining})",
+        "match may fall through without an arm"
+    );
+    let mut result = fresh_value(lower, sort);
+    let mut success = "false";
+    for step in 0..selected.len() {
+        let arm = selected[selected.len() - step - 1];
+        result = emit_term(lower, sort, "(ite ${arm.path} ${arm.term} ${result})");
+        success = emit_term(lower, "Bool", "(or ${arm.path} ${success})");
+    };
+    Value { term: result, path: both(covered, success) }
+}

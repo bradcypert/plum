@@ -38,6 +38,7 @@ struct Scope {
 
 struct Lowering {
     session: Session,
+    data: TypeTable,
     active: Array[String],
     definitions: Ref[Array[String]],
     goals: Ref[Array[Goal]],
@@ -60,16 +61,6 @@ let in_range (term: String): String =
 
 let both (a: String) (b: String): String =
     if a == "true" { b } else if b == "true" { a } else { "(and ${a} ${b})" }
-
-let sort_of (ty: typecheck.ITy): Option[String] = match ty {
-    ITInt => Some("Int"),
-    ITBool => Some("Bool"),
-    ITUnit => Some("PlumUnit"),
-    _ => None,
-}
-
-let scalar_domain (ty: typecheck.ITy) (term: String): String =
-    if ty == ITInt { in_range(term) } else { "true" }
 
 let reject (lower: Lowering) (result: Verification): Value = {
     if Option.is_none(lower.problem.get()) { lower.problem.set(Some(result)) };
@@ -189,7 +180,7 @@ let lower_expr
     if Option.is_some(lower.problem.get()) { Value { term: "false", path: "false" } }
     else {
         let ty = typecheck.texpr_ty(scope.subst, expr);
-        match sort_of(ty) {
+        match sort_of(lower.data, ty) {
             None => unsupported(
                 lower,
                 scope,
@@ -198,7 +189,20 @@ let lower_expr
             Some(sort) => match expr.node {
                 TInt(n) => Value { term: integer_literal(n), path: path },
                 TBool(b) => Value { term: b.to_string(), path: path },
+                TStr(text) => Value { term: string_literal(text), path: path },
                 TUnitLit => Value { term: "plum_unit", path: path },
+                TStructLit(name, fields, spread) => lower_record(
+                    lower,
+                    scope,
+                    path,
+                    ty,
+                    name,
+                    fields,
+                    spread
+                ),
+                TFieldGet(base, name) => lower_field(lower, scope, path, base, name),
+                TVariantNew(_, name, args) => lower_constructor(lower, scope, path, ty, name, args),
+                TMatch(subject, arms) => lower_match(lower, scope, path, sort, subject, arms),
                 TIdent(name) => match Map.get(scope.env, name) {
                     Some(term) => Value { term: term, path: path },
                     None => unsupported(lower, scope, "unresolved local ${name}"),
@@ -354,8 +358,8 @@ let instantiate_call
 
         // Each call gets a fresh result. The verified contract supplies its
         // range, the definedness of the postconditions, and their truth.
-        let term = fresh_value(lower, Option.unwrap_or(sort_of(callee.ret), "Int"));
-        success = both(success, scalar_domain(callee.ret, term));
+        let term = fresh_value(lower, Option.unwrap_or(sort_of(lower.data, callee.ret), "Int"));
+        success = both(success, valid_value(lower.data, callee.ret, term));
         let ensures_scope = Scope {
             env: Map.insert(bindings, "result", term),
             arithmetic: "arithmetic in postcondition of ${name}",
@@ -449,6 +453,7 @@ let solve (input: String): Result[String, String] =
     }
 
 let query_counterexample
+    (data: TypeTable)
     (query: String)
     (params: Array[typecheck.TParam])
     (names: Array[String])
@@ -464,7 +469,7 @@ let query_counterexample
                 if model_token(tokens, 0) != "sat" || model_token(tokens, 1) != "(" {
                     Unverified(goal.site, "Z3 did not return a counterexample model")
                 } else {
-                    match model_values(tokens, params, 0, 2, []) {
+                    match model_values(data, tokens, params, 0, 2, []) {
                         Some(values) => Counterexample(goal.site, goal.label, values),
                         None => Counterexample(goal.site, goal.label, [output]),
                     }
@@ -474,6 +479,7 @@ let query_counterexample
     }
 
 let check_goals
+    (data: TypeTable)
     (script: String)
     (params: Array[typecheck.TParam])
     (names: Array[String])
@@ -485,12 +491,18 @@ let check_goals
         let goal = goals[i];
         let query = script.concat("(assert ${goal.condition})\n(check-sat)\n");
         match solve(query) {
-            Ok("sat") if !goal.feasibility => query_counterexample(query, params, names, goal),
+            Ok("sat") if !goal.feasibility => query_counterexample(
+                data,
+                query,
+                params,
+                names,
+                goal
+            ),
             Ok("unsat") if goal.feasibility => Unverified(
                 goal.site,
                 "contradictory require clauses"
             ),
-            Ok("sat") | Ok("unsat") => check_goals(script, params, names, goals, i + 1),
+            Ok("sat") | Ok("unsat") => check_goals(data, script, params, names, goals, i + 1),
             Ok("unknown") | Ok("timeout") => Unverified(
                 goal.site,
                 "Z3 could not decide: ${goal.label}"
@@ -518,6 +530,11 @@ let verify_body
 = {
     let lower = Lowering {
         session: session,
+        data: TypeTable {
+            ctx: session.types,
+            layouts: ref(Map.new(())),
+            declarations: ref([])
+        },
         active: active,
         definitions: ref([]),
         goals: ref([]),
@@ -531,12 +548,12 @@ let verify_body
     for i in 0..params.len() {
         let param = params[i];
         let name = arg_symbol(i);
-        match sort_of(param.ty) {
+        match sort_of(lower.data, param.ty) {
             Some(sort) => {
                 env = Map.insert(env, param.name, name);
                 names = names.push(name);
                 declarations = declarations.push("(declare-const ${name} ${sort})");
-                let valid = scalar_domain(param.ty, name);
+                let valid = valid_value(lower.data, param.ty, name);
                 if valid != "true" {
                     declarations = declarations.push("(assert ${valid})");
                 };
@@ -600,9 +617,12 @@ let verify_body
     match lower.problem.get() {
         Some(failure) => failure,
         None => {
-            let lines = Array.concat(declarations, lower.definitions.get());
+            let lines = Array.concat(
+                Array.concat(lower.data.declarations.get(), declarations),
+                lower.definitions.get()
+            );
             let script = smt_prelude().concat(Array.join(lines, "\n")).concat("\n");
-            check_goals(script, params, names, lower.goals.get(), 0)
+            check_goals(lower.data, script, params, names, lower.goals.get(), 0)
         },
     }
 }

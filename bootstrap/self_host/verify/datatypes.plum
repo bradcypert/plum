@@ -1,0 +1,290 @@
+// Each concrete aggregate type gets an SMT datatype with private symbols.
+// Only the verifier's supported types can take part in the data model.
+use parser;
+use typecheck;
+
+struct DataField {
+    name: String,
+    selector: String,
+    ty: typecheck.ITy,
+    sort: String
+}
+
+struct Constructor {
+    name: String,
+    symbol: String,
+    fields: Array[DataField]
+}
+
+struct Datatype {
+    name: String,
+    sort: String,
+    record: Bool,
+    constructors: Array[Constructor]
+}
+
+struct TypeTable {
+    ctx: typecheck.TyContext,
+    layouts: Ref[Map[typecheck.ITy, Datatype]],
+    declarations: Ref[Array[String]]
+}
+
+struct TypeAncestor { name: String, size: Int }
+
+let prelude_type (name: String): String = parser.qualify_type(parser.PRELUDE_MODULE(()), name)
+
+let datatype (table: TypeTable) (ty: typecheck.ITy): Option[Datatype] =
+    Map.get(table.layouts.get(), ty)
+
+let sort_of (table: TypeTable) (ty: typecheck.ITy): Option[String] =
+    register_sort(table, ty, [])
+
+let register_sort
+    (table: TypeTable)
+    (ty: typecheck.ITy)
+    (active: Array[TypeAncestor]): Option[String]
+=
+    match ty {
+        ITInt => Some("Int"),
+        ITBool => Some("Bool"),
+        ITStr => Some("String"),
+        ITUnit => Some("PlumUnit"),
+        ITStruct(name, args) if !typecheck.ctx_is_handle(table.ctx, name) =>
+            register_datatype(table, ty, name, args, true, active),
+        ITEnum(name, args) if name == prelude_type("Option") || name == prelude_type("Result") =>
+            register_datatype(table, ty, name, args, false, active),
+        _ => None,
+    }
+
+let register_datatype
+    (table: TypeTable)
+    (ty: typecheck.ITy)
+    (name: String)
+    (args: Array[typecheck.ITy])
+    (record: Bool)
+    (active: Array[TypeAncestor]): Option[String]
+= {
+    let size = typecheck.render_ty(ty).len();
+    match datatype(table, ty) {
+        Some(layout) => Some(layout.sort),
+        // A nested Box[Box[Int]] descends to a smaller instance. In a
+        // recursive declaration the same nominal type can keep expanding.
+        None if Array.any(active, |parent| parent.name == name && parent.size <= size) => None,
+        None => {
+            let next = active.push(TypeAncestor { name: name, size: size });
+            let tags = if record { [name] } else {
+                Option.unwrap_or(typecheck.ctx_enum_tags(table.ctx, name), [])
+            };
+            let mut shapes: Array[Constructor] = [];
+            let mut supported = true;
+            for tag in tags {
+                let generics = if record { typecheck.ctx_struct_generics(table.ctx, name) }
+                else { typecheck.ctx_variant_generics(table.ctx, name, tag) };
+                let templates = if record { typecheck.ctx_field_types(table.ctx, name) }
+                else { typecheck.ctx_variant_payload(table.ctx, name, tag) };
+                let fields = if record { typecheck.ctx_field_names(table.ctx, name) } else { [] };
+                let mut payload: Array[DataField] = [];
+                for i in 0..templates.len() {
+                    let field_ty = typecheck.instantiate_template(generics, args, templates[i]);
+                    match register_sort(table, field_ty, next) {
+                        Some(sort) => {
+                            let field = if record { fields[i] } else { "" };
+                            payload = payload.push(DataField {
+                                name: field,
+                                selector: "",
+                                ty: field_ty,
+                                sort: sort
+                            });
+                        },
+                        None => {
+                            supported = false;
+                        },
+                    };
+                };
+                shapes = shapes.push(Constructor {
+                    name: tag,
+                    symbol: "",
+                    fields: payload
+                });
+            };
+            if !supported || Array.is_empty(shapes) { None }
+            else { Some(emit_datatype(table, ty, name, record, shapes)) }
+        },
+    }
+}
+
+let emit_datatype
+    (table: TypeTable)
+    (ty: typecheck.ITy)
+    (name: String)
+    (record: Bool)
+    (shapes: Array[Constructor]): String
+= {
+    let sort = "PlumData${Map.len(table.layouts.get())}";
+    let mut constructors = [];
+    let mut declarations = [];
+    for i in 0..shapes.len() {
+        let symbol = "${sort}_c${i}";
+        let mut fields = [];
+        let mut args = [];
+        for j in 0..shapes[i].fields.len() {
+            let field = shapes[i].fields[j];
+            let selector = "${symbol}_f${j}";
+            fields = fields.push(DataField { selector: selector, ..field });
+            args = args.push("(${selector} ${field.sort})");
+        };
+        constructors = constructors.push(Constructor {
+            symbol: symbol,
+            fields: fields,
+            ..shapes[i]
+        });
+        declarations = declarations.push(smt_apply(symbol, args, true));
+    };
+    let layout = Datatype {
+        name: parser.display_type_name(name),
+        sort: sort,
+        record: record,
+        constructors: constructors
+    };
+    table.layouts.set(Map.insert(table.layouts.get(), ty, layout));
+    let declaration = "(declare-datatype ${sort} (${Array.join(declarations, " ")}))";
+    let valid = "(define-fun ${sort}_valid ((record_value ${sort})) Bool ${valid_datatype(table, layout)})";
+    table.declarations.set(table.declarations.get().push(declaration).push(valid));
+    sort
+}
+
+let smt_apply (name: String) (args: Array[String]) (parenthesize_empty: Bool): String =
+    if Array.is_empty(args) {
+        if parenthesize_empty { "(${name})" } else { name }
+    } else { "(${name} ${Array.join(args, " ")})" }
+
+let has_tag (ctor: Constructor) (term: String): String = "((_ is ${ctor.symbol}) ${term})"
+
+let project_field (field: DataField) (term: String): String = "(${field.selector} ${term})"
+
+let valid_value (table: TypeTable) (ty: typecheck.ITy) (term: String): String =
+    if ty == ITInt { in_range(term) }
+    else if ty == ITStr {
+        // The string encoding maps one Plum byte to one SMT character.
+        "(str.in_re ${term} (re.* (re.range \"\\u{0}\" \"\\u{ff}\")))"
+    } else {
+        match datatype(table, ty) {
+            Some(layout) => "(${layout.sort}_valid ${term})",
+            None => "true",
+        }
+    }
+
+// Restrict each field to its Plum domain wherever an arbitrary aggregate
+// enters a proof. Selectors of inactive variants are irrelevant.
+let valid_datatype (table: TypeTable) (layout: Datatype): String = {
+    let mut domain = "true";
+    for ctor in layout.constructors {
+        let mut fields = "true";
+        for field in ctor.fields {
+            fields = both(
+                fields,
+                valid_value(table, field.ty, project_field(field, "record_value"))
+            );
+        };
+        if fields != "true" {
+            domain = both(domain, "(=> ${has_tag(ctor, "record_value")} ${fields})");
+        };
+    };
+    domain
+}
+
+// Encode bytes injectively into SMT strings. Verification supports string
+// literals and equality, without interpreting Unicode or string operations.
+let string_literal (text: String): String = {
+    let bytes = Bytes.to_array(text.as_bytes());
+    let encoded = Array.map(bytes, |byte| "\\u{${byte.to_hex()}}");
+    "\"".concat(Array.join(encoded, "")).concat("\"")
+}
+
+let lower_constructor
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (ty: typecheck.ITy)
+    (name: String)
+    (args: Array[typecheck.TExpr]): Value
+=
+    match find_constructor(lower.data, ty, name) {
+        Some(ctor) if ctor.fields.len() == args.len() => {
+            let mut next = path;
+            let mut terms = [];
+            for arg in args {
+                let value = lower_expr(lower, scope, next, arg);
+                terms = terms.push(value.term);
+                next = value.path;
+            };
+            Value { term: smt_apply(ctor.symbol, terms, false), path: next }
+        },
+        _ => unsupported(lower, scope, "unsupported variant constructor"),
+    }
+
+let lower_record
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (ty: typecheck.ITy)
+    (name: String)
+    (fields: Array[typecheck.TFieldInit])
+    (spread: Option[typecheck.TExpr]): Value
+=
+    match find_constructor(lower.data, ty, name) {
+        Some(ctor) => {
+            // Match the backend's evaluation order: explicit fields in
+            // source order, then the base. The constructor uses layout order.
+            let mut next = path;
+            let mut terms: Map[String, String] = Map.new(());
+            for field in fields {
+                let value = lower_expr(lower, scope, next, field.value);
+                terms = Map.insert(terms, field.name, value.term);
+                next = value.path;
+            };
+            match spread {
+                Some(expr) => {
+                    let base = lower_expr(lower, scope, next, expr);
+                    next = base.path;
+                    for field in ctor.fields {
+                        if Option.is_none(Map.get(terms, field.name)) {
+                            terms = Map.insert(terms, field.name, project_field(field, base.term));
+                        };
+                    };
+                },
+                None => (),
+            };
+            if Array.any(ctor.fields, |field| Option.is_none(Map.get(terms, field.name))) {
+                unsupported(lower, scope, "struct constructor is missing a field")
+            } else {
+                let args = Array.map(
+                    ctor.fields,
+                    |field| Option.unwrap_or(Map.get(terms, field.name), "false")
+                );
+                Value { term: smt_apply(ctor.symbol, args, false), path: next }
+            }
+        },
+        None => unsupported(lower, scope, "unsupported struct constructor"),
+    }
+
+let lower_field
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (expr: typecheck.TExpr)
+    (name: String): Value
+= {
+    let receiver = lower_expr(lower, scope, path, expr);
+    let ty = typecheck.texpr_ty(scope.subst, expr);
+    match datatype(lower.data, ty) {
+        Some(layout) if layout.record => match Array.find(
+            layout.constructors[0].fields,
+            |f| f.name == name
+        ) {
+            Some(field) => Value { term: project_field(field, receiver.term), path: receiver.path },
+            None => unsupported(lower, scope, "unsupported struct field ${name}"),
+        },
+        _ => unsupported(lower, scope, "expected a verified struct for field access"),
+    }
+}

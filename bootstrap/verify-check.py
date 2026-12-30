@@ -231,7 +231,108 @@ let caller (n: Int): Int
         check_command(plum, project + ["number.increment"], 0, "verified number.increment")
         check_command(plum, project + ["missing"], 2, "no function named missing")
         check_command(plum, ["verify"], 2, "usage: plum verify <file-or-project> --function <name>")
-    print("verify-check: checked arithmetic, modular calls, counterexamples, and CLI checks passed")
+        withdraw = Path(__file__).resolve().parents[1] / "examples/contracts/main.plum"
+        check_command(plum, ["verify", str(withdraw.parent), "--function", "withdraw"], 0, "verified withdraw")
+        unguarded = withdraw.read_text(encoding="utf-8").replace(
+            '    require amount <= account.balance : "insufficient funds"\n', ""
+        )
+        check(
+            plum, source, unguarded, "withdraw", 1,
+            "withdraw: checked arithmetic in function body",
+            "counterexample: account = Account { balance: ",
+        )
+        check(
+            plum, source, """struct Pair[T] { first: T, second: Bool }
+let update (p: Pair[Int]) (n: Int): Pair[Int]
+    ensure result.first == n && result.second == p.second
+= Pair { first: n, ..p }
+let call_update (flag: Bool) (n: Int): Int
+    ensure result == n
+= match update(Pair { second: flag, first: 0 }, n) {
+    Pair { first: value, second: _ } => value,
+}
+""", "call_update", 0, "verified call_update",
+        )
+        check(
+            plum, source, """let pick (n: Int): Option[Int]
+    ensure match result { Some(value) => value >= 0, None => n < 0 }
+= if n >= 0 { Some(n) } else { None }
+let read (n: Int): Int
+    ensure result >= 0
+= match pick(n) { Some(value) => value, None => 0 }
+""", "read", 0, "verified read",
+        )
+        check(
+            plum, source, """let guarded (value: Option[Int]): Int
+    ensure result == 0
+= match value {
+    Some(n) if n != 0 => 0 / n,
+    Some(_) => 0,
+    None => 0,
+}
+""", "guarded", 0, "verified guarded",
+        )
+        check(
+            plum, source, """let unsafe_guard (value: Option[Int]): Int
+= match value {
+    Some(n) if 0 / n == 0 => n,
+    Some(_) => 0,
+    None => 0,
+}
+""", "unsafe_guard", 1, "checked arithmetic in function body", "counterexample: value = Some(0)",
+        )
+        # Scalar matches can type-check without being exhaustive. The
+        # verifier must find the missing path; newer compilers already
+        # reject corresponding missing arms for Option and Result.
+        check(
+            plum, source, """let missing_arm (value: Int): Int
+= match value { 0 => 0 }
+""", "missing_arm", 1, "match may fall through without an arm", "counterexample: value = ",
+        )
+        check(
+            plum, source, """let status (n: Int): Result[Int, String]
+    ensure match result {
+        Ok(value) => value == n && n >= 0,
+        Err(message) => n < 0 && message == "invalid π",
+    }
+= if n >= 0 { Ok(n) } else { Err("invalid π") }
+let read (n: Int): Int
+    ensure result >= 0
+= match status(n) { Ok(value) => value, Err(_) => 0 }
+""", "read", 0, "verified read",
+        )
+        check(
+            plum, source, r"""let literal (s: String): Bool
+    require s == "a\x00\\\"π"
+    ensure result
+= match s { "a\x00\\\"π" => true, _ => false }
+""",
+            "literal", 0, "verified literal",
+        )
+        check(
+            plum, source, """let merge (value: Result[Int, Int]): Int
+    ensure result == match value { Ok(n) => n, Err(n) => n }
+= match value { Ok(n) | Err(n) => n }
+""", "merge", 0, "verified merge",
+        )
+        check(
+            plum, source, """let nonnegative (value: Result[Option[Int], Bool]): Int
+    ensure result >= 0
+= match value { Ok(Some(n)) => n, Ok(None) => 0, Err(_) => 0 }
+""", "nonnegative", 1, "counterexample: value = Ok(Some(-",
+        )
+        check(
+            plum, source, """let make (value: Bool): Option[Unit]
+    ensure match result { Some(()) => true, None => false }
+= Some(())
+""", "make", 0, "verified make",
+        )
+        check(
+            plum, source, """struct Loop { next: Option[Loop] }
+let recursive_value (value: Loop): Bool = true
+""", "recursive_value", 2, "unsupported verification parameter type Loop",
+        )
+    print("verify-check: arithmetic, calls, structs, Option, Result, match, and CLI checks passed")
 
 
 if __name__ == "__main__":

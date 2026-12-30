@@ -7762,6 +7762,13 @@ let bind_pattern_ty
             state: state,
             pattern: TPBool(v)
         },
+        // Unit has one inhabitant, so its pattern needs no runtime test.
+        PTuple(elems, _) if Array.is_empty(elems) => BindResult {
+            env: env,
+            subst: unify_pattern_type(scope, state, acc, scrutinee_ty, ITUnit, pattern),
+            state: state,
+            pattern: TPWildcard
+        },
         PTuple(elems, _) => bind_tuple_pattern(
             scope,
             state,
