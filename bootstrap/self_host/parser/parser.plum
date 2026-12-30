@@ -324,6 +324,16 @@ pub enum ParamNode {
     ParamPatternTy(PPattern, Option[Ty], Option[ExprSpan]),
 }
 
+pub enum ContractKind { Require, Ensure }
+
+pub struct ContractSource {
+    pub kind: ContractKind,
+    pub span: Option[ExprSpan],
+    pub message: Option[String],
+    // The generated statement in the outer block of the lowered body.
+    pub statement: Int
+}
+
 pub struct LetDefNode {
     pub name: String,
     pub c_export: Bool,
@@ -332,6 +342,7 @@ pub struct LetDefNode {
     pub ret_ty: Option[Ty],
     pub return_annotation_span: Option[ExprSpan],
     pub body: PExpr,
+    pub contracts: Array[ContractSource],
     // The source expression before contract lowering inserts synthetic nodes.
     pub body_start: Int,
     pub body_end: Int
@@ -1184,6 +1195,10 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
         clauses_r.ensures,
         body_r.value
     );
+    let contracts = if Array.is_empty(clauses_r.requires) && Array.is_empty(clauses_r.ensures) {
+        []
+    }
+    else { Array.map(Array.concat(clauses_r.requires, clauses_r.ensures), |c| c.source) };
     LetDefResult {
         value: LetDefNode {
             name: name_r.value,
@@ -1193,6 +1208,7 @@ let parse_let_def (tokens: Array[lexer.Token]) (pos: Int): LetDefResult = {
             ret_ty: ret_r.value,
             return_annotation_span: return_annotation_span,
             body: final_body,
+            contracts: contracts,
             body_start: offset_at(eq_pos),
             body_end: end_offset_at(body_r.next_pos - 1)
         },
@@ -1219,7 +1235,7 @@ let parse_params_acc (tokens: Array[lexer.Token]) (pos: Int) (acc: Array[ParamNo
         _ => ParamsResult { value: acc, next_pos: pos },
     }
 
-struct ContractClause { cond: PExpr, message: Option[String] }
+struct ContractClause { cond: PExpr, source: ContractSource }
 
 struct ContractClausesResult {
     requires: Array[ContractClause],
@@ -1228,8 +1244,15 @@ struct ContractClausesResult {
 }
 
 let parse_contract_clauses (tokens: Array[lexer.Token]) (pos: Int): ContractClausesResult = {
-    let req_r = parse_contract_clause_list(tokens, pos, "require", []);
-    let ens_r = parse_contract_clause_list(tokens, req_r.next_pos, "ensure", []);
+    let req_r = parse_contract_clause_list(tokens, pos, Require, 0, []);
+    // The synthetic `let result` follows the requirements and precedes the ensures.
+    let ens_r = parse_contract_clause_list(
+        tokens,
+        req_r.next_pos,
+        Ensure,
+        req_r.value.len() + 1,
+        []
+    );
     if peek_is_contextual_kw(tokens, ens_r.next_pos, "require") {
         fail("'require' clauses must all come before any 'ensure' clauses");
     };
@@ -1245,9 +1268,14 @@ struct ClauseListResult { value: Array[ContractClause], next_pos: Int }
 let parse_contract_clause_list
     (tokens: Array[lexer.Token])
     (pos: Int)
-    (keyword: String)
+    (kind: ContractKind)
+    (first_statement: Int)
     (acc: Array[ContractClause]): ClauseListResult
-=
+= {
+    let keyword = match kind {
+        Require => "require",
+        Ensure => "ensure"
+    };
     if !peek_is_contextual_kw(tokens, pos, keyword) {
         ClauseListResult { value: acc, next_pos: pos }
     }
@@ -1258,13 +1286,19 @@ let parse_contract_clause_list
             let s = expect_str_tok(tokens, colon_bump.next_pos);
             MsgResult { value: Some(s.text), next_pos: s.next_pos }
         } else { MsgResult { value: None, next_pos: colon_bump.next_pos } };
-        parse_contract_clause_list(
-            tokens,
-            msg_r.next_pos,
-            keyword,
-            acc.push(ContractClause { cond: cond_r.value, message: msg_r.value })
-        )
+        parse_contract_clause_list(tokens, msg_r.next_pos, kind, first_statement, acc.push(
+            ContractClause {
+                cond: cond_r.value,
+                source: ContractSource {
+                    kind: kind,
+                    span: source_span(pos, msg_r.next_pos),
+                    message: msg_r.value,
+                    statement: first_statement + acc.len()
+                }
+            }
+        ))
     }
+}
 
 struct MsgResult { value: Option[String], next_pos: Int }
 
@@ -1291,10 +1325,7 @@ let desugar_contracts
             ) {
                 fail("a function with 'ensure' clauses can't have a parameter named 'result'");
             };
-        let require_stmts = Array.map(
-            requires,
-            |c| SExpr(contract_check_call("__contract_require", "precondition failed", c))
-        );
+        let require_stmts = Array.map(requires, contract_check_stmt);
         if Array.is_empty(ensures) {
             EBlock(PBlock {
                 stmts: require_stmts,
@@ -1306,10 +1337,7 @@ let desugar_contracts
             })
         } else {
             let with_let = require_stmts.push(SLet(false, PIdent("result", 0 - 1), None, raw_body));
-            let ensure_stmts = Array.map(
-                ensures,
-                |c| SExpr(contract_check_call("__contract_ensure", "postcondition failed", c))
-            );
+            let ensure_stmts = Array.map(ensures, contract_check_stmt);
             EBlock(PBlock {
                 stmts: Array.concat(with_let, ensure_stmts),
                 tail: Some(EIdent("result", 0 - 1)),
@@ -1321,17 +1349,26 @@ let desugar_contracts
         }
     }
 
-let contract_check_call (callee: String) (base_msg: String) (clause: ContractClause): PExpr = {
-    let msg = match clause.message {
+pub let contract_check_name (kind: ContractKind): String = match kind {
+    Require => "__contract_require",
+    Ensure => "__contract_ensure",
+}
+
+let contract_check_stmt (clause: ContractClause): PStmt = {
+    let base_msg = match clause.source.kind {
+        Require => "precondition failed",
+        Ensure => "postcondition failed",
+    };
+    let msg = match clause.source.message {
         Some(m) => base_msg.concat(": ").concat(m),
         None => base_msg
     };
-    call_expr(
-        EIdent(callee, 0 - 1),
+    SExpr(call_expr(
+        EIdent(contract_check_name(clause.source.kind), 0 - 1),
         [unlocated_argument(clause.cond), unlocated_argument(EStr(msg))],
         None,
         -1
-    )
+    ))
 }
 
 // --- Params ---

@@ -264,6 +264,20 @@ pub let texpr_ty (subst: Subst) (e: TExpr): ITy = subst_apply(subst, e.ty)
 // substitution needed to read those types.
 pub struct TParam { pub name: String, pub ty: ITy }
 
+pub struct TContractClause {
+    pub source: parser.ContractSource,
+    pub check: TExpr
+}
+
+// The condition shares the function body's substitution. Keep the resolved
+// call so consumers can distinguish a prelude check from a shadowed name.
+pub let contract_condition (clause: TContractClause): Option[TExpr] = match clause.check.node {
+    TFnCall(module, name, args, _) if module == parser.PRELUDE_MODULE(())
+        && name == parser.contract_check_name(clause.source.kind)
+        && args.len() == 2 => Some(args[0]),
+    _ => None,
+}
+
 // `generics` are the function's own declared type parameters, by name
 // and in declared order. A backend that monomorphizes needs them to
 // know WHAT to substitute; `TFnCall`'s type arguments say what to
@@ -286,6 +300,7 @@ pub struct TFn {
     pub params: Array[TParam],
     pub ret: ITy,
     pub body: TExpr,
+    pub contracts: Array[TContractClause],
     pub subst: Subst
 }
 

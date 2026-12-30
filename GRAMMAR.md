@@ -123,13 +123,12 @@ words, recognized only in this one grammar slot (the only other legal
 token there is `=`), so `let require = 5` elsewhere is still ordinary,
 valid Plum. A function with an `ensure` clause can't declare a
 parameter literally named `result` (rejected at parse time; the
-postcondition needs that name for the return value). Both clause kinds
-desugar entirely at parse time into ordinary `assert`-shaped calls
-(`plum-types`/`plum-ir` never see a contract as such). See DESIGN.md
-for the exact rewrite and its one real trade-off: `ensure` clauses cost
-that function's own tail-call-optimization, since a postcondition has
-to intercept the return value before returning it; `require` alone does
-not.
+postcondition needs that name for the return value). The parser lowers
+both clause kinds to ordinary `assert`-shaped calls and records their
+source spans. The type checker retains the clauses with their typed
+checks. An `ensure` prevents tail-call optimization for the function
+because the postcondition needs to inspect the result before it is
+returned. A `require` runs on entry and allows tail-call optimization.
 
 ### Struct and enum declarations
 
