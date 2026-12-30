@@ -4465,8 +4465,8 @@ let cg_handle_conv
     (args: Array[typecheck.TExpr])
     (ret: CgTy): Option[Emit]
 =
-    if !typecheck.ctx_is_handle(p.ctx, cg_handle_owner(name)) { None }
-    else if cg_ends_with(name, ".from_raw") && args.len() == 1 {
+    if args.len() != 1 || !cg_is_handle_conversion(p.ctx, name) { None }
+    else if cg_ends_with(name, ".from_raw") {
         let a = cg_expr(p, env, n, args[0]);
         let cell = cg_reg(a.n);
         // Registered as LIVE the moment it exists, so a panic between
@@ -4486,7 +4486,7 @@ let cg_handle_conv
             ty: ret,
             n: a.n + 1
         })
-    } else if cg_ends_with(name, ".raw") && args.len() == 1 {
+    } else {
         // A BORROW: the number is read out and the cell keeps its
         // reference. Nothing is released here, because the caller still
         // owns the handle -- reading the number does not consume it.
@@ -4501,7 +4501,7 @@ let cg_handle_conv
             ty: ret,
             n: a.n + 1
         })
-    } else { None }
+    }
 
 // The type name in front of `.from_raw` / `.raw`, or "" for a call that
 // is neither.
@@ -4510,6 +4510,24 @@ let cg_handle_owner (name: String): String =
         None => "",
         Some(i) => String.slice(name, 0, i),
     }
+
+// Source verification must skip calls whose executable implementation is
+// supplied by the backend. The prelude also has specializations outside the
+// runtime-symbol table below.
+pub let cg_call_uses_plum_body
+    (ctx: typecheck.TyContext)
+    (module_name: String)
+    (name: String)
+    (arity: Int): Bool
+=
+    module_name != "<prelude>" && Option.is_none(cg_runtime_fn(module_name, name))
+        && !(arity == 1 && (cg_raw_retag(name) || cg_is_handle_conversion(ctx, name)))
+
+let cg_raw_retag (name: String): Bool = name == "bytes_of_str_raw" || name == "str_of_bytes_raw"
+
+let cg_is_handle_conversion (ctx: typecheck.TyContext) (name: String): Bool =
+    typecheck.ctx_is_handle(ctx, cg_handle_owner(name))
+        && (cg_ends_with(name, ".from_raw") || cg_ends_with(name, ".raw"))
 
 let cg_ends_with (s: String) (suffix: String): Bool = s.ends_with(suffix)
 
@@ -4585,7 +4603,7 @@ let cg_fn_call
 =
     // Path and treefs also declare the private Bytes-to-String primitive.
     // Match the runtime's existing name-based dispatch for these retags.
-    if (name == "bytes_of_str_raw" || name == "str_of_bytes_raw") && args.len() == 1 {
+    if cg_raw_retag(name) && args.len() == 1 {
         cg_leaf_tail(p, tail, cg_retag_owned(p, env, n, args[0], ret))
     } else if name == "bytes_at_raw" && args.len() == 2 {
         // Keep a temporary owner when evaluating the index can invalidate

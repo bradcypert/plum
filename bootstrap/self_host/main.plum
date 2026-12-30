@@ -69,6 +69,7 @@ use buildcache;
 use buildmode;
 use freestanding;
 use compiler_metadata;
+use verify;
 
 // `query <project> <path> <line> <col>` -- what is the type of the
 // identifier at that position?
@@ -5902,6 +5903,59 @@ let is_position_command (cmd: String) (argc: Int): Bool =
     if cmd == "references" { argc >= 6 }
     else { argc >= 5 && (cmd == "query" || cmd == "locals" || cmd == "members") }
 
+let print_verification_issue (site: verify.Site) (message: String): Unit = {
+    let location = if site.offset < 0 { "" }
+    else {
+        match source_read_path(site.path) {
+            Ok(source) => {
+                let position = lexer.line_col(source, site.offset);
+                "${site.path}:${position.line}:${position.col}: "
+            },
+            Err(_) => "",
+        }
+    };
+    Os.write_stderr("${location}${site.owner}: ${message}\n")
+}
+
+let cmd_verify (argv: Array[String]): Unit = {
+    if argv.len() != 3 || argv[2] == "" {
+        Os.write_stderr("usage: plum __verify_function <file> <function>\n");
+        Os.exit_with(2)
+    };
+    let path = argv[1];
+    let name = argv[2];
+    let program = typecheck.typed_program(
+        codegen.cg_with_prelude(parser.ProgramNode { items: collect_project(path) })
+    );
+    let matches = Array.filter(
+        program.functions,
+        |defn| defn.module != parser.PRELUDE_MODULE(())
+            && verify.qualified_name(defn.module, defn.name) == name
+    );
+    if matches.len() != 1 {
+        let message = if Array.is_empty(matches) { "no function named" } else {
+            "ambiguous function name"
+        };
+        Os.write_stderr("plum verify: ${message} ${name}\n");
+        Os.exit_with(2)
+    };
+    match verify.verify_function(program.ctx, matches[0]) {
+        Verified => println("verified ${name}"),
+        Counterexample(site, label, values) => {
+            print_verification_issue(site, label);
+            let inputs = if Array.is_empty(values) { "no inputs" } else {
+                Array.join(values, ", ")
+            };
+            Os.write_stderr("counterexample: ${inputs}\n");
+            Os.exit_with(1)
+        },
+        Unverified(site, error) => {
+            print_verification_issue(site, error);
+            Os.exit_with(2)
+        },
+    }
+}
+
 let main (): Unit = {
     buildcache.configure_profile(());
     let native_args = args();
@@ -5999,6 +6053,8 @@ let main (): Unit = {
         else { cmd_doc(argv[1], out, html, home, with_deps) }
     } else if argv[0] == "link" {
         link_freestanding(argv);
+    } else if argv.len() >= 1 && argv[0] == "__verify_function" {
+        cmd_verify(argv);
     } else if argv.len() < 2 {
         usage(());
     } else if is_position_command(argv[0], argv.len()) {

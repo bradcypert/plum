@@ -1,0 +1,510 @@
+// Verify a single typed function with Z3. Keep SMT identifiers independent of
+// source names, which may shadow each other or have a meaning in SMT-LIB.
+use parser;
+use typecheck;
+use Process;
+use codegen;
+
+pub struct Site {
+    pub path: String,
+    pub offset: Int,
+    pub owner: String
+}
+
+pub enum Verification {
+    Verified,
+    Counterexample(Site, String, Array[String]),
+    Unverified(Site, String),
+}
+
+// The path includes only successful evaluation up to this value. Each
+// checked operation records its obligation before constraining the path.
+struct Value { term: String, path: String }
+
+struct Scope {
+    env: Map[String, String],
+    subst: typecheck.Subst,
+    site: Site,
+    arithmetic: String,
+}
+
+struct Lowering {
+    definitions: Ref[Array[String]],
+    goals: Ref[Array[Goal]],
+    problem: Ref[Option[Verification]]
+}
+
+struct Goal {
+    condition: String,
+    site: Site,
+    label: String,
+    feasibility: Bool
+}
+
+let min_int (): String = "(- 9223372036854775808)"
+
+let max_int (): String = "9223372036854775807"
+
+let in_range (term: String): String =
+    "(and (<= ${min_int()} ${term}) (<= ${term} ${max_int()}))"
+
+let both (a: String) (b: String): String =
+    if a == "true" { b } else if b == "true" { a } else { "(and ${a} ${b})" }
+
+let sort_of (ty: typecheck.ITy): Option[String] = match ty {
+    ITInt => Some("Int"),
+    ITBool => Some("Bool"),
+    ITUnit => Some("PlumUnit"),
+    _ => None,
+}
+
+let scalar_domain (ty: typecheck.ITy) (term: String): String =
+    if ty == ITInt { in_range(term) } else { "true" }
+
+let reject (lower: Lowering) (result: Verification): Value = {
+    if Option.is_none(lower.problem.get()) { lower.problem.set(Some(result)) };
+    Value { term: "false", path: "false" }
+}
+
+let unsupported (lower: Lowering) (scope: Scope) (message: String): Value =
+    reject(lower, Unverified(scope.site, message))
+
+let smt_name (lower: Lowering): String = "v${lower.definitions.get().len()}"
+
+let emit_term (lower: Lowering) (sort: String) (term: String): String = {
+    let name = smt_name(lower);
+    lower.definitions.set(lower.definitions.get().push("(define-fun ${name} () ${sort} ${term})"));
+    name
+}
+
+let fresh_value (lower: Lowering) (sort: String): String = {
+    let name = smt_name(lower);
+    lower.definitions.set(lower.definitions.get().push("(declare-const ${name} ${sort})"));
+    name
+}
+
+let at_offset (scope: Scope) (offset: Int): Scope =
+    if offset < 0 { scope }
+    else { Scope { site: Site { offset: offset, ..scope.site }, ..scope } }
+
+let checked_path
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (claim: String)
+    (label: String): String
+= {
+    if claim != "true" {
+        lower.goals.set(lower.goals.get().push(Goal {
+            condition: both(path, "(not ${claim})"),
+            site: scope.site,
+            label: label,
+            feasibility: false
+        }))
+    };
+    if claim == "true" { path } else { emit_term(lower, "Bool", both(path, claim)) }
+}
+
+let integer_literal (n: Int): String = {
+    let digits = n.to_string();
+    if n < 0 { "(- ${String.slice(digits, 1, digits.len())})" } else { digits }
+}
+
+let binary_symbol (op: parser.BOp) (operand: typecheck.ITy): Option[String] = match op {
+    BLt | BGt | BLe | BGe if operand != ITInt => None,
+    BAdd => Some("+"),
+    BSub => Some("-"),
+    BMul => Some("*"),
+    BDiv => Some("plum_div"),
+    BRem => Some("plum_rem"),
+    BEq => Some("="),
+    BNe => Some("distinct"),
+    BLt => Some("<"),
+    BGt => Some(">"),
+    BLe => Some("<="),
+    BGe => Some(">="),
+    BAnd => Some("and"),
+    BOr => Some("or"),
+    _ => None,
+}
+
+let lower_binary
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (sort: String)
+    (op: parser.BOp)
+    (left: typecheck.TExpr)
+    (right: typecheck.TExpr): Value
+=
+    match binary_symbol(op, typecheck.texpr_ty(scope.subst, left)) {
+        None => unsupported(
+            lower,
+            scope,
+            "operator outside the verification subset for these operands"
+        ),
+        Some(symbol) => {
+            let a = lower_expr(lower, scope, path, left);
+            let skip = match op {
+                BAnd => Some("(not ${a.term})"),
+                BOr => Some(a.term),
+                _ => None,
+            };
+            let right_path = match skip {
+                Some(test) => both(a.path, "(not ${test})"),
+                None => a.path,
+            };
+            let b = lower_expr(lower, scope, right_path, right);
+            let term = emit_term(lower, sort, "(${symbol} ${a.term} ${b.term})");
+            let success = match skip {
+                Some(test) => emit_term(lower, "Bool", "(or ${both(a.path, test)} ${b.path})"),
+                None => b.path,
+            };
+            let claim = match op {
+                BAdd | BSub | BMul => in_range(term),
+                BDiv | BRem =>
+                    "(and (distinct ${b.term} 0) (not (and (= ${a.term} ${min_int()}) (= ${b.term} (- 1)))))",
+                _ => "true",
+            };
+            Value { term: term, path: checked_path(lower, scope, success, claim, scope.arithmetic) }
+        },
+    }
+
+let lower_expr
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (expr: typecheck.TExpr): Value
+=
+    if Option.is_some(lower.problem.get()) { Value { term: "false", path: "false" } }
+    else {
+        let ty = typecheck.texpr_ty(scope.subst, expr);
+        match sort_of(ty) {
+            None => unsupported(
+                lower,
+                scope,
+                "expression type outside the verification subset: ${typecheck.render_ty(ty)}"
+            ),
+            Some(sort) => match expr.node {
+                TInt(n) => Value { term: integer_literal(n), path: path },
+                TBool(b) => Value { term: b.to_string(), path: path },
+                TUnitLit => Value { term: "plum_unit", path: path },
+                TIdent(name) => match Map.get(scope.env, name) {
+                    Some(term) => Value { term: term, path: path },
+                    None => unsupported(lower, scope, "unresolved local ${name}"),
+                },
+                TUnary(UNeg, inner) => {
+                    let value = lower_expr(lower, scope, path, inner);
+                    let term = emit_term(lower, sort, "(- ${value.term})");
+                    Value {
+                        term: term,
+                        path: checked_path(
+                            lower,
+                            scope,
+                            value.path,
+                            in_range(term),
+                            scope.arithmetic
+                        )
+                    }
+                },
+                TUnary(UNot, inner) => {
+                    let value = lower_expr(lower, scope, path, inner);
+                    Value { term: emit_term(lower, sort, "(not ${value.term})"), path: value.path }
+                },
+                TBinary(op, left, right) => lower_binary(lower, scope, path, sort, op, left, right),
+                TIf(cond, yes, Some(no)) => {
+                    let guard = lower_expr(lower, scope, path, cond);
+                    let a = lower_expr(lower, scope, both(guard.path, guard.term), yes);
+                    let b = lower_expr(lower, scope, both(guard.path, "(not ${guard.term})"), no);
+                    Value {
+                        term: emit_term(lower, sort, "(ite ${guard.term} ${a.term} ${b.term})"),
+                        path: emit_term(lower, "Bool", "(or ${a.path} ${b.path})")
+                    }
+                },
+                TBlockE(block) => lower_block(lower, scope, path, block, 0),
+                _ => unsupported(lower, scope, "expression outside the verification subset"),
+            },
+        }
+    }
+
+let block_scope (scope: Scope) (block: typecheck.TBlock) (i: Int): Scope =
+    if i < block.starts.len() { at_offset(scope, block.starts[i]) } else { scope }
+
+let lower_block
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (block: typecheck.TBlock)
+    (i: Int): Value
+= {
+    let here = block_scope(scope, block, i);
+    if i >= block.stmts.len() {
+        match block.tail {
+            Some(expr) => lower_expr(lower, here, path, expr),
+            None => unsupported(lower, here, "expected a block result"),
+        }
+    } else {
+        match block.stmts[i] {
+            TSLet(TPIdent(name, _), expr) => {
+                let value = lower_expr(lower, here, path, expr);
+                let next = Scope { env: Map.insert(scope.env, name, value.term), ..scope };
+                lower_block(lower, next, value.path, block, i + 1)
+            },
+            TSExpr(expr) => {
+                let value = lower_expr(lower, here, path, expr);
+                lower_block(lower, scope, value.path, block, i + 1)
+            },
+            _ => unsupported(
+                lower,
+                here,
+                "only named bindings and pure expression statements are supported"
+            ),
+        }
+    }
+}
+
+pub let qualified_name (module: String) (name: String): String =
+    if module == "" { name } else { "${module}.${name}" }
+
+// The parser's contract wrapper has a tail body for require-only functions.
+// With ensures, its synthetic binding evaluates the body before the checks.
+let source_body (defn: typecheck.TFn): Option[typecheck.TExpr] =
+    if Array.is_empty(defn.contracts) { Some(defn.body) }
+    else {
+        match defn.body.node {
+            TBlockE(block) => match Array.find(defn.contracts, |c| c.source.kind == Ensure) {
+                None => if block.stmts.len() == defn.contracts.len() { block.tail } else { None },
+                Some(clause) => {
+                    let binding = clause.source.statement - 1;
+                    if binding < 0 || binding >= block.stmts.len() { None }
+                    else {
+                        match block.stmts[binding] {
+                            TSLet(TPIdent("result", _), value) => Some(value),
+                            _ => None,
+                        }
+                    }
+                },
+            },
+            _ => None,
+        }
+    }
+
+let lower_clause
+    (lower: Lowering)
+    (scope: Scope)
+    (path: String)
+    (clause: typecheck.TContractClause): Value
+= {
+    let here = match clause.source.span {
+        Some(span) => at_offset(scope, span.start),
+        None => scope,
+    };
+    match typecheck.contract_condition(clause) {
+        Some(expr) => lower_expr(lower, here, path, expr),
+        None => unsupported(lower, here, "contract check resolves outside the prelude"),
+    }
+}
+
+let clause_label (label: String) (clause: typecheck.TContractClause): String =
+    match clause.source.message {
+        Some(message) => "${label}: ${message}",
+        None => label,
+    }
+
+let smt_prelude (): String = Array.join(
+    [
+        "(set-option :produce-models true)",
+        "(set-option :timeout 3000)",
+        "(declare-datatype PlumUnit ((plum_unit)))",
+        "(define-fun plum_abs ((n Int)) Int (ite (< n 0) (- n) n))",
+        "(define-fun plum_div ((a Int) (b Int)) Int",
+        "  (let ((q (div (plum_abs a) (plum_abs b))))",
+        "    (ite (= (< a 0) (< b 0)) q (- q))))",
+        "(define-fun plum_rem ((a Int) (b Int)) Int",
+        "  (let ((r (mod (plum_abs a) (plum_abs b))))",
+        "    (ite (< a 0) (- r) r)))",
+        "",
+    ],
+    "\n"
+)
+
+let arg_symbol (i: Int): String = "arg${i}"
+
+let solve (input: String): Result[String, String] =
+    match Process.run(Process.Options {
+        program: "z3",
+        args: ["-in", "-smt2", "-T:5"],
+        env: [],
+        stdin: Some(input)
+    }) {
+        Ok(output) if output.exit_code == 0 && String.trim(output.stderr) == "" =>
+            Ok(String.trim(output.stdout)),
+        Ok(output) => Err("Z3 failed: ${String.trim(output.stderr.concat(output.stdout))}"),
+        Err(err) => Err("could not run z3: ${err}"),
+    }
+
+let query_counterexample
+    (query: String)
+    (params: Array[typecheck.TParam])
+    (names: Array[String])
+    (goal: Goal): Verification
+=
+    if Array.is_empty(params) { Counterexample(goal.site, goal.label, []) }
+    else {
+        let symbols = Array.join(names, " ");
+        match solve(query.concat("(get-value (${symbols}))\n")) {
+            Err(error) => Unverified(goal.site, error),
+            Ok(output) => {
+                let tokens = model_tokens(chars_of(output), 0, []);
+                if model_token(tokens, 0) != "sat" || model_token(tokens, 1) != "(" {
+                    Unverified(goal.site, "Z3 did not return a counterexample model")
+                } else {
+                    match model_values(tokens, params, 0, 2, []) {
+                        Some(values) => Counterexample(goal.site, goal.label, values),
+                        None => Counterexample(goal.site, goal.label, [output]),
+                    }
+                }
+            },
+        }
+    }
+
+let check_goals
+    (script: String)
+    (params: Array[typecheck.TParam])
+    (names: Array[String])
+    (goals: Array[Goal])
+    (i: Int): Verification
+=
+    if i >= goals.len() { Verified }
+    else {
+        let goal = goals[i];
+        let query = script.concat("(assert ${goal.condition})\n(check-sat)\n");
+        match solve(query) {
+            Ok("sat") if !goal.feasibility => query_counterexample(query, params, names, goal),
+            Ok("unsat") if goal.feasibility => Unverified(
+                goal.site,
+                "contradictory require clauses"
+            ),
+            Ok("sat") | Ok("unsat") => check_goals(script, params, names, goals, i + 1),
+            Ok("unknown") | Ok("timeout") => Unverified(
+                goal.site,
+                "Z3 could not decide: ${goal.label}"
+            ),
+            Ok(_) => Unverified(goal.site, "Z3 returned an unexpected response"),
+            Err(error) => Unverified(goal.site, error),
+        }
+    }
+
+let function_site (defn: typecheck.TFn): Site =
+    Site {
+        path: defn.path,
+        offset: defn.offset,
+        owner: qualified_name(defn.module, defn.name)
+    }
+
+let verify_body
+    (defn: typecheck.TFn)
+    (body: typecheck.TExpr)
+    : Verification
+= {
+    let lower = Lowering {
+        definitions: ref([]),
+        goals: ref([]),
+        problem: ref(None)
+    };
+    let params = Array.filter(defn.params, |param| !param.name.starts_with("(unit"));
+    let mut env: Map[String, String] = Map.new(());
+    let mut declarations = [];
+    let mut names = [];
+    let site = function_site(defn);
+    for i in 0..params.len() {
+        let param = params[i];
+        let name = arg_symbol(i);
+        match sort_of(param.ty) {
+            Some(sort) => {
+                env = Map.insert(env, param.name, name);
+                names = names.push(name);
+                declarations = declarations.push("(declare-const ${name} ${sort})");
+                let valid = scalar_domain(param.ty, name);
+                if valid != "true" {
+                    declarations = declarations.push("(assert ${valid})");
+                };
+            },
+            None => {
+                let ignored = reject(lower, Unverified(
+                    site,
+                    "unsupported verification parameter type ${typecheck.render_ty(param.ty)}"
+                ));
+            },
+        };
+    };
+    let scope = Scope {
+        env: env,
+        subst: defn.subst,
+        site: site,
+        arithmetic: "checked arithmetic in function body",
+    };
+    let mut path = "true";
+    for clause in defn.contracts {
+        if clause.source.kind == Require {
+            let checks = Scope {
+                arithmetic: clause_label("arithmetic in require", clause),
+                ..scope
+            };
+            let value = lower_clause(lower, checks, path, clause);
+            path = both(value.path, value.term);
+        };
+    };
+    lower.goals.set(lower.goals.get().push(Goal {
+        condition: path,
+        site: scope.site,
+        label: "precondition feasibility",
+        feasibility: true
+    }));
+    let result = lower_expr(lower, scope, path, body);
+    path = result.path;
+    let result_scope = Scope { env: Map.insert(env, "result", result.term), ..scope };
+    for clause in defn.contracts {
+        if clause.source.kind == Ensure {
+            let checks = Scope {
+                arithmetic: clause_label("arithmetic in ensure", clause),
+                ..result_scope
+            };
+            let value = lower_clause(lower, checks, path, clause);
+            let here = match clause.source.span {
+                Some(span) => at_offset(checks, span.start),
+                None => checks,
+            };
+            path = checked_path(
+                lower,
+                here,
+                value.path,
+                value.term,
+                clause_label("ensure", clause)
+            );
+        };
+    };
+    match lower.problem.get() {
+        Some(failure) => failure,
+        None => {
+            let lines = Array.concat(declarations, lower.definitions.get());
+            let script = smt_prelude().concat(Array.join(lines, "\n")).concat("\n");
+            check_goals(script, params, names, lower.goals.get(), 0)
+        },
+    }
+}
+
+pub let verify_function (ctx: typecheck.TyContext) (defn: typecheck.TFn): Verification =
+    if !codegen.cg_call_uses_plum_body(ctx, defn.module, defn.name, defn.params.len()) {
+        Unverified(function_site(defn), "backend-provided implementation cannot be verified")
+    } else if !Array.is_empty(defn.generics) {
+        Unverified(function_site(defn), "expected a non-generic function for verification")
+    } else {
+        match source_body(defn) {
+            Some(body) => verify_body(defn, body),
+            None => Unverified(
+                function_site(defn),
+                "could not locate the function body in its lowered contracts"
+            ),
+        }
+    }

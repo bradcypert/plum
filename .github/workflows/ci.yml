@@ -223,6 +223,11 @@ jobs:
           name: plum-linux-compiler
       - name: restore freshly built compiler
         run: tar -xzf plum-linux-compiler.tar.gz
+      - name: single-function verification with Z3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/plum-z3"
+          "$RUNNER_TEMP/plum-z3/bin/pip" install z3-solver==4.15.4.0
+          PATH="$RUNNER_TEMP/plum-z3/bin:$PATH" python3 ./bootstrap/verify-check.py ./sh.real
       # Formatting writes temporary Plum files beside source files.
       # This checkout is isolated from the self-hosting builds above.
       - name: raylib, if it is available
