@@ -6209,8 +6209,19 @@ let main (): Unit = {
 }
 
 pub let test_typed_function_contracts (): Unit = {
-    let path = "examples/contracts/main.plum";
-    let source = @embed_file("../../examples/contracts/main.plum");
+    // Compiler-only builds, including source discovery, omit examples/.
+    let path = "typed-contract-fixture.plum";
+    let source = Array.join(
+        [
+            "struct Account { balance: Int }",
+            "let withdraw (account: Account) (amount: Int): Account",
+            "    require amount > 0 : \"withdrawal amount must be positive\"",
+            "    require amount <= account.balance : \"insufficient funds\"",
+            "    ensure result.balance >= 0",
+            "= Account { balance: account.balance - amount }",
+        ],
+        "\n"
+    );
     let program = typecheck.typed_program(
         codegen.cg_with_prelude(parser.parse_source_at(path, source))
     );
