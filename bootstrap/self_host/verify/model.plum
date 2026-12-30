@@ -1,4 +1,6 @@
-// Decode the scalar ground values returned by Z3.
+// Decode the ground values returned by get-value using the same datatype
+// layouts used to generate the query. Internal sort and selector names
+// never appear in a counterexample when its model can be rendered.
 use typecheck;
 
 struct ModelRead { text: String, next: Int }
@@ -34,6 +36,7 @@ let model_tokens (chars: Array[String]) (pos: Int) (acc: Array[String]): Array[S
     }
 
 let read_model_value
+    (table: TypeTable)
     (tokens: Array[String])
     (ty: typecheck.ITy)
     (pos: Int): Option[ModelRead]
@@ -51,12 +54,58 @@ let read_model_value
         ITBool if token == "true" || token == "false" => Some(
             ModelRead { text: token, next: pos + 1 }
         ),
+        ITStr if token.starts_with("\"") => Some(ModelRead { text: token, next: pos + 1 }),
         ITUnit if token == "plum_unit" => Some(ModelRead { text: "()", next: pos + 1 }),
-        _ => None,
+        _ => Option.and_then(
+            datatype(table, ty),
+            |layout| read_model_datatype(table, tokens, layout, pos)
+        ),
+    }
+}
+
+let read_model_datatype
+    (table: TypeTable)
+    (tokens: Array[String])
+    (layout: Datatype)
+    (pos: Int): Option[ModelRead]
+= {
+    let grouped = model_token(tokens, pos) == "(";
+    let at = if grouped { pos + 1 } else { pos };
+    match Array.find(layout.constructors, |ctor| ctor.symbol == model_token(tokens, at)) {
+        Some(ctor) => {
+            let mut cursor = at + 1;
+            let mut values = [];
+            let mut valid = grouped || Array.is_empty(ctor.fields);
+            for field in ctor.fields {
+                if valid {
+                    match read_model_value(table, tokens, field.ty, cursor) {
+                        Some(value) => {
+                            cursor = value.next;
+                            let text = if layout.record { "${field.name}: ${value.text}" } else {
+                                value.text
+                            };
+                            values = values.push(text);
+                        },
+                        None => {
+                            valid = false;
+                        },
+                    };
+                };
+            };
+            if !valid || (grouped && model_token(tokens, cursor) != ")") { None }
+            else {
+                let text = if layout.record { "${layout.name} { ${Array.join(values, ", ")} }" }
+                else if Array.is_empty(values) { ctor.name }
+                else { "${ctor.name}(${Array.join(values, ", ")})" };
+                Some(ModelRead { text: text, next: cursor + (if grouped { 1 } else { 0 }) })
+            }
+        },
+        None => None,
     }
 }
 
 let model_values
+    (table: TypeTable)
     (tokens: Array[String])
     (params: Array[typecheck.TParam])
     (i: Int)
@@ -71,9 +120,10 @@ let model_values
         None
     }
     else {
-        match read_model_value(tokens, params[i].ty, pos + 2) {
+        match read_model_value(table, tokens, params[i].ty, pos + 2) {
             Some(value) if model_token(tokens, value.next) == ")" =>
                 model_values(
+                    table,
                     tokens,
                     params,
                     i + 1,

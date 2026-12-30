@@ -25,6 +25,7 @@ name when the function lives in a module.
 ```sh
 plum verify main.plum --function increment
 plum verify . --function numbers.increment
+plum verify examples/contracts --function withdraw
 ```
 
 The verifier assumes the selected function's `require` clauses, then checks
@@ -36,11 +37,21 @@ a caller's proof open even when the implementation always returns a suitable
 value. The solver's counterexample describes the failing proof obligation
 under the contracts available to the caller.
 
-The supported subset includes checked `Int` arithmetic, `Bool`, immutable
-local bindings, conditionals, and acyclic direct calls to Plum
-implementations. After type checking, verification exits with `0` on
-success, `1` when it finds a counterexample, and `2` when it cannot
-proceed or finish.
+The proof applies to the modeled source behavior and to the contracts you
+write. Ordinary builds still evaluate the runtime contracts. Keep tests for
+expected behavior at system boundaries, including calls into native code.
+
+The verifier supports checked `Int` arithmetic, `Bool`, `Unit`, string literals
+and equality, and nonrecursive structs, `Option`, and `Result` containing
+supported types. It handles field access, struct literals and spread updates,
+immutable local bindings, conditionals, and acyclic direct calls to Plum
+implementations. A `match` is checked in source order, with payload patterns,
+alternatives, and guards. Every reachable scrutinee must select an arm.
+
+After type checking, verification exits with `0` on success, `1` when it
+finds a counterexample, and `2` when it cannot proceed or finish. Recursive
+types or calls, backend-provided implementations, and unavailable Z3 all
+produce exit `2`.
 
 ### JSON diagnostics
 

@@ -409,6 +409,7 @@ let pattern_probe_head
     (pattern: parser.PPattern): Option[ITy]
 =
     match pattern {
+        PTuple(items, _) if Array.is_empty(items) => Some(ITUnit),
         PTuple(items, _) => Some(ITTuple(pattern_probe_vars(state, items.len()))),
         PStruct(path, _, _, _) =>
             pattern_probe_struct(
@@ -481,6 +482,7 @@ let check_pattern_shape
         PFloat(_, _) => choice_unify(acc, ITFloat, ty),
         PBool(_, _) => choice_unify(acc, ITBool, ty),
         PStr(_, _) => choice_unify(acc, ITStr, ty),
+        PTuple(items, _) if Array.is_empty(items) => choice_unify(acc, ITUnit, ty),
         PTuple(items, _) => match ty {
             ITTuple(types) => check_pattern_items(probe, acc, items, types),
             _ => None,
