@@ -1,12 +1,20 @@
 let WIDTH_LIMIT: Int = 100
 
+enum HeaderIndent { HeaderBase, HeaderContinuation }
+
+enum HeaderBreaks {
+    NoHeaderBreaks,
+    OrderedBreaks(Array[Int], Ref[Int]),
+    OverlappingBreaks(Map[Int, Int])
+}
+
 // Width layout uses the lossless delimiter tree. A group either fits on the
 // current line or opens a four-space continuation; trivia never becomes code.
 struct WidthLayout {
     source: ByteLineSource,
     lexed: lexer.LayoutLexedSource,
     closes: DelimiterIndex,
-    headers: Map[Int, Int],
+    headers: HeaderBreaks,
     flat: FlatLayout,
     kept: Array[lexer.TokenRange],
     newline: String,
@@ -69,13 +77,12 @@ let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange
     let lexed = lexer.tokenize_layout_spans(src, path);
     let source = byte_line_source(src.as_bytes());
     let closes = matching_groups(lexed.tokens);
-    let headers: Map[Int, Int] = Map.new(());
     let flat = measure_flat_layout(source, lexed, closes);
     let x = WidthLayout {
         source: source,
         lexed: lexed,
         closes: closes,
-        headers: signature_breaks(source, lexed, closes, flat, 0, headers),
+        headers: signature_breaks(source, lexed, closes, flat, 0, NoHeaderBreaks),
         flat: flat,
         kept: kept,
         newline: if src.contains("\r\n") { "\r\n" } else { "\n" },
@@ -540,6 +547,38 @@ let hugging_prefix_end (x: WidthLayout) (start: Int) (at: Int) (payload: Int): I
         )
     }
 
+// The sign stores the indent. Negative entries complement the token index.
+let header_break_token (entry: Int): Int =
+    if entry < 0 { -1 - entry } else { entry }
+
+let header_break_indent (entry: Int): Int =
+    if entry < 0 { 4 } else { 0 }
+
+let add_header_break (breaks: HeaderBreaks) (i: Int) (indent: HeaderIndent): HeaderBreaks = {
+    let entry = if indent == HeaderBase { i } else { -1 - i };
+    match breaks {
+        NoHeaderBreaks => OrderedBreaks([entry], ref(0)),
+        OrderedBreaks(entries, cursor) => if header_break_token(entries[entries.len() - 1]) < i {
+            OrderedBreaks(entries.push(entry), cursor)
+        } else {
+            // Overlapping headers can revisit earlier tokens. Preserve the last
+            // break written for each token even when planning is out of order.
+            let by_token: Map[Int, Int] = Map.new(());
+            for entry in entries {
+                by_token = Map.insert(
+                    by_token,
+                    header_break_token(entry),
+                    header_break_indent(entry)
+                );
+            };
+            OverlappingBreaks(Map.insert(by_token, i, header_break_indent(entry)))
+        },
+        OverlappingBreaks(by_token) => OverlappingBreaks(
+            Map.insert(by_token, i, header_break_indent(entry))
+        ),
+    }
+}
+
 // Only inspect root-level tokens: local lets live inside delimiter groups.
 // This avoids reparsing the program merely to find signature boundaries.
 let signature_breaks
@@ -548,7 +587,7 @@ let signature_breaks
     (closes: DelimiterIndex)
     (flat: FlatLayout)
     (i: Int)
-    (acc: Map[Int, Int]): Map[Int, Int]
+    (acc: HeaderBreaks): HeaderBreaks
 =
     if i >= lexed.tokens.len() { acc }
     else {
@@ -568,12 +607,12 @@ let signature_breaks
                     -1,
                     acc
                 );
-                Map.insert(params, eq, 0)
+                add_header_break(params, eq, HeaderBase)
             } else if eq + 1 < lexed.tokens.len() && lexed.tokens[eq + 1] != TokLBrace
                 && width_line_start(source, lexed.spans.start(eq))
                 == width_line_start(source, lexed.spans.start(eq + 1))
                 && width_line_over_limit(source, lexed.spans.start(eq)) {
-                    Map.insert(acc, eq + 1, 4)
+                    add_header_break(acc, eq + 1, HeaderContinuation)
                 } else { acc }
         };
         signature_breaks(
@@ -624,12 +663,12 @@ let header_parameters
     (i: Int)
     (eq: Int)
     (last: Int)
-    (acc: Map[Int, Int]): Map[Int, Int]
+    (acc: HeaderBreaks): HeaderBreaks
 =
     if i >= eq { acc }
     else if lexed.tokens[i] == TokColon {
         if last >= 0 && flat_span_size(source, flat, lexed, last, eq + 1) + 3 > WIDTH_LIMIT {
-            Map.insert(acc, i, 4)
+            add_header_break(acc, i, HeaderContinuation)
         } else {
             acc
         }
@@ -645,7 +684,7 @@ let header_parameters
                 i + 1,
                 eq,
                 i,
-                Map.insert(acc, i, 4)
+                add_header_break(acc, i, HeaderContinuation)
             ),
             _ => match group_end(closes, i) {
                 Some(e) => header_parameters(
@@ -656,7 +695,7 @@ let header_parameters
                     e + 1,
                     eq,
                     i,
-                    Map.insert(acc, i, 4)
+                    add_header_break(acc, i, HeaderContinuation)
                 ),
                 None => header_parameters(source, lexed, closes, flat, i + 1, eq, last, acc),
             },
@@ -708,6 +747,20 @@ let width_gap_indent (x: WidthLayout) (i: Int): Int = {
     gap_columns(x.source.bytes, last, end, 0)
 }
 
+// Rendering visits gaps once in token order, including protected gaps.
+let consume_header_indent (breaks: HeaderBreaks) (i: Int) (forced: Int): Int =
+    match breaks {
+        NoHeaderBreaks => forced,
+        OrderedBreaks(entries, cursor) => {
+            let at = cursor.get();
+            if at < entries.len() && header_break_token(entries[at]) == i {
+                cursor.set(at + 1);
+                header_break_indent(entries[at])
+            } else { forced }
+        },
+        OverlappingBreaks(by_token) => Map.get(by_token, i).unwrap_or(forced),
+    }
+
 let width_gap
     (x: WidthLayout)
     (i: Int)
@@ -724,7 +777,7 @@ let width_gap
         Some(range) => i < range.after || i == x.lexed.tokens.len() - 1,
         None => false,
     };
-    let col = Map.get(x.headers, i).unwrap_or(forced);
+    let col = consume_header_indent(x.headers, i, forced);
     let needs_formatting = !protected
         && (col >= 0 || ((inline || shift != 0) && next_lf_byte(bytes, start, end) < end));
     if !needs_formatting {
@@ -776,6 +829,32 @@ pub let test_width_preserves_source_between_edits (): Unit = {
     let src = "f(\r\n a,\r\n b\r\n)".concat(between).concat("g(\r\n c\r\n)").concat(tail);
     let expected = "f(a, b)".concat(between).concat("g(c)").concat(tail);
     assert_eq(format_width_kept("<test>", src, []), expected);
+}
+
+pub let test_width_overlapping_headers_keep_later_breaks (): Unit = {
+    let param = "(first_long_parameter_name: Int)";
+    let params = "(other_long_parameter_name: Int)";
+    let source = "let unfinished ${param} let continued_signature ${params} ${params} ${params}: Int = 0\n";
+    let expected = "let unfinished\n    ${param} let\n    continued_signature\n    ${params}\n    ${params}\n    ${params}: Int\n= 0\n";
+    assert_eq(format_width_kept("<test>", source, []), expected);
+
+    let initial = add_header_break(NoHeaderBreaks, 2, HeaderBase);
+    let later = add_header_break(initial, 9, HeaderContinuation);
+    let overlap = add_header_break(later, 2, HeaderContinuation);
+    let breaks = add_header_break(overlap, 9, HeaderBase);
+    assert_eq(consume_header_indent(breaks, 2, -1), 4);
+    assert_eq(consume_header_indent(breaks, 9, -1), 0);
+    assert_eq(consume_header_indent(breaks, 3, -1), -1);
+}
+
+pub let test_width_consumes_signature_breaks_in_protected_ranges (): Unit = {
+    let param = "(a_long_parameter_name: Int)";
+    let first = "let first ${param} ${param} ${param} ${param}: Int = 0\n";
+    let second = "let second ${param} ${param} ${param} ${param}: Int = 1\n";
+    let after = lexer.tokenize_layout_spans(first, "<test>").tokens.len() - 1;
+    let kept = [lexer.TokenRange { first: 0, after: after }];
+    let expected = "let second\n    ${param}\n    ${param}\n    ${param}\n    ${param}: Int\n= 1\n";
+    assert_eq(format_width_kept("<test>", first.concat(second), kept), first.concat(expected));
 }
 
 // A closure's parameter commas are not argument separators. A pipe following
