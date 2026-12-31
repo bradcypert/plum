@@ -2,6 +2,7 @@
 
 Use this reference to look up Plum's syntax. The [tutorial](TUTORIAL.md)
 and [language tour](LANGUAGE.md) show the syntax in runnable examples.
+Historical section names refer to the [design archive](docs/design-history.md).
 
 Notation: `::=` defines a rule, `|` is alternation, `[ x ]` is optional,
 `{ x }` is zero-or-more, `( x )` is grouping, `"x"` is a literal token.
@@ -21,7 +22,7 @@ identifiers into separate "type" and "value" token kinds. Capitalization
 is consulted by the parser/resolver, not the lexer, to disambiguate:
 `Shape.Circle` (path/variant access) from `p.x` (field access), and
 `Thing[T]` (generic instantiation) from `arr[i]` (indexing). See
-DESIGN.md's "Generics and type parameter syntax" and "Surface syntax"
+the design archive's "Generics and type parameter syntax" and "Surface syntax"
 sections.
 
 ```
@@ -47,19 +48,16 @@ six hexadecimal digits (for example, `\u{1b}` for ESC). `\xNN` writes
 the character with the value of exactly two hexadecimal digits, such as
 `\x1b`. Unknown escapes and malformed numeric escapes are errors.
 
-**String interpolation** (`"hello, ${name}!"`) is pure syntax sugar,
-fully resolved by the lexer+parser. `plum-types`/`plum-ir`/both
-backends never see it, only the ordinary `.concat()`/`.to_string()`
-calls it desugars into (`"hello, ".concat(name.to_string()).concat("!"
-)`), which already exist and already work generically over every type.
-No `f"..."` prefix; every double-quoted string supports `${...}`. A
+**String interpolation** (`"hello, ${name}!"`) expands during parsing
+into ordinary calls to `.concat()` and `.to_string()`. Every double-quoted
+string supports `${...}` when the expression has a text form. A
 bare `$` not immediately followed by `{` is always a literal `$`; `\$`
 escapes a literal `$` immediately before a `{` that would otherwise
 start an interpolation.
 
 `InterpExprSource` is an ordinary `Expr`, parsed by re-lexing the raw
 text between `${` and its matching `}`, but finding that matching `}`
-is DELIBERATELY RESTRICTED (see DESIGN.md's "String interpolation"
+is DELIBERATELY RESTRICTED (see the design archive's "String interpolation"
 entry for the fuller "why"): only `(`/`[` nesting depth is tracked (so
 `${f(a, g(b))}` works), and a nested double-quoted string's content is
 skipped wholesale so an embedded `}` inside it (`${f("a}b")}`) doesn't
@@ -72,7 +70,7 @@ variable first. Getting this wrong produces a real, visible parse error
 silently wrong behavior.
 
 Comments and whitespace are insignificant except as token separators (no
-significant indentation. See DESIGN.md: braces were chosen deliberately
+significant indentation. See the design archive: braces were chosen deliberately
 over an offside rule).
 
 Keywords (reserved, cannot be used as `Identifier`): `let`, `mut`, `fn`,
@@ -88,7 +86,7 @@ ItemKind  ::= LetDef | StructDecl | NativeStructDecl | EnumDecl | ExternBlock | 
 ```
 
 There is no `mod` declaration in this grammar; module boundaries are
-directory-shaped, not syntactic (see DESIGN.md's "Module system"). Every
+directory-shaped, not syntactic (see the design archive's "Module system"). Every
 `.plum` file in a directory parses as `Program` and contributes to the
 same module.
 
@@ -113,7 +111,7 @@ The checker requires annotations for top-level parameters other than
 the type and the return dependencies are acyclic. See the
 [language tour](LANGUAGE.md#functions-inference-recursion).
 
-**Contracts** (`require`/`ensure`, DESIGN.md's "Contracts" section) —
+**Contracts** (`require`/`ensure`, the design archive's "Contracts" section) —
 `require` states a precondition, checked on entry; `ensure` states a
 postcondition, checked just before returning, with `result` bound to
 the function's own return value inside `ensure` clauses only. Every
@@ -181,7 +179,7 @@ ExternParam     ::= Identifier ":" Type
 ```
 
 `fn` and mandatory type annotations survive here on purpose. See
-DESIGN.md, this is a foreign declaration with no body, so there's
+the design archive, this is a foreign declaration with no body, so there's
 nothing for inference to work from.
 
 ```
@@ -221,7 +219,7 @@ the arrow and the element count:
 - **Function type**: any parenthesized list followed by `"-> Type"`
   (e.g. `(Int, Int) -> Int`, `() -> Int`). Used to annotate a parameter
   that takes a closure, and to declare `extern "C"` callback parameters
-  (see DESIGN.md's "FFI and C interop" section).
+  (see the design archive's "FFI and C interop" section).
 - **Grouping**: `(Int)` with no arrow is just `Int`, matching the
   value-level rule exactly.
 - **Unit**: `()` with no arrow is `Unit`, the unit VALUE's type. Not an
@@ -232,7 +230,7 @@ Tuple types can appear in annotations or be inferred from tuple expressions.
 
 ## Expressions
 
-Precedence, loosest-binding first (matches DESIGN.md's "Operator
+Precedence, loosest-binding first (matches the design archive's "Operator
 precedence and pipe semantics" exactly):
 
 ```
@@ -264,7 +262,7 @@ PlaceholderChain ::= "_" { Postfix }
 `CompareExpr` and `RangeExpr` each allow **at most one** operator
 application (non-associative); `a < b < c` and `a..b..c` are both
 grammar errors, not parsed with some implied associativity. See
-DESIGN.md for why (chained comparisons silently meaning something other
+the design archive for why (chained comparisons silently meaning something other
 than the mathematical reading is a documented footgun).
 
 **Bitwise operators** bind **tighter than comparison**, which is where
@@ -295,48 +293,30 @@ gives `0` for `<<` and a sign fill for `>>` (so `-1 >> 99` is `-1`), as
 in Go. A **negative** count aborts the program, alongside division by
 zero and integer overflow. See `bootstrap/abort_corpus/negative_shift`.
 
-**Currying (partial application)**: DESIGN.md's "Currying" section.
-No grammar change: `PostfixExpr`'s repeated `Arguments` already allowed
-`f(a)(b)` syntactically. What's new is purely semantic: a `Call`
-supplying FEWER arguments than its callee's own declared arity is now a
-valid PARTIAL APPLICATION (producing a function value over the
-remaining parameters) rather than an arity-mismatch type error, PROVIDED
-at least one argument is supplied (`f()` on a multi-param `f` is
-unaffected, and still either the ordinary zero-arg-Unit sugar or a hard
-error, never a vacuous "give me `f` back") and the callee's type is
-already resolved at that call site (a still-fully-generic, unconstrained
-callee doesn't get this and falls back to the ordinary arity error).
-`f(a)(b)` and `f(a, b)` are provably equivalent under this rule; the
-well-known ML property that also means Plum's own documented `sum (n -
-1) (acc + n)` footgun (missing comma between two single-arg calls) is
-no longer silently different from `sum(n - 1, acc + n)`, just a
-different, equally-valid way of writing the same call. Function
-DEFINITION syntax (`LetDef`, above) is completely unaffected by this —
-`let divide (a: Int) (b: Int) = ...` still declares one ordinary
-2-param function, never real curried nesting.
+**Partial application.** The function
+`let divide (a: Int) (b: Int) = a / b` takes two parameters.
+Use `divide(8, 2)` for a complete call. Supplying a nonempty prefix of
+the arguments to a known function returns a closure over the remaining
+parameters. For example, `divide(8)(2)` also returns `4`. An empty
+argument list does not request partial application.
 
 An `Argument` that begins with `_` is placeholder-lambda sugar: `_`
 followed by zero or more `Postfix` steps desugars to an implicit
-single-param closure over that chain, e.g. `Array.find(xs, _.toString())`
-means `Array.find(xs, |n| n.toString())`, and `Array.map(xs, _)` (the
+single-param closure over that chain, e.g. `Array.map(xs, _.to_string())`
+means `Array.map(xs, |n| n.to_string())`, and `Array.map(xs, _)` (the
 zero-`Postfix` case) means `Array.map(xs, |x| x)`. This is deliberately
-narrow (see DESIGN.md): `_` is recognized only as the receiver of a
+narrow (see the design archive): `_` is recognized only as the receiver of a
 postfix chain that is the *entire* argument, not a general
 Scala-style placeholder usable anywhere in an expression (`_ + 1` is
 a plain parse error, not sugar for `|x| x + 1`).
 
-**Pipe desugaring** (`x |> rhs`, see DESIGN.md's "Operator precedence
-and pipe semantics" for the full rationale): `x |> f(a, b)` normally
-means `f(a, b, x)`, with `x` inserted as the LAST argument. If one of
-`rhs`'s arguments is a bare `_` (the zero-`Postfix` case of
-`PlaceholderChain` above; the same shape `Array.map(xs, _)` already
-uses for the identity closure), `x` is spliced in AT that position
-instead: `x |> f(a, _, b)` means `f(a, x, b)`. This matters because most
-stdlib associated functions take their "subject" value FIRST, not
-last; `xs |> Array.map(_, f)` is how to pipe into `Array.map(arr, f)`,
-since plain `xs |> Array.map(f)` would (wrongly) mean `Array.map(f, xs)`.
-More than one `_` in the same call is a compile error, not a silent
-pick of one.
+**Pipe desugaring.** The pipe appends its left operand as the last
+argument. `x |> f(a, b)` means `f(a, b, x)`. One bare `_` in the
+argument list selects a different position, so `x |> f(a, _, b)`
+means `f(a, x, b)`. More than one bare placeholder is a compile error.
+For an array, `xs.map(f)` and `xs |> Array.map(_, f)` both call
+`Array.map(xs, f)`. See [calls and display](docs/decisions/calls-and-display.md)
+for the compatibility rationale.
 
 `Postfix` repeats to handle chains like `Ref.new(start)` (`.new` then
 `(start)`, two postfix steps) and `channel[Int]()` (`[Int]` then `()`,
@@ -429,7 +409,7 @@ so a timeout beside it could never be reached.
 drained closure. Closed receivers stay ready; handle `None` inside the arm.
 Arms are swept in written order, so an earlier arm wins a tie. An empty
 `select {}` is rejected, as is one with no channel arm; neither is
-waiting for anything. See DESIGN.md, "`select`, and the primitive it was
+waiting for anything. See the design archive, "`select`, and the primitive it was
 missing".
 
 StructLiteral ::= PathType "{" [ FieldInitList ] "}"
@@ -484,11 +464,11 @@ Every `BlockItem` requires its trailing `;`, with **no exemption** for
 `if`/`match`/`for`/block-shaped expressions used as statements, unlike
 Rust. The final, unterminated `Expr` (if present) is the block's value;
 its absence (or a trailing `;` on the last item) makes the block's
-value `Unit`. See DESIGN.md's "Block statement/expression rule" for the
+value `Unit`. See the design archive's "Block statement/expression rule" for the
 reasoning.
 
 `AssignStmt` was missing from an earlier draft of this document even
-though DESIGN.md always discussed assignment (`total = total + i`) as a
+though the design archive always discussed assignment (`total = total + i`) as a
 statement, not a general expression (see "Operator precedence and pipe
 semantics"; assignment is deliberately excluded from the expression
 grammar). Its target is restricted to a plain `Identifier`, not a
@@ -535,7 +515,7 @@ matching continues at the next arm.
 a variable of the same name: `Point { x, y }` binds `x` and `y`
 directly. The trailing `..` in a struct pattern means "ignore remaining
 fields," the third distinct job `..` does in this grammar (struct
-update, ranges, pattern-rest). See DESIGN.md: each is unambiguous by
+update, ranges, pattern-rest). See the design archive: each is unambiguous by
 grammatical position.
 
 `Option[T]`/`Result[T, E]` patterns (`Some(x)`, `None`, `Ok(v)`,
@@ -550,7 +530,7 @@ one or the other by name, not by grammar.
 `PathType`'s multi-segment form is how a variant says which enum it
 belongs to (`Shade.Light`, `Result.Ok(n)`). Which enum an UNQUALIFIED
 tag means is a resolution question, not a grammatical one: see
-DESIGN.md, "A variant tag stops being a global name".
+the design archive, "A variant tag stops being a global name".
 
 In a PATTERN the path must begin with a capitalized segment, since that
 is what tells a path-shaped pattern from an identifier binding, so the

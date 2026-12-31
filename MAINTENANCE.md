@@ -3,8 +3,8 @@
 How to change this compiler without breaking it, and what has broken it
 before.
 
-[DESIGN.md](DESIGN.md) is the history — why things are the way they
-are. This is the operating manual.
+[Design decisions](DESIGN.md) links to the current implementation and
+the historical archive.
 
 ## From a fresh clone
 
@@ -401,7 +401,7 @@ function `f` compiles to `@plum_f`. So a runtime function named
 function after its intercepted *stub* (`print_raw` → `@plum_print_raw`)
 — a stub is never emitted, so its mangled name is free.
 
-**Do not copy IR out of DESIGN.md's older sections.** The Rust runtime
+**Do not copy IR out of the [design archive](docs/design-history.md).** The Rust runtime
 used `@plum_alloc_array` with elements at offset 24; this one uses
 `@plum_array_new` with elements at 16. Those snippets are history, and
 transplanting one is often right and sometimes silently wrong. The
@@ -471,7 +471,7 @@ Two habits help:
 - **Run it, do not recall it.** Before writing that something works,
   run it. Before writing a number, count it.
 - **Prefer a script to a sentence.** `bootstrap/example-sweep` exists
-  because a hand-maintained gap table in DESIGN.md was wrong three
+  because a hand-maintained gap table in the design archive was wrong three
   times running, always understating what was left.
 
 Numbers in prose are the worst offenders. Neither this document's
@@ -573,7 +573,7 @@ Worth knowing before you "fix" them:
 - **There is no Rust here.** The Rust front end and interpreter were
   retired on 2026-08-25. `property-check` replaced them: an oracle can
   only find *disagreements*, and the two bugs found the day it was
-  written were ones the interpreter shared. See DESIGN.md's
+  written were ones the interpreter shared. See the design archive's
   "Properties, and two bugs an oracle could never find".
 - **The guard wrapper degrades.** `./sh` uses a cgroup memory cap where
   one is available and a plain timeout where it is not. The cap exists
@@ -583,7 +583,7 @@ Worth knowing before you "fix" them:
   clear refusal rather than a bug. Inverting it into a block-list would
   read as more permissive and be strictly worse: cell layout assumes
   8-byte slots, so an unrecognized 32-bit target would not fail to
-  link, it would silently miscompile. See DESIGN.md's
+  link, it would silently miscompile. See the design archive's
   cross-compilation section.
 - **`platform_libs` takes the TARGET, never `Os.platform()`.** Reading
   the host's platform there was the single line that made a cross-build

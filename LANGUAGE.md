@@ -807,8 +807,8 @@ would fire first every time, so the timeout could never be reached.
 An empty `select {}` is rejected too, as is one with no channel arm:
 neither is waiting for anything.
 
-See DESIGN.md's "Concurrency" section for the full memory-ownership
-story around sending heap values across task boundaries.
+For background on ownership, see the [shared state decision](docs/decisions/shared-state.md)
+and the concurrency section of the [design archive](docs/design-history.md).
 
 ## FFI
 
