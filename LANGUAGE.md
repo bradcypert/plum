@@ -47,16 +47,18 @@ chain appears as a single frame.
 let pair (): (Int, String) = (1, "a")
 let swap (p: (Int, String)): (String, Int) = match p { (n, s) => (s, n) }
 
-let main (): Unit = println(match swap(pair()) { (s, n) => s.concat(n.to_string()) })
+let main (): Unit = println(swap(pair()).to_string())
 ```
 
 ```
-a1
+("a", 1)
 ```
 
-Tuples work anywhere a type does: nested, inside arrays, as struct
-fields, returned from generic functions. The one thing they lack is
-`.to_string()`; render the elements instead, as above.
+Tuples can nest, appear in arrays and structs, and pass through generic
+functions. Printing, interpolation and `.to_string()` use parentheses,
+comma-separated elements and quoted strings. A singleton keeps its
+trailing comma, as in `(42,)`. Each element needs a text form. For a
+`Ref`, read its value with `.get()` before constructing the tuple to print.
 
 ## Types: integers, `Float`, `Bool`, `String`, `Unit`
 

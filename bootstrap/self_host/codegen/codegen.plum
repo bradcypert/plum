@@ -5297,10 +5297,7 @@ let cg_to_string (p: CgProgram) (env: Array[CgSlot]) (n: Int) (base: typecheck.T
             cg_fail("a closure has no .to_string()");
             cg_unit_emit(b.n)
         },
-        CgTuple(_) => {
-            cg_fail(".to_string() on a tuple isn't supported yet");
-            cg_unit_emit(b.n)
-        },
+        CgTuple(_) => cg_str_call(p, b, cg_concrete(p, typecheck.texpr_ty(p.subst, base))),
         // A handle's only readable content is an address, which is the
         // same reason a `Ref` refuses. Printing one used to "work"
         // because these were plain `Int`s -- printing the raw shim
@@ -10799,13 +10796,7 @@ let cg_render_val (owner: typecheck.ITy) (t: typecheck.ITy) (val: String) (n: In
         },
         // The renderable aggregates -- `Array` is an `ITStruct` too, so
         // both reach their own emitted renderer the same way.
-        ITStruct(_, _) => StrEmit {
-            code: "  ${cg_reg(n)} = call ptr ${cg_str_sym(t)}(ptr ${val})\n",
-            consts: "",
-            val: cg_reg(n),
-            n: n + 1
-        },
-        ITEnum(_, _) => StrEmit {
+        ITStruct(_, _) | ITEnum(_, _) | ITTuple(_) => StrEmit {
             code: "  ${cg_reg(n)} = call ptr ${cg_str_sym(t)}(ptr ${val})\n",
             consts: "",
             val: cg_reg(n),
@@ -10831,12 +10822,6 @@ let cg_render_val (owner: typecheck.ITy) (t: typecheck.ITy) (val: String) (n: In
         ITRef(_) => StrEmit {
             code: "",
             consts: cg_sfmt_const(owner, n, "<ref>"),
-            val: cg_sfmt_sym(owner, n),
-            n: n + 1
-        },
-        ITTuple(_) => StrEmit {
-            code: "",
-            consts: cg_sfmt_const(owner, n, "<tuple>"),
             val: cg_sfmt_sym(owner, n),
             n: n + 1
         },
@@ -10929,28 +10914,41 @@ let cg_emit_str_fn_real (p: CgProgram) (t: typecheck.ITy): String =
             if name == "Array" { cg_emit_array_str(t, args[0]) }
             else if cg_is_handle(p, name) { "" }
             else {
-                cg_emit_struct_str(p, t, name, Array.map(
-                    typecheck.ctx_field_types(p.ctx, name),
-                    |ft| typecheck.instantiate_template(
-                        typecheck.ctx_struct_generics(p.ctx, name),
-                        args,
-                        ft
+                cg_emit_record_str(
+                    t,
+                    name.concat(" { "),
+                    " }",
+                    typecheck.ctx_field_names(p.ctx, name),
+                    Array.map(
+                        typecheck.ctx_field_types(p.ctx, name),
+                        |ft| typecheck.instantiate_template(
+                            typecheck.ctx_struct_generics(p.ctx, name),
+                            args,
+                            ft
+                        )
                     )
-                ))
+                )
             },
+        ITTuple(elems) => cg_emit_record_str(
+            t,
+            "(",
+            if elems.len() == 1 { ",)" } else { ")" },
+            [],
+            elems
+        ),
         ITEnum(name, args) => cg_emit_enum_str(p, t, name, args),
         _ => "",
     }
 
-// `P { x: 1, y: "hi" }`
-let cg_emit_struct_str
-    (p: CgProgram)
+// Structs and tuples share the same field layout. Tuples omit field names.
+let cg_emit_record_str
     (t: typecheck.ITy)
-    (name: String)
+    (opening: String)
+    (closing: String)
+    (names: Array[String])
     (ftys: Array[typecheck.ITy]): String
 = {
-    let names = typecheck.ctx_field_names(p.ctx, name);
-    let start = cg_str_seed_lit(t, name.concat(" { "), 0);
+    let start = cg_str_seed_lit(t, opening, 0);
     let body = cg_struct_str_fields(
         t,
         names,
@@ -10961,7 +10959,7 @@ let cg_emit_struct_str
         start.consts,
         start.n
     );
-    let fin = cg_str_append_lit(t, body.val, " }", body.n);
+    let fin = cg_str_append_lit(t, body.val, closing, body.n);
     "define ptr ${cg_str_sym(t)}(ptr %p) {\nentry:\n"
         .concat(body.code).concat(fin.code)
         .concat("  ret ptr ").concat(fin.val).concat("\n}\n\n")
@@ -10988,7 +10986,16 @@ let cg_struct_str_fields
     }
     else {
         let sep = if i == 0 { "" } else { ", " };
-        let lbl = cg_str_append_lit(t, acc, sep.concat(names[i]).concat(": "), n);
+        let label = if names.len() == 0 { sep } else { sep.concat(names[i]).concat(": ") };
+        let lbl = if label == "" {
+            StrEmit {
+                code: "",
+                consts: "",
+                val: acc,
+                n: n
+            }
+        }
+        else { cg_str_append_lit(t, acc, label, n) };
         let fp = cg_reg(lbl.n);
         let fv = cg_reg(lbl.n + 1);
         let load = "  ${fp} = getelementptr i8, ptr %p, i64 ${cg_field_offset(i)}\n"

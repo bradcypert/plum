@@ -1,7 +1,5 @@
-// Layer 2/3: type environment + expression/pattern inference + whole-
-// program checking — mirrors `crates/plum-types/src/infer.rs`'s
-// `infer_expr`/`infer_program` shape, with two real, deliberate
-// simplifications versus the real compiler, both stated up front:
+// Type environment, expression and pattern inference, and whole-program checking.
+// These two rules determine how far inference can reach:
 //
 // 1. **Top-level parameters are annotated.** A missing return type is
 //    inferred from the body when its signature is needed. Each body has
@@ -1205,6 +1203,7 @@ let ord_reqs_in (f: TFn) (e: TExpr) (acc: Array[OrdReq]): Array[OrdReq] = {
         //
         // Inside `show` the type is only `T`, so the same answer applies
         // as for `<` and `==`: ask at the CALL, where it is concrete.
+        TPrintln(arg) => ord_req_for(f, "Show", subst_apply(f.subst, arg.ty), acc),
         TMethodCall(m, recv, _) => if m == "to_string" || m == "hash" {
             let kind = if m == "to_string" { "Show" } else { "Hash" };
             ord_req_for(f, kind, subst_apply(f.subst, recv.ty), acc)
@@ -1227,7 +1226,9 @@ let ord_req_for (f: TFn) (kind: String) (t: ITy) (acc: Array[OrdReq]): Array[Ord
     match t {
         ITStruct(_, args) => nested_requirements(f, args, kind, acc),
         ITEnum(_, args) => nested_requirements(f, args, kind, acc),
-        ITTuple(elems) => nested_requirements(f, elems, kind, acc),
+        ITTuple(elems) => if kind == "Show" {
+            Array.fold(elems, acc, |out, elem| ord_req_for(f, kind, elem, out))
+        } else { nested_requirements(f, elems, kind, acc) },
         ITParam(n) => if Array.contains(f.generics, n)
             && !has_req(acc, f.module, f.name, n, kind, 0) {
                 acc.push(OrdReq {
@@ -2760,7 +2761,7 @@ let is_ordered_op (op: parser.BOp): Bool =
 // variable answers false: unknown is not the same as unordered.
 // `.to_string()` was typed as working on ANYTHING, and the backend
 // implements it for some types only. So `().to_string()`,
-// `r.to_string()` on a `Ref`, a closure's, a `CStr`'s and a tuple's all
+// `r.to_string()` on a `Ref`, a closure's and a `CStr`'s all
 // passed `plum check` and then failed the build:
 //
 //     .to_string() on a Ref isn't supported — use .get().to_string()
@@ -2777,9 +2778,8 @@ let is_ordered_op (op: parser.BOp): Bool =
 //
 // An unresolved type variable passes, on the same terms as
 // `reject_unordered_comparison`: rejecting every `T.to_string()` would
-// reject correct generic code. Unlike ordering, this one has no
-// call-site check yet -- see the ordered-bounds machinery for the shape
-// it would take.
+// reject correct generic code. The inferred Show requirement is checked
+// at the call site, where the type argument is concrete.
 let reject_unrenderable (p2: Program2) (t: ITy): Unit =
     match t {
         ITUnit => fail_tc("Unit has no .to_string()"),
@@ -2802,7 +2802,9 @@ let reject_unrenderable (p2: Program2) (t: ITy): Unit =
         ),
         ITRef(_) => fail_tc(".to_string() on a Ref isn't supported -- use .get().to_string()"),
         ITFunction(_, _) => fail_tc("a closure has no .to_string()"),
-        ITTuple(_) => fail_tc(".to_string() on a tuple isn't supported"),
+        ITTuple(elems) => {
+            for elem in elems { reject_unrenderable(p2, elem) };
+        },
         ITStruct(name, _) =>
             if name == "Task" || name == "Sender" || name == "Receiver" {
                 fail_tc(".to_string() on a ${name} isn't supported")
@@ -2845,7 +2847,7 @@ let is_unrenderable (ctx: TyContext) (t: ITy): Bool =
         ITBytes => true,
         ITRef(_) => true,
         ITFunction(_, _) => true,
-        ITTuple(_) => true,
+        ITTuple(elems) => Array.any(elems, |elem| is_unrenderable(ctx, elem)),
         ITStruct(name, _) => name == "Task" || name == "Sender" || name == "Receiver"
             || Option.is_some(first_handle_within(ctx, t, [])),
         _ => Option.is_some(first_handle_within(ctx, t, [])),
@@ -4935,6 +4937,7 @@ let infer_println_call
 = {
     require_call_arity("println", 1, args);
     let r = infer_expr(p2, state, env, acc, args.values[0].value);
+    reject_unrenderable(p2, subst_apply(r.subst, r.ty));
     ir_leaf(ITUnit, r.subst, r.state, TPrintln(r.texpr))
 }
 
@@ -5533,8 +5536,8 @@ let argument_location (arg: parser.PExpr): Option[diagnostic.Location] =
 // DECLARATION -- `let Array.map (xs: Array[T]) (f: (T) -> U)`, receiver
 // first, which is also a spelling you can actually call.
 //
-// `to_string` has none. It works on every value, so there is no type to
-// write, and it is the one entry whose signature stays in method form.
+// `to_string` and `hash` accept receivers of multiple types. Their
+// availability depends on the Show and Hash requirements respectively.
 pub struct BuiltinMethod {
     pub recv: String,
     pub name: String,
@@ -5584,7 +5587,7 @@ pub let builtin_methods (): Array[BuiltinMethod] = [
         recv: "",
         name: "to_string",
         detail: "to_string(): String",
-        doc: "Renders any value as text. Every type has one, including structs, enums and arrays, so it is the fallback whenever a value has to be shown. `\${x}` in an interpolated string calls it.\n///\n/// Written `x.to_string()`. It is a METHOD on every value rather than a free function, so there is no `to_string(x)` spelling and no one type it belongs to.",
+        doc: "Renders a value as text. Interpolation (`\${x}`) calls `x.to_string()`. Structs, enums, arrays and tuples render their contents. Tuple elements must have a text form. Singleton tuples keep their trailing comma.\n///\n/// Use `.get()` to read a reference before rendering it and `.to_hex()` to display bytes.",
         recv_ty: "T",
         arity: 0
     },

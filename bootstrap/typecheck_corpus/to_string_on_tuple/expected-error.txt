@@ -1,2 +1,2 @@
-error: .to_string() on a tuple isn't supported
-main.plum:6:1
+error: .to_string() on a Ref isn't supported -- use .get().to_string()
+main.plum:2:1

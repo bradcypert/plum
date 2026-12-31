@@ -1,5 +1,9 @@
 let swap (t: (Int, Int)): (Int, Int) = match t { (a, b) => (b, a) }
 
+let show [T] (x: T): String = x.to_string()
+
+let labelled [T] (x: T): String = ("value", x).to_string()
+
 let main (): Unit = {
     let r = swap((1, 2));
     match r {
@@ -7,5 +11,11 @@ let main (): Unit = {
             println(a.to_string());
             println(b.to_string());
         }
-    }
+    };
+    println(r.to_string());
+    println((42,));
+    println(labelled((true, [3, 4])));
+    println(show((1, "a".concat("b"))));
+    println([r, (3, 4)].to_string());
+    println("nested: ${Some((r, false))}");
 }

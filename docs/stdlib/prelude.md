@@ -164,9 +164,9 @@ Implemented by the compiler itself, so it has no Plum source to read.
 
 ## `let to_string (self: T): String`
 
-Renders any value as text. Every type has one, including structs, enums and arrays, so it is the fallback whenever a value has to be shown. `${x}` in an interpolated string calls it.
+Renders a value as text. Interpolation (`${x}`) calls `x.to_string()`. Structs, enums, arrays and tuples render their contents. Tuple elements must have a text form. Singleton tuples keep their trailing comma.
 
-Written `x.to_string()`. It is a METHOD on every value rather than a free function, so there is no `to_string(x)` spelling and no one type it belongs to.
+Use `.get()` to read a reference before rendering it and `.to_hex()` to display bytes.
 
 Implemented by the compiler itself, so it has no Plum source to read.
 
