@@ -44,8 +44,9 @@ name="plum-${version}-${slug}"
 rm -rf dist
 mkdir -p "dist/${name}"
 cp "$bin" "dist/${name}/plum${exe}"
-cp README.md "dist/${name}/"
-[ -f LICENSE ] && cp LICENSE "dist/${name}/"
+cp README.md LICENSE "dist/${name}/"
+mkdir -p "dist/${name}/vendor/mbedtls"
+cp vendor/mbedtls/LICENSE "dist/${name}/vendor/mbedtls/"
 
 tar -czf "dist/${name}.tar.gz" -C dist "${name}"
 rm -rf "dist/${name}"

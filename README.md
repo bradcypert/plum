@@ -61,3 +61,18 @@ changes.
 
 For compiler work, see [Vision](VISION.md), [Design](DESIGN.md),
 [Maintenance](MAINTENANCE.md), and [Porting](PORTING.md).
+
+## License
+
+Unless otherwise noted, Plum is licensed under the
+[Apache License 2.0 with LLVM Exceptions](LICENSE)
+(`Apache-2.0 WITH LLVM-exception`). This includes the compiler, runtime,
+and standard library.
+
+You can distribute programs written in Plum under your own license,
+including proprietary terms. You don't need to include Plum's license
+just because the compiler embeds Plum runtime code in your binary.
+
+Third-party licenses still apply. Plum uses [Mbed TLS](vendor/mbedtls/LICENSE)
+under its Apache 2.0 option. If your binary includes Mbed TLS, include its
+license when you distribute it. The Tree-sitter grammar is licensed under MIT.
