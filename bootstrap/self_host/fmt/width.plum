@@ -115,11 +115,13 @@ struct FlatLayout {
 // prefixes match the lexer byte ends. Stored prefixes start at stored_from,
 // or that index is one past the final prefix when all are byte-aligned.
 // Before absolute_from, each word holds unsigned differences from the byte
-// ends. The absolute region starts at a new word. Without absolute widths,
-// absolute_from is one past the final prefix.
+// ends. On larger sources, each block starts with a base word that the
+// packed differences are relative to. The absolute region starts at a new
+// word. Without absolute widths, absolute_from is one past the final prefix.
 struct FlatColumns {
     spans: lexer.LayoutSpans,
     stored_from: Int,
+    delta_blocks: Bool,
     absolute_from: Int,
     absolute_word_start: Int,
     words: Array[Int],
@@ -136,6 +138,10 @@ let FLAT_DELTAS_PER_WORD: Int = 64 / FLAT_DELTA_BITS
 
 let FLAT_DELTA_MASK: Int = (1 << FLAT_DELTA_BITS) - 1
 
+let FLAT_PACKED_WORDS_PER_DELTA_BLOCK: Int = 64
+
+let FLAT_DELTA_BLOCK_SIZE: Int = FLAT_PACKED_WORDS_PER_DELTA_BLOCK * FLAT_DELTAS_PER_WORD
+
 let pack_flat_columns (low: Int) (high: Int): Int = low | (high << FLAT_COLUMN_BITS)
 
 let flat_column (columns: FlatColumns) (i: Int): Int =
@@ -143,9 +149,14 @@ let flat_column (columns: FlatColumns) (i: Int): Int =
     else if i < columns.stored_from { columns.spans.end(i - 1) }
     else if i < columns.absolute_from {
         let slot = i - columns.stored_from;
-        let word = columns.words[slot / FLAT_DELTAS_PER_WORD];
+        let base_words = if columns.delta_blocks { slot / FLAT_DELTA_BLOCK_SIZE + 1 } else { 0 };
+        let base = if base_words > 0 {
+            columns.words[(base_words - 1) * (FLAT_PACKED_WORDS_PER_DELTA_BLOCK + 1)]
+        }
+        else { 0 };
+        let word = columns.words[slot / FLAT_DELTAS_PER_WORD + base_words];
         let delta = (word >> ((slot % FLAT_DELTAS_PER_WORD) * FLAT_DELTA_BITS)) & FLAT_DELTA_MASK;
-        columns.spans.end(i - 1) - delta
+        columns.spans.end(i - 1) - base - delta
     }
     else {
         let slot = i - columns.absolute_from;
@@ -245,6 +256,8 @@ let measure_flat_layout
     let columns: Array[Int] = [];
     let stored_from = 1;
     let prefix_count = token_count + 1;
+    let delta_blocks = source.bytes.len() > FLAT_DELTA_MASK;
+    let delta_base = 0;
     let absolute_from = prefix_count;
     let absolute_word_start = 0;
     let column = 0;
@@ -279,18 +292,27 @@ let measure_flat_layout
         column = column + gap_width + token_width;
         let prefix = i + 1;
         let delta = token_end - column;
+        let slot = prefix - stored_from;
+        // A small file's total difference always fits without block bases.
+        // Other files start each stored block at its first difference.
+        if delta_blocks && delta != 0 && absolute_from == prefix_count
+            && slot % FLAT_DELTA_BLOCK_SIZE == 0 {
+                columns = columns.push(delta);
+                delta_base = delta;
+            };
+        let relative_delta = delta - delta_base;
         if stored_from == prefix && delta == 0 {
             stored_from = prefix + 1;
-        } else if absolute_from == prefix_count && delta <= FLAT_DELTA_MASK {
-            let lane = (prefix - stored_from) % FLAT_DELTAS_PER_WORD;
-            column_word = column_word | (delta << (lane * FLAT_DELTA_BITS));
+        } else if absolute_from == prefix_count && relative_delta <= FLAT_DELTA_MASK {
+            let lane = slot % FLAT_DELTAS_PER_WORD;
+            column_word = column_word | (relative_delta << (lane * FLAT_DELTA_BITS));
             if lane == FLAT_DELTAS_PER_WORD - 1 {
                 columns = columns.push(column_word);
                 column_word = 0;
             };
         } else {
             if absolute_from == prefix_count {
-                if ((prefix - stored_from) % FLAT_DELTAS_PER_WORD) != 0 {
+                if (slot % FLAT_DELTAS_PER_WORD) != 0 {
                     columns = columns.push(column_word);
                 };
                 absolute_from = prefix;
@@ -332,6 +354,7 @@ let measure_flat_layout
         columns: FlatColumns {
             spans: lexed.spans,
             stored_from: stored_from,
+            delta_blocks: delta_blocks,
             absolute_from: absolute_from,
             absolute_word_start: absolute_word_start,
             words: columns,
@@ -394,6 +417,7 @@ pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
     let packed = FlatColumns {
         spans: lexer.tokenize_layout_spans("identifier", "<test>").spans,
         stored_from: 2,
+        delta_blocks: false,
         absolute_from: 2,
         absolute_word_start: 0,
         words: [pack_flat_columns(beyond_signed_half, FLAT_COLUMN_MASK)],
@@ -406,6 +430,7 @@ pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
     let wide = FlatColumns {
         spans: lexer.tokenize_layout_spans("abcdefghijklm", "<test>").spans,
         stored_from: 1,
+        delta_blocks: false,
         absolute_from: 2,
         absolute_word_start: 1,
         words: [5, FLAT_COLUMN_MASK + 1],
@@ -437,12 +462,12 @@ pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
 
 pub let test_width_column_deltas_transition_to_absolute_widths (): Unit = {
     for count in 1..6 {
-        // The first line break removes exactly the maximum narrow delta.
-        // The next line break removes one more byte.
-        let spaces = " ".repeat(FLAT_DELTA_MASK);
+        // The first line break opens a block. The next large gap
+        // overflows the block's remaining relative-delta range.
+        let spaces = " ".repeat(FLAT_DELTA_MASK + 1);
         let values = " y".repeat(count - 1);
         for tail in ["", " q"] {
-            let src = "x\n${spaces}y${values}\n z${tail}";
+            let src = "x\r\n y${values}\n${spaces}z${tail}";
             let lexed = lexer.tokenize_layout_spans(src, "<test>");
             let source = byte_line_source(src.as_bytes());
             let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
@@ -452,7 +477,7 @@ pub let test_width_column_deltas_transition_to_absolute_widths (): Unit = {
             assert_eq(flat.columns.absolute_from, count + 2);
             assert_eq(
                 flat.columns.absolute_word_start,
-                (count + FLAT_DELTAS_PER_WORD - 1)
+                1 + (count + FLAT_DELTAS_PER_WORD - 1)
                     / FLAT_DELTAS_PER_WORD
             );
             assert_eq(flat.columns.words.len(), flat.columns.absolute_word_start + 1 + extra);
@@ -462,6 +487,54 @@ pub let test_width_column_deltas_transition_to_absolute_widths (): Unit = {
             assert_eq(flat_column(flat.columns, flat.token_count), final_token * 2 - 1);
         };
     };
+}
+
+pub let test_width_column_deltas_rebase_across_blocks (): Unit = {
+    let count = 3 * FLAT_DELTA_BLOCK_SIZE + 5;
+    // A whole block's differences fit in 16 bits even as their base grows.
+    let spaces_per_gap = FLAT_DELTA_MASK / FLAT_DELTA_BLOCK_SIZE;
+    let gap = "\n".concat(" ".repeat(spaces_per_gap));
+    let input = "x".concat("${gap}x".repeat(count));
+    let overflow = " ".repeat(FLAT_DELTA_MASK + 1);
+    for tail in ["", "\n${overflow}z"] {
+        let src = input.concat(tail);
+        let lexed = lexer.tokenize_layout_spans(src, "<test>");
+        let source = byte_line_source(src.as_bytes());
+        let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
+        let extra = if tail == "" { 0 } else { 1 };
+        let value_count = count + 1 + extra;
+        assert_eq(flat.columns.stored_from, 2);
+        assert(flat.columns.delta_blocks);
+        for block in 0..4 {
+            assert_eq(
+                flat.columns.words[block * (FLAT_PACKED_WORDS_PER_DELTA_BLOCK + 1)],
+                (block * FLAT_DELTA_BLOCK_SIZE + 1) * spaces_per_gap
+            );
+        };
+        let absolute_from = if extra == 0 { flat.token_count + 1 } else { value_count };
+        assert_eq(flat.columns.absolute_from, absolute_from);
+        for i in 1..(value_count + 1) {
+            assert_eq(flat_column(flat.columns, i), 2 * i - 1);
+        };
+        assert_eq(flat_column(flat.columns, flat.token_count), 2 * value_count - 1);
+    };
+}
+
+pub let test_width_column_deltas_use_the_full_relative_lane (): Unit = {
+    let first = " ".repeat(FLAT_DELTA_MASK / 2);
+    let last = " ".repeat(FLAT_DELTA_MASK);
+    let src = "x\n${first}y\n${last}z";
+    let lexed = lexer.tokenize_layout_spans(src, "<test>");
+    let source = byte_line_source(src.as_bytes());
+    let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
+    assert(flat.columns.delta_blocks);
+    assert_eq(flat.columns.absolute_from, flat.token_count + 1);
+    assert_eq(flat.columns.words.len(), 2);
+    assert_eq(flat.columns.words[0], FLAT_DELTA_MASK / 2);
+    assert_eq(flat_column(flat.columns, 1), 1);
+    assert_eq(flat_column(flat.columns, 2), 3);
+    assert_eq(flat_column(flat.columns, 3), 5);
+    assert_eq(flat_column(flat.columns, flat.token_count), 5);
 }
 
 pub let test_width_suffix_caps_long_delimiter_runs (): Unit = {
