@@ -106,7 +106,7 @@ let format_width_kept (path: String) (src: String) (kept: Array[lexer.TokenRange
 struct FlatLayout {
     columns: FlatColumns,
     token_count: Int,
-    // Token indices in source order, with at most one entry per token.
+    // Nonempty boundary blocks, or individual token indices in wide sources.
     hard_boundaries: Array[Int],
     suffix_stops: Array[Int]
 }
@@ -224,11 +224,62 @@ let flat_suffix_width (flat: FlatLayout) (end: Int): Int =
         )
     }
 
-// Find the last hard boundary before end and check whether it is in [start, end).
+// The low half marks boundaries within an occupied block. Bias the block
+// index in the high half so signed words sort in source order.
+let HARD_BOUNDARY_BLOCK_SIZE: Int = 32
+
+let HARD_BOUNDARY_MASK: Int = (1 << HARD_BOUNDARY_BLOCK_SIZE) - 1
+
+let HARD_BOUNDARY_BLOCK_BIAS: Int = 1 << (HARD_BOUNDARY_BLOCK_SIZE - 1)
+
+let MAX_PACKED_BOUNDARY_TOKENS: Int = (HARD_BOUNDARY_MASK + 1) * HARD_BOUNDARY_BLOCK_SIZE
+
+let hard_boundary_block_key (block: Int): Int =
+    (block - HARD_BOUNDARY_BLOCK_BIAS) << HARD_BOUNDARY_BLOCK_SIZE
+
+let hard_boundary_block (word: Int): Int =
+    (word >> HARD_BOUNDARY_BLOCK_SIZE) + HARD_BOUNDARY_BLOCK_BIAS
+
+let boundary_mask_reaches_start (block: Int) (mask: Int) (start: Int): Bool = {
+    let first_block = start / HARD_BOUNDARY_BLOCK_SIZE;
+    block > first_block
+        || (block == first_block && (mask >> (start % HARD_BOUNDARY_BLOCK_SIZE)) != 0)
+}
+
+let packed_hard_boundary (words: Array[Int]) (start: Int) (end: Int): Bool = {
+    let end_block = (end - 1) / HARD_BOUNDARY_BLOCK_SIZE;
+    let end_key = hard_boundary_block_key(end_block) | HARD_BOUNDARY_MASK;
+    if words[0] > end_key { false }
+    else {
+        let last = offset_index(words, end_key, 0, words.len());
+        let word = words[last];
+        let block = hard_boundary_block(word);
+        let mask = if block == end_block {
+            word & ((1 << (1 + (end - 1) % HARD_BOUNDARY_BLOCK_SIZE)) - 1)
+        } else { word & HARD_BOUNDARY_MASK };
+        if mask != 0 { boundary_mask_reaches_start(block, mask, start) }
+        // The end block has boundaries only at or after end. The previous
+        // occupied block, if any, is wholly before end.
+        else if last > 0 {
+            let previous = words[last - 1];
+            boundary_mask_reaches_start(
+                hard_boundary_block(previous),
+                previous & HARD_BOUNDARY_MASK,
+                start
+            )
+        } else { false }
+    }
+}
+
+// Find a hard boundary in the half-open range [start, end).
 let flat_has_hard_boundary (flat: FlatLayout) (start: Int) (end: Int): Bool = {
     let boundaries = flat.hard_boundaries;
+    if start >= end || boundaries.is_empty() { false }
+    else if flat.token_count <= MAX_PACKED_BOUNDARY_TOKENS {
+        packed_hard_boundary(boundaries, start, end)
+    }
     // offset_index returns index zero even if end precedes every boundary.
-    if start >= end || boundaries.is_empty() || boundaries[0] >= end { false }
+    else if boundaries[0] >= end { false }
     else { boundaries[offset_index(boundaries, end - 1, 0, boundaries.len())] >= start }
 }
 
@@ -263,6 +314,9 @@ let measure_flat_layout
     let column = 0;
     let column_word = 0;
     let hard_boundaries: Array[Int] = [];
+    let packed_boundaries = token_count <= MAX_PACKED_BOUNDARY_TOKENS;
+    let boundary_block = -1;
+    let boundary_word = 0;
     let suffix_stops: Array[Int] = [];
     let suffix_word = 0;
     let previous_end = 0;
@@ -328,7 +382,19 @@ let measure_flat_layout
         };
         if comment || (literal && next_lf_byte(source.bytes, gap_end, token_end) < token_end)
             || expanded_brace {
-                hard_boundaries = hard_boundaries.push(i);
+                if packed_boundaries {
+                    let block = i / HARD_BOUNDARY_BLOCK_SIZE;
+                    if block != boundary_block {
+                        if boundary_block >= 0 {
+                            hard_boundaries = hard_boundaries.push(boundary_word);
+                        };
+                        boundary_block = block;
+                        boundary_word = hard_boundary_block_key(block);
+                    };
+                    boundary_word = boundary_word | (1 << (i % HARD_BOUNDARY_BLOCK_SIZE));
+                } else {
+                    hard_boundaries = hard_boundaries.push(i);
+                };
             };
         let suffix_slot = i % SUFFIX_BITS_PER_WORD;
         if comment
@@ -349,6 +415,9 @@ let measure_flat_layout
     else { packed_absolute && ((prefix_count - absolute_from) & 1) == 1 };
     if trailing_word {
         columns = columns.push(column_word);
+    };
+    if boundary_block >= 0 {
+        hard_boundaries = hard_boundaries.push(boundary_word);
     };
     FlatLayout {
         columns: FlatColumns {
@@ -399,7 +468,7 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
         for i in 0..columns.len() {
             assert_eq(flat_column(flat.columns, i), columns[i]);
         };
-        assert_eq(flat.hard_boundaries, [5, 7]);
+        assert_eq(flat.hard_boundaries, [hard_boundary_block_key(0) | (1 << 5) | (1 << 7)]);
         assert(!flat_has_hard_boundary(flat, 0, 5));
         assert(flat_has_hard_boundary(flat, 5, 6));
         assert(!flat_has_hard_boundary(flat, 6, 7));
@@ -410,6 +479,54 @@ pub let test_width_measure_keeps_raw_lf_hard_boundaries (): Unit = {
             assert_eq(flat_suffix_width(flat, lexed.tokens.len() - reverse), suffixes[reverse]);
         };
     }
+}
+
+pub let test_width_hard_boundary_ranges_across_blocks (): Unit = {
+    let boundaries = [0, 2, 31, 39, 63, 95, 128];
+    let input = "";
+    for i in 0..133 {
+        input = input.concat(if boundaries.any(|at| at == i) { "// keep\nx " } else { "x " });
+    };
+    let lexed = lexer.tokenize_layout_spans(input, "<test>");
+    let source = byte_line_source(input.as_bytes());
+    let flat = measure_flat_layout(source, lexed, matching_groups(lexed.tokens));
+    assert_eq(flat.hard_boundaries.len(), 4);
+    for start in 0..(flat.token_count + 1) {
+        for end in start..(flat.token_count + 1) {
+            let expected = boundaries.any(|at| start <= at && at < end);
+            assert_eq(flat_has_hard_boundary(flat, start, end), expected);
+        };
+    };
+}
+
+pub let test_width_hard_boundary_blocks_keep_signed_order (): Unit = {
+    let block = HARD_BOUNDARY_BLOCK_BIAS;
+    let start = block * HARD_BOUNDARY_BLOCK_SIZE;
+    let words = [
+        hard_boundary_block_key(block - 1) | (1 << (HARD_BOUNDARY_BLOCK_SIZE - 1)),
+        hard_boundary_block_key(block) | (1 << 2),
+        hard_boundary_block_key(HARD_BOUNDARY_MASK) | 1
+    ];
+    assert(packed_hard_boundary(words, start - 1, start + 2));
+    assert(!packed_hard_boundary(words, start, start + 2));
+    assert(packed_hard_boundary(words, start + 1, start + 3));
+    let max_tokens = MAX_PACKED_BOUNDARY_TOKENS;
+    assert(packed_hard_boundary(words, max_tokens - HARD_BOUNDARY_BLOCK_SIZE, max_tokens));
+    let lexed = lexer.tokenize_layout_spans("", "<test>");
+    let flat = measure_flat_layout(
+        byte_line_source("".as_bytes()),
+        lexed,
+        matching_groups(lexed.tokens)
+    );
+    let wide = FlatLayout {
+        columns: flat.columns,
+        token_count: max_tokens + 4,
+        hard_boundaries: [max_tokens - 1, max_tokens + 2],
+        suffix_stops: []
+    };
+    assert(flat_has_hard_boundary(wide, max_tokens - 1, max_tokens));
+    assert(!flat_has_hard_boundary(wide, max_tokens, max_tokens + 2));
+    assert(flat_has_hard_boundary(wide, max_tokens, max_tokens + 3));
 }
 
 pub let test_width_columns_preserve_unsigned_halves_and_wide_counts (): Unit = {
