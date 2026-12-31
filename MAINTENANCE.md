@@ -6,10 +6,24 @@ before.
 [DESIGN.md](DESIGN.md) is the history — why things are the way they
 are. This is the operating manual.
 
+## From a fresh clone
+
+With Clang installed, build a local compiler before using the guarded
+`./sh` wrapper or the test harnesses.
+
+```sh
+./bootstrap/from-seed -o sh.seed
+./sh.seed build bootstrap/self_host -o sh.real
+./sh version
+```
+
+The IR seed is tracked. Keep the local executable out of Git. CI builds
+from the seed and packages releases separately. Rebuild after editing
+compiler sources with `SH_TIMEOUT=600 ./sh build bootstrap/self_host -o sh.real`.
+
 ## Before you commit
 
 ```sh
-./sh build bootstrap/self_host -o sh.real   # your change, compiled in
 for h in check-version help-check check-shims check-declares check-builtins cross-check \
          lsp-smoke test-smoke net-smoke cli-smoke build-cache-check \
          self-test stdin-smoke tty-smoke check-docs check-doc-names check-build-modes \
@@ -145,7 +159,7 @@ compiler with the required behavior after CI's single source rebuild.
 ./bootstrap/check-seed     # confirm
 ```
 
-Each refresh puts ~6MB of generated text into history, so it belongs in
+Each refresh adds generated LLVM IR to history, so it belongs in
 its own commit with a reason. A good reason: `check-seed` failed, or
 you are cutting a release.
 
@@ -190,31 +204,17 @@ with nothing connecting it to the seed.
 
 ## Merge conflicts in generated files
 
-Four checked-in files are build OUTPUTS, and every one of them conflicts
-whenever two branches touch the compiler:
+Regenerate these three tracked files when their inputs conflict.
 
 | file | produced by |
 |---|---|
-| `sh.real` | `./sh build bootstrap/self_host -o sh.real` |
 | `bootstrap/seed/plum.ll` | `./bootstrap/gen-seed` |
 | `bootstrap/seed/shims.sha256` | `./bootstrap/gen-seed` |
 | `bootstrap/self_host/shims/shims.plum` | `python3 bootstrap/gen-shims` |
 
-**Never resolve one by choosing a side, and never hand-edit one.**
-Picking "ours" or "theirs" gives you an artifact built from source that
-no longer exists — a compiler binary missing half the merge, or a seed
-that disagrees with `native_stdlib/`. Neither fails at merge time. Both
-fail later, somewhere confusing.
-
-`sh.real` makes this obvious because git cannot even pretend: it is a
-binary, so you get `warning: Cannot merge binary files` and whichever
-side git happened to leave in the tree. The other three are text and
-will happily produce a "clean" result that is garbage — `plum.ll` is a
-quarter of a million lines of generated IR, and a three-way merge of it
-means nothing at all.
-
-So: **resolve the real source first, then rebuild the outputs from it**,
-in dependency order, because each one feeds the next.
+Resolve the handwritten source first. A clean textual merge of generated
+IR can still combine incompatible compiler versions. Rebuild affected
+outputs in dependency order.
 
 ```sh
 # 1. Resolve every hand-written conflict (source, docs) and check it.
@@ -226,15 +226,13 @@ git status --short | grep '^UU'
 #    either side.
 python3 bootstrap/gen-shims
 
-# 3. The compiler, from the merged source, using whatever working
-#    compiler you have (the conflicted `sh.real` in your tree is fine
-#    -- it only has to compile the merge, not contain it).
-./sh build bootstrap/self_host -o sh.real.new && mv sh.real.new sh.real
+# 3. Use a working local compiler to compile the merged source.
+SH_TIMEOUT=600 ./sh build bootstrap/self_host -o sh.real.new && mv sh.real.new sh.real
 
 # 4. The seed, from the compiler you just built.
 ./bootstrap/gen-seed
 
-git add sh.real bootstrap/seed bootstrap/self_host/shims/shims.plum
+git add bootstrap/seed bootstrap/self_host/shims/shims.plum
 ```
 
 Then **verify before committing**, because a merge is the one moment

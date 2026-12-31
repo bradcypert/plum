@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
 # THE SELF-SUFFICIENCY CHECK.
 #
-# `bootstrap-check` proves the compiler compiled by ITSELF is the same
-# compiler — but it drives every stage through `plum compile-ir`, so the
-# Rust compiler is still holding the tools. This asks a different
-# question, and the one that actually gates deprecation:
-#
-#   can the self-hosted compiler build the self-hosted compiler,
-#   start to finish, with no Rust compiler involved at all?
+# The fixed-point check links emitted IR with clang directly. Here the
+# compiler drives the entire build, including native source discovery.
 #
 # It runs from an unrelated working directory ON PURPOSE. `sh build`
 # used to read `native_stdlib/` relative to the CURRENT directory, so it

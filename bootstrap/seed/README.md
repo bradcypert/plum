@@ -16,8 +16,8 @@ building it needs a Plum compiler, and this is that compiler in a form
 
 IR is text: readable, diffable, and reviewable in a pull request the way
 a checked-in `.so` never is. It is also platform-independent enough to
-build anywhere clang runs, which a committed binary is not. The cost is
-6MB of generated text, which is why it is refreshed rarely (below).
+build anywhere clang runs, which a committed binary is not. The IR is
+large, so refresh it only when needed.
 
 ## Why this exists at all
 
@@ -64,5 +64,4 @@ and what it produces emits IR identical to the current compiler's. A
 seed that built but produced a DIFFERENT compiler would silently
 bootstrap something other than this source tree.
 
-Each refresh puts ~6MB of generated text into history, so it should be
-a deliberate commit with a reason, not a reflex.
+Record the reason for a seed refresh in its commit message.

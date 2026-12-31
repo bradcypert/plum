@@ -5,3 +5,10 @@
 /sh.next
 /sh.broken
 /sh.test
+/sh.real
+/sh.real.exe
+/sh.real.new
+/sh.seed.exe
+/plum
+/plum.exe
+/docs/*-measurements.json

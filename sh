@@ -56,6 +56,11 @@
 # whose footprint has not been measured here.
 set -u
 real="$(dirname "$(readlink -f "$0")")/sh.real"
+if [ ! -x "$real" ]; then
+    echo "Missing local Plum compiler. From the repository root, run:" >&2
+    echo "  ./bootstrap/from-seed -o sh.seed && ./sh.seed build bootstrap/self_host -o sh.real" >&2
+    exit 1
+fi
 
 # BOTH guards degrade, and until 2026-09-03 only one of them did.
 # `timeout` is GNU coreutils: macOS ships nothing under that name and

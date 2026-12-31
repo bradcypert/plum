@@ -4,7 +4,7 @@
 # The standard way to validate a self-hosting compiler, and the only
 # check that actually proves it:
 #
-#   stage 1  sh   -- the self-hosted compiler, built by the RUST compiler
+#   stage 1  sh   -- the self-hosted compiler, built from the LLVM seed
 #   stage 2  sh2  -- the self-hosted compiler, built by stage 1
 #   stage 3  ---  -- the self-hosted compiler, built by stage 2
 #
@@ -17,8 +17,7 @@
 # That is a much stronger statement than "the test suite passes": it
 # says the compiler compiled by itself is the same compiler.
 #
-# Run from the repo root, after `cargo build --release` and
-# `plum build bootstrap/self_host -o sh.real`.
+# Run after building sh.real as described in MAINTENANCE.md.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
