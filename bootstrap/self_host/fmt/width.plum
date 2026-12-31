@@ -1013,6 +1013,31 @@ let consume_header_indent (breaks: HeaderBreaks) (i: Int) (forced: Int): Int =
         OverlappingBreaks(by_token) => Map.get(by_token, i).unwrap_or(forced),
     }
 
+// For a forced break, expanded_gap_bytes keeps up to one blank line.
+// Match its newline bytes and spaces before rendering.
+let width_gap_matches_indent
+    (bytes: Bytes)
+    (start: Int)
+    (end: Int)
+    (indent: Int)
+    (newline: String): Bool
+= {
+    let prefix_len = end - start - indent;
+    let newline_len = newline.len();
+    (prefix_len == newline_len || prefix_len == 2 * newline_len)
+        && lexer.source_range_matches(bytes, start, start + newline_len, newline)
+        && (
+            prefix_len == newline_len
+                || lexer.source_range_matches(
+                    bytes,
+                    start + newline_len,
+                    start + prefix_len,
+                    newline
+                )
+        )
+        && only_spaces(bytes, start + prefix_len, end)
+}
+
 let width_gap
     (x: WidthLayout)
     (i: Int)
@@ -1034,6 +1059,9 @@ let width_gap
         && (col >= 0 || ((inline || shift != 0) && next_lf_byte(bytes, start, end) < end));
     if !needs_formatting {
         width_advance_gap(x, bytes, start, end);
+    } else if col >= 0 && width_gap_matches_indent(bytes, start, end, col, x.newline) {
+        x.column.set(col);
+        x.indent.set(col);
     } else {
         let formatted = if col >= 0 {
             expanded_gap_bytes(bytes, start, end, col, false, closing, x.newline)
@@ -1060,6 +1088,50 @@ let width_gap
         width_replace_gap(x, start, end, text);
         width_advance_gap(x, text.as_bytes(), 0, text.len());
     };
+}
+
+pub let test_width_matches_exact_forced_gap_bytes (): Unit = {
+    let raw_bytes = Bytes.from_array([10, 128, 32, 32]);
+    let raw_gap = lexer.source_byte_text(raw_bytes, 0, raw_bytes.len());
+    for fixture in [
+        ("", true),
+        ("\n", true),
+        ("\n  ", true),
+        ("\n\n  ", true),
+        ("\r\n", true),
+        ("\r\n  ", true),
+        ("\r\n\r\n  ", true),
+        ("\n\r\n  ", false),
+        ("\n\n\n  ", false),
+        ("\n \n  ", false),
+        ("\n\t", false),
+        (" // λ\n  ", false),
+        (raw_gap, false)
+    ] {
+        let (gap, plain) = fixture;
+        let src = "x${gap}y";
+        let bytes = src.as_bytes();
+        let end = src.len() - 1;
+        for newline in ["\n", "\r\n"] {
+            for indent in [0, 1, 2, 4, 100] {
+                let rendered = expanded_gap_bytes(bytes, 1, end, indent, false, true, newline);
+                assert_eq(
+                    width_gap_matches_indent(bytes, 1, end, indent, newline),
+                    plain && lexer.source_range_matches(bytes, 1, end, rendered)
+                );
+            };
+        };
+    };
+}
+
+pub let test_width_reuses_forced_gap_at_kept_range_exit (): Unit = {
+    let arg = "a".repeat(54);
+    let input = "f(${arg},\r\n    ${arg}, ${arg})\r\n";
+    let expected = "f(\r\n    ${arg},\r\n    ${arg},\r\n    ${arg}\r\n)\r\n";
+    // Protect the first comma. Its following gap already matches.
+    let kept = [lexer.TokenRange { first: 3, after: 4 }];
+    assert_eq(format_width_kept("<test>", input, kept), expected);
+    assert_eq(format_width_kept("<test>", expected, kept), expected);
 }
 
 pub let test_width_preserves_prefix_and_literal_bytes (): Unit = {
