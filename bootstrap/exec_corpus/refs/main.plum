@@ -1,6 +1,7 @@
 struct Point { x: Int, y: Int }
 
 let main (): Unit = {
+    disconnect();
     let counter = ref(0);
     counter.set(counter.get() + 1);
     counter.set(counter.get() + 41);
@@ -21,4 +22,16 @@ let main (): Unit = {
     add(20);
     add(12);
     println(total.get().to_string());
+}
+
+// The callback captures its owning slot. Explicitly disconnect it so
+// LeakSanitizer catches regressions in release of the old payload.
+let disconnect (): Unit = {
+    let slot: Ref[Option[(Int) -> Unit]] = ref(None);
+    slot.set(Some(|n: Int| if n == 0 { slot.set(None) } else { () }));
+    match slot.get() {
+        Some(callback) => callback(0),
+        None => assert(false),
+    };
+    assert(Option.is_none(slot.get()));
 }

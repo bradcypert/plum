@@ -709,6 +709,37 @@ Text only: the result is a `String`, so this covers templates, schemas,
 SQL, fixtures and help text, but not images. A missing file is a
 compile error pointing at the call.
 
+## Shared references and cycles
+
+A `Ref[T]` owns its current value. A closure stored in a reference can
+capture that same reference. Dropping the last outside name then leaves
+both objects alive. Plum has no weak reference or cycle collector.
+
+For a graph, keep the nodes in one owning collection and store IDs for
+back edges. Look up an ID when needed and handle a missing node. Avoid
+reusing an ID while a stale reference could still name it.
+
+When a callback must capture its slot, clear the slot on completion and
+on cancellation. Here the callback unregisters itself before returning.
+
+```plum
+let main (): Unit = {
+    let slot: Ref[Option[(Int) -> Unit]] = ref(None);
+    slot.set(Some(|n: Int| {
+        slot.set(None);
+        println(n)
+    }));
+    match slot.get() {
+        Some(callback) => callback(42),
+        None => (),
+    };
+}
+```
+
+```
+42
+```
+
 ## Concurrency
 
 `spawn`/`.join()` for tasks, and channels (`Sender`/`Receiver`) with
