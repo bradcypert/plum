@@ -35,11 +35,13 @@ jobs:
           clang --version
       - name: seed -> compiler
         run: |
+          # Per-process runaway guard. Keep ASan tests outside this limit.
+          ulimit -v 4194304
           ./bootstrap/from-seed -o sh.seed
           ./sh.seed build bootstrap/self_host -o sh.real
           ./sh version
       - name: the seed is still current
-        run: ./bootstrap/check-seed --seed-compiler ./sh.seed
+        run: prlimit --as=4294967296 -- ./bootstrap/check-seed --seed-compiler ./sh.seed
       # A tar preserves executable permissions across artifact downloads.
       # Every consumer uses this run's compiler; no cross-run compiler cache.
       - name: archive freshly built compiler
@@ -112,13 +114,13 @@ jobs:
       - name: restore freshly built compiler
         run: tar -xzf plum-linux-compiler.tar.gz
       - name: the compiler reproduces itself
-        run: ./bootstrap/bootstrap-check
+        run: prlimit --as=4294967296 -- ./bootstrap/bootstrap-check
       - name: the compiler stays within its memory ceilings
-        run: ./bootstrap/mem-check
+        run: prlimit --as=4294967296 -- ./bootstrap/mem-check
       - name: debug builds carry Plum line information
         run: ./bootstrap/debug-info-check
       - name: it can build itself with no Rust, from any directory
-        run: ./bootstrap/self-sufficiency
+        run: prlimit --as=4294967296 -- ./bootstrap/self-sufficiency
 
   corpus:
     name: Linux sanitizer corpus (${{ matrix.shard }}/2)
@@ -571,6 +573,8 @@ jobs:
           clang --version
       - name: seed -> compiler
         run: |
+          # Per-process runaway guard. Keep ASan tests outside this limit.
+          ulimit -v 4194304
           ./bootstrap/from-seed -o sh.seed
           ./sh.seed build bootstrap/self_host -o sh.real
       - name: archive freshly built compiler
@@ -603,15 +607,11 @@ jobs:
       - name: restore freshly built compiler
         run: tar -xzf plum-linux-arm64-compiler.tar.gz
       - name: the compiler reproduces itself
-        run: ./bootstrap/bootstrap-check
+        run: prlimit --as=4294967296 -- ./bootstrap/bootstrap-check
 
-      # Peak RSS, asserted. `./sh`'s cgroup ceiling needs a user session
-      # bus that no runner has, so it silently degrades here and every
-      # `SH_MEM` in `bootstrap/` is inert on CI. This uses `getrusage`
-      # instead, and is the only thing standing between a memory
-      # regression and nobody noticing.
+      # The lower RSS budgets catch regressions before the runaway cap.
       - name: the compiler stays within its memory ceilings
-        run: ./bootstrap/mem-check
+        run: prlimit --as=4294967296 -- ./bootstrap/mem-check
 
       # The leak oracle, which only Linux has.
       - name: corpus

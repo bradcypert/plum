@@ -52,6 +52,11 @@ Use `./bootstrap/time-harnesses --measure` on an idle machine to time the
 full loop. The table records historical samples. CI runs expensive suites
 in parallel and splits the Linux sanitizer corpus into two shards.
 
+Linux CI caps each non-sanitized bootstrap process at 4 GiB of virtual
+address space as a runaway backstop. The lower RSS and allocation
+regression budgets in `mem-check` measure actual usage. Sanitized programs
+need large address reservations and run outside the virtual memory cap.
+
 ## The harnesses
 
 | script | what it proves | time |

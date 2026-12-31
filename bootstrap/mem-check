@@ -1,19 +1,10 @@
 #!/usr/bin/env bash
 # PEAK MEMORY, asserted rather than hoped for.
 #
-# `./sh` caps the compiler with a cgroup `MemoryMax`, but that guard
-# needs `systemd-run --user`, which needs a user session bus -- and a CI
-# runner does not have one. The wrapper notices and degrades to a plain
-# `timeout`, silently and by design, so **on CI there is no memory
-# ceiling at all**. Every `SH_MEM` value in `bootstrap/` is therefore a
-# developer-desktop guard and nothing else.
-#
-# That left the one measurement worth keeping honest unenforced
-# anywhere automated. Type-checking the whole compiler peaked at 731 MB
-# until tail calls in a cycle started returning early, and 57 MB after;
-# a regression back would have been invisible to CI. This asserts it
-# with `getrusage`, which needs no cgroup, no root and no session bus,
-# and so works everywhere Python does.
+# The Linux bootstrap jobs have a loose address-space limit to stop
+# runaways even without a user cgroup. A regression from 57 MB to
+# 731 MB can still fit under it. Measure peak RSS with getrusage and
+# enforce much tighter budgets for each compiler workload.
 #
 # **Only operations the COMPILER performs alone are checked.** Anything
 # that links shells out to clang, and clang's footprint dwarfs ours and
