@@ -3,10 +3,7 @@
 // Run: `plum run examples/option_result`
 // Build: `plum build examples/option_result -o out && ./out`
 
-// A plain struct instead of a `(String, Int)` tuple — general tuples
-// aren't yet supported by native codegen (see README's Standard
-// library section), so this codebase's own convention (see `Array.zip`
-// -> `Zipped { first, second }`) is a named struct instead.
+// Named fields keep the price and item name clear at each use.
 struct PriceEntry {
     name: String,
     price: Int,
@@ -21,9 +18,6 @@ let menu (): Array[PriceEntry] = [
 // A lookup that can fail: linear search, returning `Option[Int]`
 // instead of a sentinel or a null.
 let find_price (name: String): Option[Int] =
-    // `item`'s type annotation is required: an unannotated parameter
-    // used only for field access can't infer a struct type from that
-    // alone (see README's "Algebraic data types" section).
     match Array.find(menu(()), |item: PriceEntry| item.name == name) {
         Some(item) => Some(item.price),
         None => None,
@@ -42,8 +36,8 @@ let main (): Unit = {
 
     // Chaining through `match` when the shape doesn't fit a combinator.
     let describe = |name: String| match find_price(name) {
-        Some(p) => name.concat(" costs ").concat(p.to_string()),
-        None => name.concat(" is not on the menu"),
+        Some(p) => "${name} costs ${p}",
+        None => "${name} is not on the menu",
     };
     println(describe("banana"));
     println(describe("kiwi"));

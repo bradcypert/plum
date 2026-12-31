@@ -22,28 +22,28 @@ let build_config (): JsonValue =
 // `JsonValue` is a plain enum — no accessor helpers, `match` directly.
 let describe (v: JsonValue): String = match v {
     JsonNull => "null",
-    JsonBool(b) => if b { "a bool: true" } else { "a bool: false" },
-    JsonNumber(n) => "a number: ".concat(n.to_string()),
-    JsonString(s) => "a string: ".concat(s),
-    JsonArray(items) => "an array of ".concat(items.len().to_string()).concat(" item(s)"),
-    JsonObject(entries) => "an object with ".concat(entries.len().to_string()).concat(" key(s)"),
+    JsonBool(b) => "a bool: ${b}",
+    JsonNumber(n) => "a number: ${n}",
+    JsonString(s) => "a string: ${s}",
+    JsonArray(items) => "an array of ${items.len()} item(s)",
+    JsonObject(entries) => "an object with ${entries.len()} key(s)",
 }
 
 let main (): Unit = {
     let config = build_config(());
     match json_stringify(config) {
-        Err(e) => println("serialization failed: ".concat(e)),
+        Err(e) => println("serialization failed: ${e}"),
         Ok(text) => {
             println(text);
 
             let path = "plum_demo_config.json";
             match Os.write_file(path, text) {
-                Err(e) => println("write failed: ".concat(e)),
+                Err(e) => println("write failed: ${e}"),
                 Ok(_) => {
                     match Os.read_file(path) {
-                        Err(e) => println("read failed: ".concat(e)),
+                        Err(e) => println("read failed: ${e}"),
                         Ok(contents) => match json_parse(contents) {
-                            Err(e) => println("parse failed: ".concat(e)),
+                            Err(e) => println("parse failed: ${e}"),
                             Ok(parsed) => {
                                 println(describe(parsed));
                                 // Structural equality — generated for every

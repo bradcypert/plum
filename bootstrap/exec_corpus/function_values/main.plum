@@ -19,6 +19,11 @@
 
 enum Shape { Circle(Int), Square }
 
+let describe (s: Shape): String = match s {
+    Circle(r) => "circle ${r}",
+    Square => "square",
+}
+
 let double (n: Int): Int = n * 2
 
 let add (a: Int) (b: Int): Int = a + b
@@ -30,6 +35,10 @@ let pick (): (Int) -> Int = double
 let main (): Unit = {
     // As a callback.
     println(Array.map([1, 2, 3], double).to_string());
+    let shapes = [Circle(2), Square];
+    let descriptions = shapes |> Array.map(_, describe);
+    assert_eq(descriptions, ["circle 2", "square"]);
+    assert_eq(shapes.map(describe), descriptions);
     // Bound to a variable, then called.
     let f = double;
     println(f(4).to_string());

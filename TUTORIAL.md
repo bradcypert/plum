@@ -44,7 +44,7 @@ expression gives the block its value.
 ```plum
 let describe (n: Int): String = {
     let label = if n > 0 { "positive" } else { "not positive" };
-    label.concat(": ").concat(n.to_string())
+    "${label}: ${n}"
 }
 
 let main (): Unit = println(describe(7))
@@ -53,6 +53,8 @@ let main (): Unit = println(describe(7))
 ```
 positive: 7
 ```
+
+Inside a string, `${n}` evaluates the expression and inserts its text.
 
 ## 3. Structs
 
@@ -64,7 +66,7 @@ let shifted (p: Point) (by: Int): Point = Point { x: p.x + by, y: p.y + by }
 let main (): Unit = {
     let p = Point { x: 1, y: 2 };
     let q = shifted(p, 10);
-    println(q.x.to_string().concat(", ").concat(q.y.to_string()))
+    println("${q.x}, ${q.y}")
 }
 ```
 
@@ -72,8 +74,9 @@ let main (): Unit = {
 11, 12
 ```
 
-`shifted` returns a new `Point`. The original `p` still has coordinates
-`(1, 2)`.
+Declare each parameter in its own parentheses and separate arguments
+with commas at the call site. `shifted(p, 10)` returns a new point. The
+original `p` still has coordinates `(1, 2)`.
 
 To change one field of a big struct, use functional update. `..base`
 fills in the rest:
@@ -84,7 +87,7 @@ struct Config { host: String, port: Int, verbose: Bool }
 let main (): Unit = {
     let base = Config { host: "localhost", port: 80, verbose: false };
     let dev = Config { port: 8080, ..base };
-    println(dev.host.concat(":").concat(dev.port.to_string()))
+    println("${dev.host}:${dev.port}")
 }
 ```
 
@@ -130,7 +133,7 @@ or `None` to handle both cases.
 let main (): Unit = {
     let found = Array.find([1, 2, 3], |n| n > 2);
     let text = match found {
-        Some(n) => "found ".concat(n.to_string()),
+        Some(n) => "found ${n}",
         None => "nothing",
     };
     println(text)
@@ -147,7 +150,7 @@ An operation that can fail is a `Result[T, E]`:
 let main (): Unit = {
     match String.parse_int("41") {
         Ok(n) => println((n + 1).to_string()),
-        Err(e) => println("bad number: ".concat(e)),
+        Err(e) => println("bad number: ${e}"),
     }
 }
 ```
@@ -170,9 +173,11 @@ let main (): Unit =
 ## 6. Arrays and methods
 
 ```plum
+let double (n: Int) = n * 2
+
 let main (): Unit = {
     let xs = [1, 2, 3, 4];
-    let doubled = xs.map(|n| n * 2);
+    let doubled = xs.map(double);
     println(doubled.to_string());
     println(Array.fold(doubled, 0, |acc, n| acc + n).to_string())
 }
@@ -183,7 +188,8 @@ let main (): Unit = {
 20
 ```
 
-`xs.map(f)` is shorthand for `Array.map(xs, f)`. You can use the same
+Pass `double` by name to apply it to each element. `xs.map(double)` is
+shorthand for `Array.map(xs, double)`. You can use the same
 syntax for your own types. Define a function under the type's name with
 the receiver as its first parameter.
 

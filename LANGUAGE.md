@@ -22,6 +22,13 @@ let main (): Unit = {
 12
 ```
 
+Declare one parameter per group and pass arguments together, as in
+`sum(3, total)`. Supplying only the first argument, `sum(3)`, returns a
+function that takes the remaining argument. You can also pass a named
+function directly, as in `Array.map(values, total_of)` for an array of arrays.
+Special forms such as `println` need a wrapper such as `|s: String| println(s)`
+when used as callbacks.
+
 Inferable functions can call later declarations. Plum fixes each omitted
 return type from the body before using it at call sites. If the body leaves
 part of the type open, supply a return annotation such as `: Array[Int]`
@@ -427,7 +434,7 @@ reclamation of every temporary.
 struct Point { x: Int, y: Int }
 
 let Point.add (a: Point) (b: Point): Point = Point { x: a.x + b.x, y: a.y + b.y }
-let Point.show (p: Point): String = p.x.to_string().concat(",").concat(p.y.to_string())
+let Point.show (p: Point): String = "${p.x},${p.y}"
 
 let main (): Unit = {
     let p = Point { x: 1, y: 2 };
@@ -491,10 +498,8 @@ let read_two (): Result[String, String] = match Os.read_file("a.txt") {
 let main (): Unit = println(read_two(()))
 ```
 
-Note the call site: `read_two(())`, not `read_two()`. Every function
-takes exactly one (possibly curried) argument; a `()` parameter list
-in a declaration is shorthand for one `Unit`-typed parameter, not zero
-parameters, so calling it explicitly passes the unit value `()`.
+An empty parameter group in a declaration stands for a single `Unit`
+parameter. Both `read_two()` and `read_two(())` pass that value.
 
 For the common cases, combinators avoid writing the `match` out by
 hand. [MODULES.md](MODULES.md#standard-library) has the full list;
@@ -522,17 +527,21 @@ let total = Array.fold(xs, 0, |acc, x| acc + x); // 6
 let ys = xs.push(4);                             // [1, 2, 3, 4]; xs itself is untouched
 ```
 
-`map`/`filter`/`fold` are the one part of the standard library that's
-implemented as compiler primitives (not ordinary Plum functions) —
-called as `Array.map(xs, f)`, never `xs.map(f)`. Dot-call syntax
-(`value.name(...)`) is reserved exclusively for the small, fixed set of
-zero-argument core value conversions (`.to_string()`, `.to_int()`,
-`.round_to_int()`, `.to_float()`, `.as_cstr()`, plus true mutation-shaped
-array/string operations like `.push()`/`.len()`); every stdlib function
-that takes real arguments, `map`/`filter`/`fold` included, is always
-`Type.func(value, ...args)`. This keeps the rule simple to remember
-("does it take extra arguments? then it's `Type.func(...)`") and avoids
-ambiguity between field access and method dispatch.
+The method form puts the array first. `xs.map(f)` and `Array.map(xs, f)`
+make the same call. For a sequence of array operations, use a method chain.
+
+```plum
+let double (n: Int): Int = n * 2
+
+let main (): Unit = {
+    let xs = [1, 2, 3];
+    println(xs.map(double).filter(|x| x > 2).fold(0, |a, b| a + b))
+}
+```
+
+```
+10
+```
 
 Array mutation-shaped methods (`.push()`, `.pop()`, `.set()`,
 `.remove()`) are all *functional*: they return a new array rather than
@@ -543,23 +552,21 @@ without giving up value semantics.
 
 ## Pipe
 
-`x |> f(a, b)` inserts `x` as `f`'s *last* argument, `f(a, b, x)`, and
-`x |> f` (no parens) means `f(x)`. Chains read top to bottom instead of
-inside out:
+Use a pipe when the next function takes the result as its only or last
+argument. `x |> f` means `f(x)`, and `x |> f(a, b)` means `f(a, b, x)`.
+One bare `_` can select a different position, so `xs |> Array.map(_, double)`
+is another spelling of `xs.map(double)`.
 
-```plum fragment
-[1, 2, 3]
-    |> Array.map(_, |x| x * 2)
-    |> Array.filter(_, |x| x > 2)
-    |> Array.fold(_, 0, |acc, x| acc + x)   // 10
+```plum
+let scale (factor: Int) (value: Int): Int = factor * value
+let square (value: Int): Int = value * value
+
+let main (): Unit = println(3 |> scale(2) |> square)
 ```
 
-Since most stdlib functions take their array/subject *first*, not last,
-a bare `_` in one of `f`'s arguments marks where `x` actually goes
-instead of appending it. That's what `_` is doing in every call above:
-without it, `[1,2,3] |> Array.map(f)` would (wrongly) mean
-`Array.map(f, [1,2,3])`. At most one `_` per call; a plain single-
-argument call like `xs |> Array.reverse` doesn't need one.
+```
+36
+```
 
 Use `Result.and_then` to chain calls that can fail, and `Result.map` to
 transform a successful value. Both pass an existing error through to the

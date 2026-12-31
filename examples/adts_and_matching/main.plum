@@ -37,7 +37,7 @@ let is_axis_aligned_square (s: Shape): Bool = match s {
 let describe (s: Shape): String = {
     let a = area(s);
     let square = if is_axis_aligned_square(s) { " (a square!)" } else { "" };
-    "area = ".concat(a.to_string()).concat(square)
+    "area = ${a}${square}"
 }
 
 let main (): Unit = {
@@ -47,14 +47,8 @@ let main (): Unit = {
         Rectangle(Point { x: 0.0, y: 0.0 }, Point { x: 4.0, y: 2.0 }),
         Triangle(Point { x: 0.0, y: 0.0 }, Point { x: 4.0, y: 0.0 }, Point { x: 0.0, y: 3.0 }),
     ];
-    // `Array.map` over an array of a user-defined enum, chained via
-    // `|>` with an explicit `_` placeholder (pipe inserts as the LAST
-    // argument by default, but `Array.map`'s array param comes FIRST —
-    // `_` marks where the piped value actually goes). Native codegen
-    // needs a closure literal written directly at the call site (not a
-    // bare named function passed by value) — a real, documented v1 scope
-    // boundary, not a bug — so wrap `describe`/`println` in `|s| ...`.
-    shapes |> Array.map(_, |s| describe(s)) |> Array.map(_, |line| println(line));
+    // Pass a named function directly. Use a loop to print each result.
+    for line in shapes.map(describe) { println(line) };
     // Struct/enum equality and `.to_string()` are structural, generated
     // automatically for every type — no `derive` anywhere.
     println(Point { x: 1.0, y: 2.0 } == Point { x: 1.0, y: 2.0 });
