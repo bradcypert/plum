@@ -389,7 +389,7 @@ let byte_indent_columns (bytes: Bytes) (at: Int) (col: Int): Int =
         _ => col
     }
 
-pub let spaces (n: Int): String = if n <= 0 { "" } else { " ".concat(spaces(n - 1)) }
+pub let spaces (n: Int): String = " ".repeat(n)
 
 // Collect candidates in AST priority order, resolve them in source order,
 // then render once. Relative code indentation never depends on comments.

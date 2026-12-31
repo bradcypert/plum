@@ -39,10 +39,10 @@ with tempfile.TemporaryDirectory(prefix="plum-format-layout-") as temp:
         actual, allocated = format_source(root, source)
         assert actual == expected, "deep blocks did not reach their assigned indentation"
         assert format_source(root, actual)[0] == actual, "deep layout is not idempotent"
-        # A generous volume ceiling catches reintroducing repeated parses.
-        # Structural and width layout measured 35 MB on this deep fixture.
-        # This counts cumulative allocated bytes, not peak/live memory.
-        assert allocated < 48_000_000, f"deep formatting allocated {allocated} bytes"
+        # Both deep layouts allocate less than 1 MB with bulk indentation.
+        # Leave room for formatter changes while catching repeated copies
+        # of the indentation prefixes or repeated parses.
+        assert allocated < 4_000_000, f"deep formatting allocated {allocated} bytes"
 
     # Many nodes on one line exercise indexed source/token lookups. Keep
     # a broad timeout above; timing ratios would be noisy across CI hosts.
