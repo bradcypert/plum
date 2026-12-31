@@ -54,6 +54,8 @@ def check_site(root):
     home = open_page(root / "index.html")
     install = open_page(root / "install/index.html")
     assert "/json-cli/" in home.links
+    assert "/vision/" in home.links and "/vision/#roadmap" in home.links
+    assert "roadmap" in open_page(root / "vision/index.html").ids
     assert home.meta["description"] != install.meta["description"]
     assert urlsplit(home.meta["og:image"]).path == "/plum-share.png"
     assert (root / "plum-share.png").is_file()

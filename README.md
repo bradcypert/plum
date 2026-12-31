@@ -59,7 +59,7 @@ Plum is under active development. Releases are available for Linux
 with MSYS2. See the [release notes](RELEASE_NOTES.md) for compatibility
 changes.
 
-For compiler work, see [Vision](VISION.md), [Design](DESIGN.md),
+For compiler work, see [Why Plum and roadmap](VISION.md), [Design](DESIGN.md),
 [Maintenance](MAINTENANCE.md), and [Porting](PORTING.md).
 
 ## License

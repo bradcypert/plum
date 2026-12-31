@@ -59,8 +59,8 @@ page TOOLING.md  tooling  "Tooling" \
      "Check, test, format, and debug Plum code." true
 page GRAMMAR.md  grammar  "Grammar" \
      "A syntax reference in EBNF." true
-page VISION.md   vision   "Vision" \
-     "Plum's design goals." false
+page VISION.md   vision   "Why Plum" \
+     "Strengths, limitations and roadmap." true
 page PORTING.md  porting  "Porting" \
      "Platform support and compiler porting notes." true
 
