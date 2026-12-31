@@ -23,6 +23,19 @@ compiler sources with `SH_TIMEOUT=600 ./sh build bootstrap/self_host -o sh.real`
 
 ## Before you commit
 
+During an edit, run `./bootstrap/quick-check` and the fixture for the
+behavior you changed. The quick pass checks repository hygiene, generated
+shims, harness names, compiler types and standard library properties.
+Rebuild first to exercise the changed compiler. CI still runs the full
+sanitizer, fixed-point and seed checks on pull requests.
+
+For benchmark reports, write raw samples under `target/` or a temporary
+directory. Publish large samples as artifacts and link them from the report
+with the revision, command and summary. Existing measurement files remain
+available to reproduce the reports that cite them.
+
+### Full local checks
+
 ```sh
 for h in check-version help-check check-shims check-declares check-builtins cross-check \
          lsp-smoke test-smoke net-smoke cli-smoke build-cache-check \
@@ -35,23 +48,9 @@ for h in check-version help-check check-shims check-declares check-builtins cros
 done
 ```
 
-**About thirteen minutes**, and four harnesses are 78% of it:
-`corpus-check`, `self-sufficiency`, `check-seed` and `bootstrap-check`
-spend 10 of the 13 between them. Everything else in the loop together is
-under three.
-
-This document said "about two minutes" until 2026-09-16, which was six
-times wrong and wrong in the direction that matters: a developer who
-budgets two minutes and spends thirteen stops running the loop. The
-individual numbers had drifted as far — `bootstrap-check` was written
-down as 14s and takes 93 — so `bootstrap/time-harnesses` now measures
-them, and the loop entry above is that script checking, in under a
-second, that the table below still names every harness in the loop and
-no script that has been deleted.
-
-If you only run two, run `corpus-check` and `bootstrap-check` — but know
-that this is now five minutes rather than the cheap sanity check the
-advice used to describe.
+Use `./bootstrap/time-harnesses --measure` on an idle machine to time the
+full loop. The table records historical samples. CI runs expensive suites
+in parallel and splits the Linux sanitizer corpus into two shards.
 
 ## The harnesses
 

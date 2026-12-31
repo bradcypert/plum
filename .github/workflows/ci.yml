@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+      - name: check repository artifacts and design notes
+        run: python3 bootstrap/check-repository.py
       - name: clang toolchain
         run: |
           if ! command -v clang > /dev/null 2>&1; then

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Fast edit loop. Run the feature-specific fixture and CI gates separately.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 bootstrap/check-repository.py
+./bootstrap/check-shims
+./bootstrap/time-harnesses
+SH_TIMEOUT="${SH_TIMEOUT:-120}" ./sh check bootstrap/self_host
+./bootstrap/property-check
