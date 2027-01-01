@@ -973,20 +973,11 @@ let cg_dbg_fn (shown: String) (path: String) (offset: Int): DbgRef =
 // metadata inside an operand list and produce IR that does not parse.
 let cg_dbg_attach (body: String) (loc: Int) (sp: Int) (f: DbgFile): String =
     if loc < 0 || body == "" { body }
-    else { cg_dbg_lines(body.as_bytes(), body.len(), 0, cg_dbg_suffix(loc), false, [], [], sp, f) }
+    else {
+        cg_dbg_lines(body.as_bytes(), body.len(), 0, 0, cg_dbg_suffix(loc), false, [], [], sp, f)
+    }
 
 let cg_dbg_suffix (loc: Int): String = ", !dbg !${loc}\n"
-
-// A `; plum.off N` marker moves the current location to the line
-// holding offset N; every instruction after it is attributed there.
-// Before the first marker -- a function's parameter stores, its frame
-// push -- instructions keep the function's own declaration line, which
-// is where a debugger should stop on entry anyway.
-let cg_dbg_marker_off (l: String): Int =
-    if l.starts_with("  ; plum.off ") {
-        Result.unwrap_or(String.parse_int(String.trim_end(String.slice(l, 13, l.len()))), 0 - 1)
-    }
-    else { 0 - 1 }
 
 let str_of_bytes_raw (bytes: Bytes): String = ""
 
@@ -1052,15 +1043,67 @@ pub let test_ir_declares_tls (): Unit = {
     };
 }
 
-// Scan one line at a time and append its text and shared suffix as separate
-// fragments. The LF boundaries preserve the String's bytes, and one final
-// join copies each line into the output.
-// The location cache belongs to this function's debug scope and grows with
-// the same owned-accumulator pattern as the output fragments.
+let CG_DBG_INDENT: Bytes = "  ".as_bytes()
+
+let CG_DBG_COMMENT: Bytes = "  ;".as_bytes()
+
+let CG_DBG_MARKER: Bytes = "  ; plum.off ".as_bytes()
+
+let CG_DBG_LIST_END: Bytes = "  ]".as_bytes()
+
+let cg_dbg_marker_digits (body: Bytes) (i: Int) (end: Int) (value: Int): Int =
+    if i >= end { value }
+    else {
+        let digit = bytes_at_raw(body, i) - 48;
+        if digit < 0 || digit > 9 { 0 - 1 }
+        else { cg_dbg_marker_digits(body, i + 1, end, value * 10 + digit) }
+    }
+
+// Markers switch the location for the following instructions. Emitted
+// offsets are ASCII decimals. Preserve the string parser's behavior for
+// other payloads, including its character slicing of malformed text.
+let cg_dbg_marker_off (body: Bytes) (start: Int) (end: Int): Int =
+    if cg_ir_prefix(body, start, end, CG_DBG_MARKER) {
+        let digits = start + CG_DBG_MARKER.len();
+        // Any ASCII decimal of at most 18 digits fits in an Int.
+        let width = end - digits;
+        let off = if width >= 1 && width <= 18 { cg_dbg_marker_digits(body, digits, end, 0) }
+        else { 0 - 1 };
+        if off >= 0 { off }
+        else {
+            let line = str_of_bytes_raw(body.slice(start, end));
+            let payload = String.trim_end(String.slice(line, CG_DBG_MARKER.len(), line.len()));
+            Result.unwrap_or(String.parse_int(payload), 0 - 1)
+        }
+    } else { 0 - 1 }
+
+let cg_dbg_has_text_after_indent (body: Bytes) (start: Int) (end: Int): Bool = {
+    let text = start + CG_DBG_INDENT.len();
+    if end <= text { false }
+    else {
+        let first = bytes_at_raw(body, text);
+        // Usual IR starts with an ASCII register or opcode. Preserve the
+        // string trim's Unicode behavior for unusual indented lines.
+        (first > 32 && first < 127)
+            || String.trim_end(str_of_bytes_raw(body.slice(start, end))) != ""
+    }
+}
+
+let cg_dbg_list_end (body: Bytes) (start: Int) (end: Int): Bool =
+    cg_ir_prefix(body, start, end, CG_DBG_LIST_END)
+        && (
+            end - start == CG_DBG_LIST_END.len()
+                || String.trim_end(str_of_bytes_raw(body.slice(start, end))) == "  ]"
+        )
+
+// Scan unchanged bytes in runs. Each annotation splits a run, and its
+// shared suffix replaces the original LF. Join the fragments into an
+// exact-sized output.
 let cg_dbg_lines
     (body: Bytes)
     (size: Int)
     (i: Int)
+    (run_start: Int)
     (suffix: String)
     (in_list: Bool)
     (parts: Array[String])
@@ -1068,12 +1111,20 @@ let cg_dbg_lines
     (sp: Int)
     (f: DbgFile): String
 =
-    if i >= size { Array.concat_all(parts) }
+    if i >= size {
+        if run_start >= size { Array.concat_all(parts) }
+        else {
+            let tail = str_of_bytes_raw(body.slice(run_start, size));
+            let done = parts.push(tail);
+            Array.concat_all(
+                if bytes_at_raw(body, size - 1) == 10 { done } else { done.push("\n") }
+            )
+        }
+    }
     else {
         let end = cg_ir_line_end(body, size, i);
-        let line = str_of_bytes_raw(body.slice(i, end));
         let next = if end < size { end + 1 } else { size };
-        let off = if in_list { 0 - 1 } else { cg_dbg_marker_off(line) };
+        let off = if in_list { 0 - 1 } else { cg_dbg_marker_off(body, i, end) };
         if off >= 0 {
             let source_line = cg_line_at(f.starts, off);
             let mut next_locations = locations;
@@ -1083,34 +1134,31 @@ let cg_dbg_lines
                 next_locations = next_locations.push(DbgLoc { line: source_line, suffix: added });
                 added
             } else { cached };
-            cg_dbg_lines(
-                body,
-                size,
-                next,
-                updated,
-                false,
-                parts.push(line).push("\n"),
-                next_locations,
-                sp,
-                f
-            )
+            cg_dbg_lines(body, size, next, run_start, updated, false, parts, next_locations, sp, f)
         } else {
-            let instruction = !in_list && line.starts_with("  ") && !line.starts_with("  ;")
-                && String.trim_end(line) != "";
-            let next_in_list = if in_list { String.trim_end(line) != "  ]" }
-            else { instruction && line.ends_with("[") };
-            let ending = if instruction && !next_in_list { suffix } else { "\n" };
-            cg_dbg_lines(
-                body,
-                size,
-                next,
-                suffix,
-                next_in_list,
-                parts.push(line).push(ending),
-                locations,
-                sp,
-                f
-            )
+            let instruction = !in_list && cg_ir_prefix(body, i, end, CG_DBG_INDENT)
+                && !cg_ir_prefix(body, i, end, CG_DBG_COMMENT)
+                && cg_dbg_has_text_after_indent(body, i, end);
+            let next_in_list = if in_list { !cg_dbg_list_end(body, i, end) }
+            else { instruction && bytes_at_raw(body, end - 1) == 91 };
+            if instruction && !next_in_list {
+                let run = str_of_bytes_raw(body.slice(run_start, end));
+                let annotated = parts.push(run).push(suffix);
+                cg_dbg_lines(body, size, next, next, suffix, false, annotated, locations, sp, f)
+            } else {
+                cg_dbg_lines(
+                    body,
+                    size,
+                    next,
+                    run_start,
+                    suffix,
+                    next_in_list,
+                    parts,
+                    locations,
+                    sp,
+                    f
+                )
+            }
         }
     }
 
@@ -1138,6 +1186,11 @@ pub let test_debug_annotation_text_and_locations (): Unit = {
     assert_eq(cg_dbg_attach("  ret i64 0", 7, 8, file), "  ret i64 0, !dbg !7\n");
     assert_eq(cg_dbg_attach("\n  \t\n  ; café\nentry:", 7, 8, file), "\n  \t\n  ; café\nentry:\n");
     assert_eq(cg_dbg_attach(body, 0 - 1, 8, file), body);
+    let table = "  \u{2003}\n  switch i64 0, label %done [\n  ; plum.off 4\n  ]\u{2003}\n  ; plum.off nope\n";
+    assert_eq(
+        cg_dbg_attach(table.concat("  ret i64 0"), 7, 8, file),
+        table.concat("  ret i64 0, !dbg !7\n")
+    );
     let markers = "  ; plum.off 8\n  ret i64 1\n  ; plum.off 4\n  ret i64 2\n  ; plum.off 8\n  ret i64 3\n";
     assert_eq(
         cg_dbg_attach(markers, 7, 8, file),
@@ -1148,6 +1201,21 @@ pub let test_debug_annotation_text_and_locations (): Unit = {
     ));
     cg_dbg_reset(());
     set_debug_info(false)
+}
+
+pub let test_debug_marker_offsets (): Unit = {
+    let padded = "  ; plum.off 0007".as_bytes();
+    let maximum = "  ; plum.off 9223372036854775807".as_bytes();
+    let overflow = "  ; plum.off 9223372036854775808".as_bytes();
+    let empty = "  ; plum.off ".as_bytes();
+    let spaced = "  ; plum.off 7\u{2003}".as_bytes();
+    let raw = Bytes.concat("  ; plum.off ".as_bytes(), Bytes.from_array([128, 55]));
+    assert_eq(cg_dbg_marker_off(padded, 0, padded.len()), 7);
+    assert_eq(cg_dbg_marker_off(maximum, 0, maximum.len()), 9223372036854775807);
+    assert_eq(cg_dbg_marker_off(overflow, 0, overflow.len()), 0 - 1);
+    assert_eq(cg_dbg_marker_off(empty, 0, empty.len()), 0 - 1);
+    assert_eq(cg_dbg_marker_off(spaced, 0, spaced.len()), 7);
+    assert_eq(cg_dbg_marker_off(raw, 0, raw.len()), 7);
 }
 
 pub let test_debug_metadata_snapshots_and_reset (): Unit = {
