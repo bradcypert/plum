@@ -4658,6 +4658,20 @@ let cg_char_byte_range (arg: typecheck.TExpr): Option[Array[typecheck.TExpr]] =
         _ => None,
     }
 
+// Discovery and emission must select the same specialization. A retained
+// owner of a scoped payload would force a full copy on every array update.
+let cg_sort_callee
+    (p: CgProgram)
+    (module_name: String)
+    (name: String)
+    (targs: Array[typecheck.ITy]): String
+=
+    if module_name == "<prelude>" && name == "plum__array_sort_range" && targs.len() == 1
+        && cg_rc_enabled(()) && cg_can_release_early(p, cg_concrete(p, targs[0])) {
+            "plum__array_sort_reuse_range"
+        }
+    else { name }
+
 let cg_fn_call
     (p: CgProgram)
     (env: Array[CgSlot])
@@ -4749,7 +4763,18 @@ let cg_fn_call
     } else {
         match cg_handle_conv(p, env, n, name, args, ret) {
             Some(e) => e,
-            None => cg_fn_call_real(p, env, n, module_name, name, args, targs, ret, tail, pending),
+            None => cg_fn_call_real(
+                p,
+                env,
+                n,
+                module_name,
+                cg_sort_callee(p, module_name, name, targs),
+                args,
+                targs,
+                ret,
+                tail,
+                pending
+            ),
         }
     }
 
@@ -13304,7 +13329,7 @@ let cg_calls_in (p: CgProgram) (e: typecheck.TExpr) (acc: Array[CgInst]): Array[
                 || cg_is_array_find_map(m, name, args.len()) { acc } else {
                     acc.push(CgInst {
                         module: m,
-                        name: name,
+                        name: cg_sort_callee(p, m, name, targs),
                         targs: cg_concrete_list(p, targs, 0, [])
                     })
                 };

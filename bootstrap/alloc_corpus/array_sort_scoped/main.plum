@@ -1,0 +1,20 @@
+// Each item contains a closure that captures its key. Sorting this input
+// must not copy the full working array on every merge write.
+struct Item { key: Int, payload: (Int) -> Int }
+
+let make (key: Int): Item = Item { key: key, payload: |x: Int| x + key }
+
+let main (): Unit = {
+    let size = 256;
+    let mut xs: Array[Item] = [];
+    for i in 0..size {
+        xs = xs.push(make(size - i));
+    };
+    let sorted = Array.sort_by(xs, |a: Item, b: Item| a.key <= b.key);
+    assert_eq(sorted.len(), size);
+    for i in 0..size {
+        assert_eq(sorted[i].key, i + 1);
+        let payload = sorted[i].payload;
+        assert_eq(payload(1), i + 2);
+    };
+}
