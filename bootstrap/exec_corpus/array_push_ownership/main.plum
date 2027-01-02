@@ -20,8 +20,13 @@ let ints (n: Int): Array[Int] = [n, n + 1, n + 2, n + 3]
 let append[T] (xs: Array[T]) (value: T): Array[T] = xs.push(value)
 
 let resources (): Unit = {
-    let mut owners: Array[Resource] = [];
-    for i in 0..128 {
+    // The sorted array is the sole owner of these handles. A scoped merge
+    // must keep them alive during comparisons and preserve ties within pairs.
+    let mut owners = Array.sort_by([make(2), make(3), make(0), make(1)], |a, b| {
+        assert_eq(unsafe { push_total() }, 0);
+        unsafe { a.raw() / 2 <= b.raw() / 2 }
+    });
+    for i in 4..128 {
         owners = owners.push(make(i));
     };
     assert_eq(unsafe { push_total() }, 0);

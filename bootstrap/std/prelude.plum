@@ -1363,27 +1363,29 @@ pub let String.parse_float (s: String): Result[Float, String] = {
 
 // --- Sorting ---
 
-// Merge into a fresh, uniquely owned accumulator reserved for the run.
-// Tail calls move it into the next push. Taking the left element on
-// equality preserves the original order of ties.
-let plum__array_sort_merge_acc[T]
+// Each push replaces the same local, so it can transfer all existing
+// payloads without shortening their lifetimes. Take the left element
+// on equality to preserve the order of ties.
+let plum__array_sort_scoped_merge[T]
     (left: Array[T])
     (right: Array[T])
-    (le: (T, T) -> Bool)
-    (i: Int)
-    (j: Int)
-    (acc: Array[T]): Array[T]
-=
-    if i >= left.len() {
-        if j >= right.len() { acc }
-        else { plum__array_sort_merge_acc(left, right, le, i, j + 1, acc.push(right[j])) }
-    } else if j >= right.len() {
-        plum__array_sort_merge_acc(left, right, le, i + 1, j, acc.push(left[i]))
-    } else if le(left[i], right[j]) {
-        plum__array_sort_merge_acc(left, right, le, i + 1, j, acc.push(left[i]))
-    } else {
-        plum__array_sort_merge_acc(left, right, le, i, j + 1, acc.push(right[j]))
-    }
+    (le: (T, T) -> Bool): Array[T]
+= {
+    let total = left.len() + right.len();
+    let mut merged: Array[T] = plum__array_reserve_builder_raw(total);
+    let mut i = 0;
+    let mut j = 0;
+    for k in 0..total {
+        if j >= right.len() || (i < left.len() && le(left[i], right[j])) {
+            merged = merged.push(left[i]);
+            i = i + 1;
+        } else {
+            merged = merged.push(right[j]);
+            j = j + 1;
+        };
+    };
+    merged
+}
 
 // Scoped elements keep their owners until scope exit. Merge separate
 // runs so a retained owner cannot force a full-array copy on each write.
@@ -1400,7 +1402,7 @@ let plum__array_sort_range[T] (arr: Array[T]) (le: (T, T) -> Bool) (lo: Int) (hi
         let mid = lo + len / 2;
         let left = plum__array_sort_range(arr, le, lo, mid);
         let right = plum__array_sort_range(arr, le, mid, hi);
-        plum__array_sort_merge_acc(left, right, le, 0, 0, plum__array_reserve_empty_raw(len))
+        plum__array_sort_scoped_merge(left, right, le)
     }
 }
 
@@ -2293,6 +2295,10 @@ pub let Map.len[K, V] (m: Map[K, V]): Int = m.size
 // Reserve the known size of the result while keeping its initialized
 // length at zero. Older compilers use ordinary array growth.
 let plum__array_reserve_empty_raw[T] (capacity: Int): Array[T] = []
+
+// For a local accumulator updated only by assigning each push back to
+// the same slot. Even scoped payloads can keep this reservation.
+let plum__array_reserve_builder_raw[T] (capacity: Int): Array[T] = []
 
 let map_node_collect[K, V, T]
     (node: MapNode[K, V])
