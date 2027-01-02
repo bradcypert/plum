@@ -22,7 +22,7 @@ let append[T] (xs: Array[T]) (value: T): Array[T] = xs.push(value)
 let resources (): Unit = {
     // The sorted array is the sole owner of these handles. A scoped merge
     // must keep them alive during comparisons and preserve ties within pairs.
-    let mut owners = Array.sort_by([make(2), make(3), make(0), make(1)], |a, b| {
+    let mut owners = Array.sort_by([make(2), make(0), make(3), make(1)], |a, b| {
         assert_eq(unsafe { push_total() }, 0);
         unsafe { a.raw() / 2 <= b.raw() / 2 }
     });
