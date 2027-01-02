@@ -1385,9 +1385,9 @@ let plum__array_sort_merge_acc[T]
         plum__array_sort_merge_acc(left, right, le, i, j + 1, acc.push(right[j]))
     }
 
-// Split index ranges rather than copying slices of the input. Only
-// the sorted runs and merge output allocate, with O(n) peak storage
-// and O(log n) stack depth for the recursive splits.
+// Scoped elements keep their owners until scope exit. Merge separate
+// runs so a retained owner cannot force a full-array copy on each write.
+// Native codegen selects the working-array version for other element types.
 let plum__array_sort_range[T] (arr: Array[T]) (le: (T, T) -> Bool) (lo: Int) (hi: Int): Array[T] = {
     let len = hi - lo;
     if len <= 0 { [] }
@@ -1401,6 +1401,49 @@ let plum__array_sort_range[T] (arr: Array[T]) (le: (T, T) -> Bool) (lo: Int) (hi
         let left = plum__array_sort_range(arr, le, lo, mid);
         let right = plum__array_sort_range(arr, le, mid, hi);
         plum__array_sort_merge_acc(left, right, le, 0, 0, plum__array_reserve_empty_raw(len))
+    }
+}
+
+// The unread right run stays in out. The gap between the write cursor
+// and j equals the number of left elements still to merge. It is
+// positive until the left run is exhausted, so no write clobbers a read.
+let plum__array_sort_merge[T]
+    (out: Array[T])
+    (left: Array[T])
+    (le: (T, T) -> Bool)
+    (i: Int)
+    (j: Int)
+    (hi: Int): Array[T]
+=
+    if i >= left.len() { out }
+    else {
+        let write = j - (left.len() - i);
+        if j >= hi || le(left[i], out[j]) {
+            plum__array_sort_merge(out.set(write, left[i]), left, le, i + 1, j, hi)
+        } else {
+            let item = out[j];
+            plum__array_sort_merge(out.set(write, item), left, le, i, j + 1, hi)
+        }
+    }
+
+// Sort both ranges in the same working array. Array updates reuse unique
+// storage and copy a shared input on the first write.
+let plum__array_sort_reuse_range[T]
+    (arr: Array[T])
+    (le: (T, T) -> Bool)
+    (lo: Int)
+    (hi: Int): Array[T]
+= {
+    let len = hi - lo;
+    if len <= 1 { arr }
+    else if len == 2 {
+        if le(arr[lo], arr[lo + 1]) { arr } else { plum__array_swap_raw(arr, lo, lo + 1) }
+    } else {
+        let mid = lo + len / 2;
+        let first = plum__array_sort_reuse_range(arr, le, lo, mid);
+        let sorted = plum__array_sort_reuse_range(first, le, mid, hi);
+        let left = sorted.slice(lo, mid);
+        plum__array_sort_merge(sorted, left, le, 0, mid, hi)
     }
 }
 
