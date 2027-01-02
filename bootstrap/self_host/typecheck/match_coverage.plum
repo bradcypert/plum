@@ -17,7 +17,7 @@ enum MatchWitness {
     WitnessTag(String, String, Array[MatchWitness])
 }
 
-struct EnumMatchGaps {
+struct MatchGaps {
     missing_variants: Array[String],
     missing_patterns: Array[MatchWitness],
     partial_fallbacks: Option[Array[MatchWitness]],
@@ -53,11 +53,40 @@ let source_coverage_pattern (pattern: parser.PPattern): CoveragePattern = match 
     _ => CoverOpaque,
 }
 
+let match_gaps
+    (ctx: TyContext)
+    (ty: ITy)
+    (arms: Array[CoveragePattern]): MatchGaps
+=
+    match ty {
+        ITBool => {
+            let missing = Array.filter(
+                [false, true],
+                |value|
+                    !Array.any(arms, |pattern| covers_bool(pattern, value))
+            );
+            let witnesses = Array.map(missing, WitnessBool);
+            MatchGaps {
+                missing_variants: [],
+                missing_patterns: witnesses,
+                partial_fallbacks: Some(witnesses),
+                complete: true
+            }
+        },
+        ITEnum(owner, args) => enum_match_gaps(ctx, owner, args, arms),
+        _ => MatchGaps {
+            missing_variants: [],
+            missing_patterns: [],
+            partial_fallbacks: Some([]),
+            complete: true
+        },
+    }
+
 let enum_match_gaps
     (ctx: TyContext)
     (owner: String)
     (args: Array[ITy])
-    (arms: Array[CoveragePattern]): EnumMatchGaps
+    (arms: Array[CoveragePattern]): MatchGaps
 = {
     let mut missing_variants = [];
     let mut missing_patterns = [];
@@ -122,7 +151,7 @@ let enum_match_gaps
             None => (),
         };
     };
-    EnumMatchGaps {
+    MatchGaps {
         missing_variants: missing_variants,
         missing_patterns: missing_patterns,
         partial_fallbacks: partial_fallbacks,

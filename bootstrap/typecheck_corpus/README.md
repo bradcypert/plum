@@ -88,10 +88,11 @@ tuple-shaped parameter (`let swap (t) = match t { (a, b) => (b, a) }`)
 and Plum had no tuple type-ANNOTATION syntax for the required parameter type.
 Tuple types were added in 2026-08. The corpus is 32 of 32 now.
 
-## `non_exhaustive_match/`
+## Exhaustiveness fixtures
 
-An enum `match` with a variant that has no arm and no catch-all.
-The corpus checks that `check` and `emit-llvm` report the same error.
+`non_exhaustive_match/` omits an enum variant. `non_exhaustive_bool_match/`
+covers only `true` and puts a guard on its catch-all. The corpus checks
+that `check` and `emit-llvm` report the same error for each fixture.
 
 The exhaustiveness check uses only unguarded arms. A trailing unguarded
 wildcard or bare binding covers every tag. Bool and enum payload patterns

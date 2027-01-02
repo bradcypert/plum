@@ -3129,17 +3129,77 @@ def check_match_quick_fixes(compiler):
             check_coverage_fix(source, version, {"missingVariants": [], "missingPatterns": holes}, [wildcard])
             version += 2
 
+            bool_match = 'let f (flag: Bool) (allow: Bool): Int = { let emoji = "🐣"; match flag { '
+            bool_cases = (
+                ("true => 1", ["false"]),
+                ("true => 1, _ if allow => 2", ["false"]),
+                ("false => 1, true if allow => 2", ["true"]),
+                ("true | false if allow => 1", ["false", "true"]),
+            )
+            for arms, missing in bool_cases:
+                source = bool_match + arms + " }}\r\n"
+                check_coverage_fix(source, version, {"missingVariants": [], "missingPatterns": missing}, missing)
+                version += 2
+
+            for arms in ("true => 1, false => 2", "true => 1, _ => 2", "true => 1, rest => 2",
+                         "true | false => 1", "_ => 1, true if allow => 2"):
+                assert check_source(bool_match + arms + " }}\r\n", version) == []
+                version += 1
+
+            # These closure parameters become Bool after the match is checked.
+            deferred_bools = (
+                "let f (): (Bool) -> Int = |flag| match flag { _ if false => 1 }\n",
+                "let f (): Int = { let pick = |flag| { let result = match flag { _ if false => 1 }; "
+                "if flag { result } else { 0 } }; pick(true) }\n",
+                "let pick: (Bool) -> Int = |flag| match flag { _ if false => 1 }\n",
+                "let pick = |flag| match flag { _ if false => 1 }\n"
+                "let f (): Int = { let local = pick; local(true) }\n",
+            )
+            for source in deferred_bools:
+                missing = ["false", "true"]
+                check_coverage_fix(source, version, {"missingVariants": [], "missingPatterns": missing}, missing)
+                version += 2
+
+            deferred_int = "let f (): (Int) -> Int = |value| match value { _ if false => 1 }\n"
+            assert check_source(deferred_int, version) == []
+            version += 1
+
             # The edit closes coverage but the edited project still fails
             # to check, so the worker must withhold the action.
-            source = nested_cases[0][0] + "let invalid (): Int = false\n"
-            [diagnostic] = check_source(source, version)
-            assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
-            assert diagnostic["data"]["missingPatterns"] == ["Some(false)"], diagnostic
-            assert actions(diagnostic) == []
-            cli_source.write_bytes(source.encode())
-            [report] = cli_json_report(compiler, 1, native_path(cli_source), "--diagnostics=json")["diagnostics"]
-            assert report["data"] == {"missingVariants": [], "missingPatterns": ["Some(false)"]}, report
-            assert "fix" not in report and "fixes" not in report, report
+            for before, missing in ((nested_cases[0][0], ["Some(false)"]),
+                                    (bool_match + "true => 1 }}\r\n", ["false"])):
+                source = before + "let invalid (): Int = false\n"
+                [diagnostic] = check_source(source, version)
+                assert diagnostic["code"] == "NON_EXHAUSTIVE_MATCH", diagnostic
+                assert diagnostic["data"]["missingPatterns"] == missing, diagnostic
+                assert actions(diagnostic) == []
+                cli_source.write_bytes(source.encode())
+                [report] = cli_json_report(
+                    compiler, 1, native_path(cli_source), "--diagnostics=json"
+                )["diagnostics"]
+                assert report["data"] == {"missingVariants": [], "missingPatterns": missing}, report
+                assert "fix" not in report and "fixes" not in report, report
+                version += 1
+
+            # The caller pins the global closure to Bool, but the diagnostic
+            # and the quick fix use the module containing the closure.
+            imported = root / "imported"
+            (imported / "flags").mkdir(parents=True)
+            (imported / "main.plum").write_text(
+                "use flags;\nlet score (): Int = { let local = flags.pick; local(true) }\n"
+            )
+            for local_todo in ("", "let todo (message: String): Int = 0\n"):
+                (imported / "flags" / "match.plum").write_text(
+                    "pub let pick = |flag| match flag { _ if false => 1 }\n" + local_todo
+                )
+                [report] = cli_json_report(
+                    compiler, 1, native_path(imported), "--diagnostics=json"
+                )["diagnostics"]
+                assert report["code"] == "NON_EXHAUSTIVE_MATCH", report
+                assert report["data"] == {"missingVariants": [], "missingPatterns": ["false", "true"]}, report
+                path_bytes = bytes.fromhex(report["location"]["pathHex"]).replace(b"\\", b"/")
+                assert path_bytes.endswith(b"/flags/match.plum"), report
+                assert ("fix" in report) == (local_todo == ""), report
 
             assert client.request("shutdown") is None
             client.send("exit")

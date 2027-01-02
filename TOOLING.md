@@ -173,8 +173,9 @@ is navigable. It reports the names as `data.tag` and `data.enumName`.
 Non-exhaustive enum matches include entirely absent tags in
 `data.missingVariants` in declaration order. Uncovered Bool or enum
 payload cases appear in `data.missingPatterns`, such as `Some(false)`.
-Coverage comes from unguarded arms, including a trailing unguarded
-wildcard or binding. **Add missing match arms** inserts unguarded fallbacks
+A match on Bool reports uncovered values in `data.missingPatterns` and
+leaves `data.missingVariants` empty. Coverage comes from unguarded arms.
+**Add missing match arms** inserts unguarded fallbacks
 when the edited project passes the compiler check.
 When the compiler can offer a quick fix, the diagnostic also has a `fix`
 object with a `title` and a list of `edits`. Each edit has `start`, `end`,
