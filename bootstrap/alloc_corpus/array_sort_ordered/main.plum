@@ -1,0 +1,14 @@
+// Each merge can leave an ordered run in its original storage, even
+// when the caller keeps the input and adjacent keys compare equal.
+let main (): Unit = {
+    let size = 4096;
+    let mut xs: Array[Int] = [];
+    for i in 0..size {
+        xs = xs.push(i / 4);
+    };
+    let sorted = Array.sort_int(xs);
+    assert_eq(sorted.len(), size);
+    for i in 0..size {
+        assert_eq(sorted[i], xs[i]);
+    };
+}

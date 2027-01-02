@@ -1426,6 +1426,30 @@ let plum__array_sort_merge[T]
         }
     }
 
+// The first right element is the smallest in its run. Leave the ordered
+// left prefix in place and copy only the suffix that can be overwritten.
+let plum__array_sort_merge_prefix[T]
+    (out: Array[T])
+    (le: (T, T) -> Bool)
+    (i: Int)
+    (mid: Int)
+    (hi: Int): Array[T]
+=
+    if i >= mid || mid >= hi { out }
+    else if le(out[i], out[mid]) { plum__array_sort_merge_prefix(out, le, i + 1, mid, hi) }
+    else if i + 1 == mid {
+        // One left element remains. Move it past this right element and
+        // continue with the boundary one slot farther along.
+        let swapped = plum__array_swap_raw(out, i, mid);
+        plum__array_sort_merge_prefix(swapped, le, mid, mid + 1, hi)
+    } else {
+        // The comparison already chose the first right element. Save the
+        // left suffix before writing it and resume at the next right slot.
+        let left = out.slice(i, mid);
+        let item = out[mid];
+        plum__array_sort_merge(out.set(i, item), left, le, 0, mid + 1, hi)
+    }
+
 // Sort both ranges in the same working array. Array updates reuse unique
 // storage and copy a shared input on the first write.
 let plum__array_sort_reuse_range[T]
@@ -1442,8 +1466,7 @@ let plum__array_sort_reuse_range[T]
         let mid = lo + len / 2;
         let first = plum__array_sort_reuse_range(arr, le, lo, mid);
         let sorted = plum__array_sort_reuse_range(first, le, mid, hi);
-        let left = sorted.slice(lo, mid);
-        plum__array_sort_merge(sorted, left, le, 0, mid, hi)
+        plum__array_sort_merge_prefix(sorted, le, lo, mid, hi)
     }
 }
 
